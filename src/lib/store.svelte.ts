@@ -1221,8 +1221,7 @@ class AppStore {
       .map((node) => ({
         path: node.path,
         size: node.size,
-        isDir: true,
-        mtimeMs: node.modifiedMs ?? null
+        isDir: true
       }));
     for (let i = 0; i < entries.length; i += 1000) {
       try {

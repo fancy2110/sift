@@ -266,11 +266,11 @@ export function dirSizePeek(paths: string[]): Promise<DirSize[]> {
   return call<DirSize[]>('dir_size_peek', { paths });
 }
 
+/** One directory total handed to the Rust size index (matches ScanEntryDto). */
 export interface ScanIndexEntry {
   path: string;
   size: number;
   isDir: boolean;
-  mtimeMs: number | null;
 }
 
 export function scanIndexIngest(entries: ScanIndexEntry[]): Promise<void> {
