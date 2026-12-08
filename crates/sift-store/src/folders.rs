@@ -259,9 +259,10 @@ impl FolderIndex {
         }
         self.register_listing(requested, &entries);
         self.snapshot_dirty.store(true, Ordering::Relaxed);
-        // A parent's total is the sum of its direct children (including
-        // direct files). Recompute it as soon as the listing supplies edges;
-        // no exact-parent exception, because the UI must agree with the rows.
+        // A parent's total comes from its own measurement (the engine or a
+        // size task) and includes direct files; the derived sum of direct
+        // children only fills missing or derived values, never replacing a
+        // measured one, so a scan's authoritative totals are kept.
         let children = self
             .children
             .lock()
@@ -307,7 +308,11 @@ impl FolderIndex {
             is_dir: true,
             purpose: None,
         });
-        for entry in entries {
+        // Only directories join the tree: file entries live in the listing
+        // cache alone, so a full-volume scan does not grow `nodes`/`children`
+        // by millions of file records. File sizes are reported by their parent
+        // directory's recursive measurement, not by the size index.
+        for entry in entries.iter().filter(|entry| entry.is_dir) {
             nodes
                 .entry(entry.path.clone())
                 .and_modify(|node| node.is_dir = entry.is_dir)
@@ -321,23 +326,12 @@ impl FolderIndex {
         let mut children = self.children.lock().unwrap();
         children.insert(
             requested.to_string(),
-            entries.iter().map(|entry| entry.path.clone()).collect(),
+            entries
+                .iter()
+                .filter(|entry| entry.is_dir)
+                .map(|entry| entry.path.clone())
+                .collect(),
         );
-        drop(children);
-        let mut sizes = self.sizes.lock().unwrap();
-        for entry in entries {
-            if !entry.is_dir {
-                sizes.insert(
-                    entry.path.clone(),
-                    SizeRecord {
-                        size: entry.size,
-                        exact: true,
-                        verified: true,
-                        at_ms: now_ms(),
-                    },
-                );
-            }
-        }
     }
 
     /// Apply directories discovered/sized by the scan engine. This is the
@@ -544,7 +538,25 @@ impl FolderIndex {
 
     /// A parent total derived from known children. It is useful for display
     /// but is not a recursive measurement, so it must not suppress a size task.
+    /// A measured (exact) value is never replaced: it was obtained by a full
+    /// walk that includes direct files, which a child-only sum cannot.
     pub fn apply_derived_size(&self, path: &str, size: u64) -> SizeChange {
+        let already_measured = self
+            .sizes
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|record| record.exact)
+            .unwrap_or(false);
+        if already_measured {
+            let revision = self.size_revision.load(Ordering::Acquire);
+            return SizeChange {
+                revision,
+                path: path.to_string(),
+                size,
+                exact: false,
+            };
+        }
         self.sizes.lock().unwrap().insert(
             path.to_string(),
             SizeRecord {
@@ -626,21 +638,30 @@ impl FolderIndex {
                 .filter(|child| !is_special_volume(child))
                 .filter_map(|child| sizes.get(child).map(|record| record.size))
                 .sum();
-            sizes.insert(
-                parent.clone(),
-                SizeRecord {
+            // A measured ancestor already includes its direct files and is
+            // left untouched; only missing/derived ancestors become the sum
+            // of the currently known direct children.
+            let replace = sizes
+                .get(&parent)
+                .map(|record| !record.exact)
+                .unwrap_or(true);
+            if replace {
+                sizes.insert(
+                    parent.clone(),
+                    SizeRecord {
+                        size: total,
+                        exact: false,
+                        verified: false,
+                        at_ms: now_ms(),
+                    },
+                );
+                out.push(SizeChange {
+                    revision,
+                    path: parent.clone(),
                     size: total,
                     exact: false,
-                    verified: false,
-                    at_ms: now_ms(),
-                },
-            );
-            out.push(SizeChange {
-                revision,
-                path: parent.clone(),
-                size: total,
-                exact: false,
-            });
+                });
+            }
             current = parent;
         }
         out
@@ -673,9 +694,18 @@ impl FolderIndex {
                 .filter(|child| !is_special_volume(child))
                 .filter_map(|child| sizes.get(child).map(|record| record.size))
                 .sum();
+            // Measured totals are authoritative (they include direct files);
+            // only missing or derived parents are rebuilt from children.
+            let replace = sizes
+                .get(&parent)
+                .map(|record| !record.exact)
+                .unwrap_or(true);
+            if !replace {
+                continue;
+            }
             let changed = sizes
                 .get(&parent)
-                .map(|record| record.size != total || record.exact)
+                .map(|record| record.size != total)
                 .unwrap_or(true);
             sizes.insert(
                 parent.clone(),
@@ -724,7 +754,13 @@ impl FolderIndex {
         };
         for (parent, kids) in &children {
             if let Some(listing) = listings.get(parent) {
-                let listed: HashSet<&str> = listing.entries.iter().map(|entry| entry.path.as_str()).collect();
+                // Files live in listings only, never in the tree edges.
+                let listed: HashSet<&str> = listing
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.is_dir)
+                    .map(|entry| entry.path.as_str())
+                    .collect();
                 let child_set: HashSet<&str> = kids.iter().map(String::as_str).collect();
                 if listed != child_set {
                     report.listing_mismatches += 1;
@@ -742,7 +778,14 @@ impl FolderIndex {
                 }
             }
             let stored = sizes.get(parent).map(|record| record.size);
-            if stored != Some(child_sum) || missing > 0 {
+            // A measured total legitimately exceeds the child-directory sum
+            // (it includes direct files); only real anomalies are flagged: a
+            // child without a size, an under-count, or a parent with sized
+            // children but no total of its own.
+            let anomaly = missing > 0
+                || stored.map(|value| value < child_sum).unwrap_or(false)
+                || (stored.is_none() && child_sum > 0);
+            if anomaly {
                 report.size_mismatches.push(SizeMismatch {
                     path: parent.clone(),
                     stored,
@@ -822,6 +865,10 @@ impl FolderIndex {
             write_str(&mut raw, path)?;
             write_str(&mut raw, purpose)?;
         }
+        // Trailing marker: `sizes` holds directories only (files are summed
+        // into their parent). Readers use it to distinguish a snapshot written
+        // by this build from an older one that also indexed file entries.
+        raw.extend_from_slice(b"SDIR");
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(&raw).map_err(|error| error.to_string())?;
         encoder.finish().map_err(|error| error.to_string())
@@ -894,8 +941,14 @@ impl FolderIndex {
                 read_str(&raw, &mut cursor)?,
             );
         }
+        // Snapshots written by this build carry a trailing marker meaning
+        // every `sizes` record is a directory. Older snapshots also indexed
+        // file entries; detect the marker after the purposes section so a
+        // legacy snapshot can prune those during the tree build below.
+        let dir_only_sizes = raw.len() >= cursor + 4 && &raw[cursor..cursor + 4] == b"SDIR";
 
-        // Build the tree edges from the restored listings.
+        // Build the tree edges from the restored listings. Only directory
+        // entries join the tree; files live in the listing cache alone.
         let mut nodes: HashMap<String, NodeRecord> = HashMap::new();
         let mut children: HashMap<String, HashSet<String>> = HashMap::new();
         for (path, listing) in &listings {
@@ -909,7 +962,7 @@ impl FolderIndex {
                 purpose: purposes.get(path).cloned(),
             });
             let mut set = HashSet::with_capacity(listing.entries.len());
-            for entry in &listing.entries {
+            for entry in listing.entries.iter().filter(|entry| entry.is_dir) {
                 nodes.entry(entry.path.clone()).or_insert(NodeRecord {
                     parent: Some(path.clone()),
                     is_dir: entry.is_dir,
@@ -927,6 +980,32 @@ impl FolderIndex {
                 is_dir: true,
                 purpose: Some(purpose),
             });
+        }
+        if !dir_only_sizes {
+            // Legacy snapshot: sizes also indexed file entries. Keep only
+            // records for paths that are known directories in the restored
+            // tree, or ancestors of one (an ancestor of a directory is always
+            // a directory itself).
+            let mut known_dirs: HashSet<String> = nodes
+                .iter()
+                .filter(|(_, node)| node.is_dir)
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in nodes.keys() {
+                let mut current = path.clone();
+                loop {
+                    let parent = std::path::Path::new(&current)
+                        .parent()
+                        .map(|parent| parent.to_string_lossy().into_owned());
+                    let Some(parent) = parent else { break };
+                    if parent.is_empty() || parent == current {
+                        break;
+                    }
+                    known_dirs.insert(parent.clone());
+                    current = parent;
+                }
+            }
+            sizes.retain(|path, _| known_dirs.contains(path));
         }
 
         *self.listings.lock().unwrap() = listings;
@@ -1138,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_is_the_sum_of_its_children_even_after_an_exact_total() {
+    fn an_exact_parent_is_not_replaced_by_child_sums() {
         let index = FolderIndex::default();
         index.apply(
             "/sum",
@@ -1162,12 +1241,14 @@ mod tests {
         );
         index.apply_size("/sum", 1000, true);
         index.apply_size("/sum/dir", 5, true);
-        assert_eq!(index.size("/sum").size, Some(15));
-        assert!(!index.size("/sum").exact);
+        // The measured total (which includes direct files) must survive a
+        // child-only derived sum.
+        assert_eq!(index.size("/sum").size, Some(1000));
+        assert!(index.size("/sum").exact);
     }
 
     #[test]
-    fn recompute_all_overwrites_exact_parents_with_child_sums() {
+    fn recompute_all_keeps_exact_parents_and_fills_missing() {
         let index = FolderIndex::default();
         index.apply(
             "/sum",
@@ -1191,9 +1272,37 @@ mod tests {
         );
         index.apply_size("/sum/dir", 5, true);
         index.apply_size("/sum", 1000, true);
-        assert_eq!(index.size("/sum").size, Some(1000));
         index.recompute_all_sizes();
-        assert_eq!(index.size("/sum").size, Some(15));
+        assert_eq!(index.size("/sum").size, Some(1000));
+        assert!(index.size("/sum").exact);
+    }
+
+    #[test]
+    fn recompute_all_fills_a_missing_parent_from_measured_children() {
+        let index = FolderIndex::default();
+        index.apply_scan_nodes(&[
+            ScanNode {
+                path: "/scan".into(),
+                parent: None,
+                is_dir: true,
+                size: None,
+                exact: true,
+            },
+            ScanNode {
+                path: "/scan/child".into(),
+                parent: Some("/scan".into()),
+                is_dir: true,
+                size: Some(5),
+                exact: true,
+            },
+        ]);
+        // The engine fast path does not walk ancestors; the parent is left
+        // without a total until a full recompute.
+        index.apply_measured_size("/scan/child", 5, true);
+        assert_eq!(index.size("/scan").state, ListingState::Missing);
+        index.recompute_all_sizes();
+        assert_eq!(index.size("/scan").size, Some(5));
+        assert!(!index.size("/scan").exact);
     }
 
     #[test]
@@ -1296,29 +1405,32 @@ mod tests {
     }
 
     #[test]
-    fn validation_detects_and_recompute_heals_a_parent_sum_mismatch() {
+    fn validation_detects_and_recompute_heals_a_missing_parent() {
         let index = FolderIndex::default();
         index.apply(
             "/check",
             "/check",
             vec![FolderEntry {
-                name: "file".into(),
-                path: "/check/file".into(),
-                is_dir: false,
-                size: 10,
+                name: "sub".into(),
+                path: "/check/sub".into(),
+                is_dir: true,
+                size: 0,
                 modified_ms: None,
             }],
         );
-        index.apply_size("/check", 99, true);
+        // The engine fast path reports the child without walking ancestors,
+        // so the parent has no total of its own yet.
+        index.apply_measured_size("/check/sub", 10, true);
         let report = index.validate();
         assert!(!report.is_consistent());
         assert_eq!(report.size_mismatches.len(), 1);
         index.recompute_all_sizes();
         assert!(index.validate().is_consistent());
+        assert_eq!(index.size("/check").size, Some(10));
     }
 
     #[test]
-    fn files_in_a_listing_are_persisted_and_summed() {
+    fn files_in_a_listing_stay_in_listings_not_in_the_size_index() {
         let index = FolderIndex::default();
         index.apply(
             "/x",
@@ -1335,9 +1447,122 @@ mod tests {
             ],
         );
         index.apply_size("/x/dir", 50, true);
-        assert_eq!(index.node("/x/file.bin").unwrap().size, Some(100));
+        // The file is fully preserved in the listing (the explorer's right
+        // column reads it from there) but is not a tree node or a size entry.
         assert_eq!(index.list("/x").entries.len(), 2);
-        assert_eq!(index.size("/x").size, Some(150));
+        let listing = index.list("/x");
+        let file_entry = listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == "file.bin")
+            .unwrap();
+        assert_eq!(file_entry.size, 100);
+        assert!(index.node("/x/file.bin").is_none());
+        assert_eq!(index.size("/x/file.bin").state, ListingState::Missing);
+        assert_eq!(index.children("/x").len(), 1);
+        // The derived parent total is the sum of directory children only.
+        assert_eq!(index.size("/x").size, Some(50));
+        assert!(!index.size("/x").exact);
+    }
+
+    #[test]
+    fn a_simulated_scan_registers_directories_only() {
+        let index = FolderIndex::default();
+        index.apply(
+            "/Users",
+            "/Users",
+            vec![
+                FolderEntry {
+                    name: "xiaocy".into(),
+                    path: "/Users/xiaocy".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_ms: None,
+                },
+                FolderEntry {
+                    name: "notes.txt".into(),
+                    path: "/Users/notes.txt".into(),
+                    is_dir: false,
+                    size: 12,
+                    modified_ms: None,
+                },
+            ],
+        );
+        index.apply(
+            "/Users/xiaocy",
+            "/Users/xiaocy",
+            vec![
+                FolderEntry {
+                    name: "Library".into(),
+                    path: "/Users/xiaocy/Library".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_ms: None,
+                },
+                FolderEntry {
+                    name: "report.pdf".into(),
+                    path: "/Users/xiaocy/report.pdf".into(),
+                    is_dir: false,
+                    size: 2048,
+                    modified_ms: None,
+                },
+            ],
+        );
+        // The scan reports every directory's measured total.
+        index.apply_measured_size("/Users", 4096, true);
+        index.apply_measured_size("/Users/xiaocy", 4096, true);
+        index.apply_measured_size("/Users/xiaocy/Library", 4096, true);
+        // Only the directories are indexed: two files in the listings must not
+        // inflate nodes/sizes.
+        assert_eq!(index.children("/Users").len(), 1);
+        assert_eq!(index.children("/Users/xiaocy").len(), 1);
+        assert!(index.node("/Users/notes.txt").is_none());
+        assert!(index.node("/Users/xiaocy/report.pdf").is_none());
+        assert_eq!(index.size("/Users/notes.txt").state, ListingState::Missing);
+        assert_eq!(index.size("/Users/xiaocy").size, Some(4096));
+        assert!(index.validate().is_consistent());
+    }
+
+    #[test]
+    fn an_old_snapshot_with_file_sizes_is_pruned_on_restore() {
+        // Build a pre-change snapshot by hand: SFTREE02, one listing with a
+        // directory child, sizes that also index a file entry, and no SDIR
+        // dir-only marker.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"SFTREE02");
+        write_u32(&mut raw, 1);
+        write_str(&mut raw, "/Users").unwrap();
+        write_str(&mut raw, "/Users").unwrap();
+        write_i64(&mut raw, 1);
+        write_u32(&mut raw, 1);
+        write_str(&mut raw, "xiaocy").unwrap();
+        raw.push(1);
+        write_u64(&mut raw, 0);
+        raw.push(0);
+        write_u32(&mut raw, 3);
+        for path in ["/Users", "/Users/xiaocy", "/Users/xiaocy/report.pdf"] {
+            write_str(&mut raw, path).unwrap();
+            write_u64(&mut raw, 100);
+            raw.push(1);
+            raw.push(1);
+            write_i64(&mut raw, 1);
+        }
+        write_u32(&mut raw, 0);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&raw).unwrap();
+        let legacy = encoder.finish().unwrap();
+
+        let restored = FolderIndex::default();
+        restored.restore_bytes(&legacy).unwrap();
+        // Directory sizes survive; the file entry is pruned.
+        assert_eq!(restored.size("/Users").size, Some(100));
+        assert_eq!(restored.size("/Users/xiaocy").size, Some(100));
+        assert_eq!(
+            restored.size("/Users/xiaocy/report.pdf").state,
+            ListingState::Missing
+        );
+        assert!(restored.node("/Users/xiaocy/report.pdf").is_none());
+        assert_eq!(restored.children("/Users").len(), 1);
     }
 
     #[test]
