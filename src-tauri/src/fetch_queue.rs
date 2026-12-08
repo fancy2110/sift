@@ -241,10 +241,6 @@ fn fetch_size(app: &AppHandle, path: &str) {
     let services = app.state::<AppServices>();
     let store = services.store.clone();
     let measured = recursive_size(path);
-    // Keep the legacy size index coherent for features that still read it.
-    if !measured.partial {
-        crate::size_tree::record_scan_dir(path, measured.size);
-    }
     let change = store
         .folders()
         .apply_size(path, measured.size, !measured.partial);

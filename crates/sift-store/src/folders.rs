@@ -635,6 +635,37 @@ impl FolderIndex {
         change
     }
 
+    /// Subtract bytes removed by a cleanup from `path` and every ancestor.
+    /// Exact/verified flags are kept: the bytes are physically gone, so even a
+    /// measured total is decremented. Mirrors the legacy size-tree debit.
+    pub fn debit(&self, path: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut sizes = self.sizes.lock().unwrap();
+        if let Some(record) = sizes.get_mut(path) {
+            record.size = record.size.saturating_sub(bytes);
+        }
+        let mut current = path.to_string();
+        for _ in 0..64 {
+            let parent = std::path::Path::new(&current)
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned());
+            let Some(parent) = parent else {
+                break;
+            };
+            if parent.is_empty() || parent == current {
+                break;
+            }
+            let Some(record) = sizes.get_mut(&parent) else {
+                break;
+            };
+            record.size = record.size.saturating_sub(bytes);
+            current = parent;
+        }
+        self.snapshot_dirty.store(true, Ordering::Relaxed);
+    }
+
     /// Walk upward from a changed child. An exact ancestor already includes
     /// its children and is left untouched; a missing/derived ancestor becomes
     /// the sum of all currently known direct children.
@@ -1652,5 +1683,77 @@ mod tests {
         index.apply(&dirs[0], &dirs[0], vec![]);
         assert_eq!(index.list(&dirs[0]).state, ListingState::Fresh);
         assert_eq!(index.list(&dirs[1]).state, ListingState::Missing);
+    }
+
+    // ---- semantics merged from the legacy size-tree (peek/size/debit) -----
+
+    fn tree_with_edges(index: &FolderIndex, edges: &[(&str, &str)]) {
+        let nodes: Vec<ScanNode> = edges
+            .iter()
+            .map(|(child, parent)| ScanNode {
+                path: (*child).into(),
+                parent: Some((*parent).into()),
+                is_dir: true,
+                size: None,
+                exact: true,
+            })
+            .collect();
+        index.apply_scan_nodes(&nodes);
+    }
+
+    #[test]
+    fn parents_are_the_sum_of_their_children() {
+        let index = FolderIndex::default();
+        tree_with_edges(&index, &[("/a/b", "/a"), ("/a/c", "/a"), ("/a", "/")]);
+        index.apply_size("/a/b", 100, true);
+        index.apply_size("/a/c", 50, true);
+        index.apply_size("/a", 150, true);
+        assert_eq!(index.size("/a").size, Some(150));
+        assert_eq!(index.size("/").size, Some(150));
+        assert!(!index.size("/").exact);
+    }
+
+    #[test]
+    fn an_exact_parent_is_not_shrunk_by_child_sums() {
+        let index = FolderIndex::default();
+        tree_with_edges(&index, &[("/a/b", "/a"), ("/a/c", "/a"), ("/a", "/")]);
+        index.apply_size("/a", 1_000, true);
+        index.apply_size("/a/b", 10, true);
+        assert_eq!(index.size("/a").size, Some(1_000));
+        assert!(index.size("/a").exact);
+    }
+
+    #[test]
+    fn debiting_a_child_updates_its_ancestors() {
+        let index = FolderIndex::default();
+        tree_with_edges(&index, &[("/a/b", "/a"), ("/a/c", "/a"), ("/a", "/")]);
+        index.apply_size("/a/b", 100, true);
+        index.apply_size("/a", 100, true);
+        index.debit("/a/b", 40);
+        assert_eq!(index.size("/a/b").size, Some(60));
+        assert_eq!(index.size("/a").size, Some(60));
+    }
+
+    #[test]
+    fn a_late_child_updates_every_ancestor() {
+        let index = FolderIndex::default();
+        tree_with_edges(&index, &[("/a/b", "/a"), ("/a/c", "/a"), ("/a", "/")]);
+        index.apply_size("/a/b", 10, true);
+        index.apply_size("/a/c", 10, true);
+        assert_eq!(index.size("/").size, Some(20));
+        // The child turns out to be much larger than the first measurement.
+        index.apply_size("/a/c", 10_000, true);
+        assert_eq!(index.size("/a").size, Some(10_010));
+        assert_eq!(index.size("/").size, Some(10_010));
+    }
+
+    #[test]
+    fn debiting_a_file_path_debits_its_ancestors_only() {
+        let index = FolderIndex::default();
+        tree_with_edges(&index, &[("/a", "/")]);
+        index.apply_size("/a", 100, true);
+        // A file is not a tree node; only ancestors are debited.
+        index.debit("/a/file.bin", 30);
+        assert_eq!(index.size("/a").size, Some(70));
     }
 }

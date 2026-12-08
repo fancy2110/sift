@@ -638,7 +638,6 @@ fn pump_events(
             } => {
                 if !pending {
                     if let Some(path) = dir_paths.get(&key.to_string()) {
-                        crate::size_tree::record_scan_dir(path, new_size.dominant());
                         if let Some(services) = app.try_state::<AppServices>() {
                             services
                                 .store
