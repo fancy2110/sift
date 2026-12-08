@@ -217,6 +217,10 @@ pub(crate) fn analyze_current_with(
     let tree = manager
         .last_tree()
         .ok_or_else(|| "err.noScanYet".to_string())?;
+    // Pending authorization decisions are what keep the tree alive after this
+    // analysis: read them at the start so a card resolved while the analysis
+    // runs cannot free the tree under an in-flight refresh walk.
+    let pending_at_start = manager.pending_permissions();
 
     let settings = services.store.settings();
     let policy = AnalysisPolicy {
@@ -281,8 +285,13 @@ pub(crate) fn analyze_current_with(
     // The scan tree is only needed to run this analysis; once the report is
     // in hand, release it (and the lingering coordinator) so the arena tree
     // is not pinned in memory until the next scan. Browsing and sizes keep
-    // working from the Store snapshot.
-    manager.release_scan_tree();
+    // working from the Store snapshot. The tree stays while the scan is still
+    // walking (a mid-scan refresh analysis) or while any authorization
+    // decision is pending: the user may still grant a card after the scan
+    // finished, and that refresh + re-analysis needs it.
+    if pending_at_start == 0 && !manager.is_running() {
+        manager.release_scan_tree(&tree);
+    }
 
     // Requirement 2: persist what is definitively cleanable plus the verdicts.
     services.store.record_analysis(&report, now_ms());
