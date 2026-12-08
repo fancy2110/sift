@@ -397,7 +397,9 @@ fn clean_safe_items_blocking(app: &AppHandle) {
         .collect();
 
     if entries.is_empty() {
-        let key = if manager.last_tree().is_some() {
+        // The scan tree is released after analysis; a persisted root still
+        // means a scan happened, so "nothing safe" is the honest message.
+        let key = if manager.last_root().is_some() {
             "tray.nothingSafe"
         } else {
             "tray.noScanYet"

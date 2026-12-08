@@ -278,6 +278,12 @@ pub(crate) fn analyze_current_with(
             .retain(|item| !dismissed.contains(&item.candidate.key));
     }
 
+    // The scan tree is only needed to run this analysis; once the report is
+    // in hand, release it (and the lingering coordinator) so the arena tree
+    // is not pinned in memory until the next scan. Browsing and sizes keep
+    // working from the Store snapshot.
+    manager.release_scan_tree();
+
     // Requirement 2: persist what is definitively cleanable plus the verdicts.
     services.store.record_analysis(&report, now_ms());
 

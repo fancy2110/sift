@@ -208,6 +208,19 @@ impl ScanManager {
         self.last_tree.lock().unwrap().clone()
     }
 
+    /// End the lingering scan coordinator and release the last scan tree.
+    ///
+    /// Called after an analysis so the arena tree (up to hundreds of MiB on a
+    /// full volume) is not retained for the lifetime of the app. Browsing and
+    /// the size index keep working from the Store snapshot; a re-analysis
+    /// needs a new scan, and a replacing scan installs a fresh tree anyway.
+    pub fn release_scan_tree(&self) {
+        if let Some(control) = self.control.lock().unwrap().take() {
+            control.shutdown();
+        }
+        self.last_tree.lock().unwrap().take();
+    }
+
     pub fn last_root(&self) -> Option<PathBuf> {
         self.last_root.lock().unwrap().clone()
     }
@@ -956,5 +969,22 @@ mod tests {
         assert!(manager.last_root().is_none());
         assert_eq!(manager.next_scan_id(), ScanId(1));
         assert_eq!(manager.next_scan_id(), ScanId(2));
+    }
+
+    #[test]
+    fn releasing_the_scan_tree_drops_tree_and_control() {
+        let manager = ScanManager::new();
+        let root = std::path::PathBuf::from("/tmp");
+        let key = NodeKey::from_path(&root);
+        let tree = Arc::new(Mutex::new(ScanTree::new(
+            key,
+            &root,
+            sift_core::TreeConfig::default(),
+        )));
+        *manager.last_tree.lock().unwrap() = Some(Arc::clone(&tree));
+        assert!(manager.last_tree().is_some());
+        manager.release_scan_tree();
+        assert!(manager.last_tree().is_none());
+        assert!(manager.control.lock().unwrap().is_none());
     }
 }
