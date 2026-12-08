@@ -452,7 +452,7 @@ impl FolderIndex {
             .iter()
             .filter_map(|child| self.node(child))
             .collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_key(|node| node.name.to_lowercase());
         out
     }
 
@@ -729,7 +729,7 @@ impl FolderIndex {
             .keys()
             .map(|path| (path.matches('/').count(), path.clone()))
             .collect();
-        parents.sort_by(|a, b| b.0.cmp(&a.0));
+        parents.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         let mut sizes = self.sizes.lock().unwrap();
         let mut changes = Vec::new();
         for (_, parent) in parents {
