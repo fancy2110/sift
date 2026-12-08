@@ -1342,8 +1342,14 @@ class AppStore {
         this.selectedIds = next;
       } catch (error) {
         // Startup adoption must stay silent: "no scan yet" is a normal state,
-        // not something to interrupt the first screen with.
-        if (!quiet) this.toastError(t('toast.analyzeFailed', [tr(String(error))]));
+        // not something to interrupt the first screen with. The backend also
+        // releases the scan tree once a completed analysis has no pending
+        // authorization decisions, so a later re-analysis (scheduled pass,
+        // cleanup-rule run) legitimately reports noScanYet again — that is not
+        // a user-facing failure either.
+        if (!quiet && String(error) !== 'err.noScanYet') {
+          this.toastError(t('toast.analyzeFailed', [tr(String(error))]));
+        }
       } finally {
         this.analysisRun = null;
       }
