@@ -80,6 +80,9 @@ pub struct ProgressInfo {
 #[serde(rename_all = "camelCase")]
 pub struct SizedInfo {
     pub id: String,
+    /// Path of the sized directory, when the pump still knows it. Lets the
+    /// front end update a node by path without maintaining a path→id map.
+    pub path: Option<String>,
     /// New size, or `None` for a status-only update that must not change the
     /// last size the UI already showed.
     pub size: Option<u64>,
@@ -451,7 +454,14 @@ fn pump_events(
 
     // Live index: the engine reports sizes by node key, so keep the path for
     // every directory it announces and feed the core size tree as they close.
+    // Entries are removed as soon as a directory is sized (and not parked
+    // awaiting a permission decision), so the map holds the scan frontier
+    // instead of every directory ever announced.
     let mut dir_paths: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Directories parked pending a permission decision. They are settled at
+    // zero during the walk but may be re-measured by a refresh walk later, so
+    // their dir_paths entry must survive until the decision resolves.
+    let mut awaiting: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let mut discovered: Vec<NodeInfo> = vec![root_info];
     let mut sized: Vec<SizedInfo> = Vec::new();
@@ -574,6 +584,7 @@ fn pump_events(
                 // The directory itself is known and still filling in.
                 sized.push(SizedInfo {
                     id: dir.key.to_string(),
+                    path: Some(dir.path.clone()),
                     size: Some(dir.size.dominant()),
                     pending: true,
                     status: NodeStatus::Ok,
@@ -636,8 +647,10 @@ fn pump_events(
                 estimated,
                 ..
             } => {
+                let key_text = key.to_string();
+                let path = dir_paths.get(&key_text).cloned();
                 if !pending {
-                    if let Some(path) = dir_paths.get(&key.to_string()) {
+                    if let Some(path) = path.as_deref() {
                         if let Some(services) = app.try_state::<AppServices>() {
                             services
                                 .store
@@ -645,9 +658,16 @@ fn pump_events(
                                 .apply_measured_size(path, new_size.dominant(), true);
                         }
                     }
+                    // A closed directory is done unless it is still parked
+                    // awaiting a permission decision; release its path early
+                    // so the scan does not retain every directory forever.
+                    if !awaiting.contains(&key_text) {
+                        dir_paths.remove(&key_text);
+                    }
                 }
                 sized.push(SizedInfo {
-                    id: key.to_string(),
+                    id: key_text,
+                    path,
                     size: Some(new_size.dominant()),
                     pending,
                     status: if estimated {
@@ -660,8 +680,13 @@ fn pump_events(
             ScanEvent::DirectoryClosed { key, status, .. } => {
                 // The final size arrives through the `DirectorySized` flush;
                 // publish only the terminal status.
+                let key_text = key.to_string();
+                if status != DirCloseStatus::Awaiting {
+                    awaiting.remove(&key_text);
+                }
                 sized.push(SizedInfo {
-                    id: key.to_string(),
+                    id: key_text.clone(),
+                    path: dir_paths.get(&key_text).cloned(),
                     size: None,
                     pending: false,
                     status: match status {
@@ -686,7 +711,9 @@ fn pump_events(
             }
             ScanEvent::Calibrated { key, size, .. } => {
                 // Exact size of a previously predicted giant directory.
-                if let Some(path) = dir_paths.get(&key.to_string()) {
+                let key_text = key.to_string();
+                let path = dir_paths.get(&key_text).cloned();
+                if let Some(path) = path.as_deref() {
                     if let Some(services) = app.try_state::<AppServices>() {
                         services
                             .store
@@ -695,7 +722,8 @@ fn pump_events(
                     }
                 }
                 sized.push(SizedInfo {
-                    id: key.to_string(),
+                    id: key_text,
+                    path,
                     size: Some(size.dominant()),
                     pending: false,
                     status: NodeStatus::Ok,
@@ -704,6 +732,7 @@ fn pump_events(
             ScanEvent::PermissionRequested { key, path, name, tcc, .. } => {
                 // Ask the front end to drive an NSOpenPanel grant or a skip;
                 // mark the parked node without touching its last known size.
+                awaiting.insert(key.to_string());
                 permissions.push(PermissionInfo {
                     id: key.to_string(),
                     path,
@@ -712,6 +741,7 @@ fn pump_events(
                 });
                 sized.push(SizedInfo {
                     id: key.to_string(),
+                    path: None,
                     size: None,
                     pending: false,
                     status: NodeStatus::Awaiting,

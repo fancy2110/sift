@@ -9,7 +9,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
 use tauri::State;
 
 use crate::analyze::AppServices;
@@ -130,7 +129,7 @@ pub async fn scan_index_ingest(
             return;
         }
         for entry in &entries {
-            if !std::path::Path::new(&entry.path).is_absolute() {
+            if !entry.is_dir || !std::path::Path::new(&entry.path).is_absolute() {
                 continue;
             }
             // Scan totals are useful immediately, but a scan can stop at a
