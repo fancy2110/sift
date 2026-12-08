@@ -107,7 +107,7 @@
     const insight = store.insightFor(c.node.id);
     if (c.inQueue && insight) {
       store.toggleSelected(insight.id);
-      store.toast(t('list.removedFromQueue', [c.node.name]));
+      store.toast(t('list.removedFromQueue', [nameOfPath(c.node.path)]));
     } else {
       store.addManualCandidate(c.node);
     }
@@ -117,6 +117,11 @@
     const c = listCtx;
     listCtx = null;
     if (c) store.addRoutineFromNode(c.node);
+  }
+
+  function nameOfPath(path: string): string {
+    if (path === '/' || path === '') return '/';
+    return path.slice(path.lastIndexOf('/') + 1);
   }
 
   function ago(ts: number): string {

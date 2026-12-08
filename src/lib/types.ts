@@ -3,20 +3,32 @@ export type Risk = 'safe' | 'review' | 'keep';
 /** Measurement state of a directory node. */
 export type NodeStatus = 'ok' | 'estimated' | 'denied' | 'awaiting';
 
-/** A live filesystem node streamed in by the backend scanner. */
+/**
+ * A directory record stored in the scan tree. Kept deliberately slim: a full
+ * volume holds millions of records, so every field costs ~10 B of JS heap per
+ * directory. `name` derives from `path`, the parent id resolves through the
+ * path index, and `ext` derives from the name, so none of them are stored.
+ */
 export interface Node {
   id: string;
-  parentId: string | null;
-  name: string;
   path: string;
   isDir: boolean;
   size: number;
-  modifiedMs: number | null;
   deletable: boolean;
   /** Directory whose subtree scan hasn't finished. */
   pending: boolean;
   status: NodeStatus;
-  ext?: string;
+}
+
+/**
+ * Full node shape as it arrives over IPC (scan batches and on-demand file
+ * listings). The scan tree stores only the slim `Node` above; the extra fields
+ * are used transiently (or ignored) on ingest.
+ */
+export interface WireNode extends Node {
+  parentId: string | null;
+  name: string;
+  modifiedMs: number | null;
 }
 
 /** One analyzed candidate, exactly the backend FindingDto shape. */

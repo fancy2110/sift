@@ -86,7 +86,8 @@ import type {
   Routine,
   RoutineSuggestion,
   VolumeInfo,
-  EnvironmentSummary
+  EnvironmentSummary,
+  WireNode
 } from './types';
 import { t, tr, renderStoreWarning, i18n } from './i18n.svelte';
 import { startupMark } from './startup';
@@ -312,16 +313,26 @@ class AppStore {
     while (cur && !guard.has(cur.id)) {
       guard.add(cur.id);
       chain.unshift(cur);
-      cur = cur.parentId
-        ? (this.nodeRecords.get(cur.parentId) ?? null)
-        : null;
+      const parentId = this.parentIdOf(cur);
+      cur = parentId ? (this.nodeRecords.get(parentId) ?? null) : null;
     }
     return chain;
   }
 
   /** Drill segments below the scan root (drives explorer crumbs). */
   get drillPath(): string[] {
-    return this.breadcrumbs.slice(1).map((n) => n.name);
+    return this.breadcrumbs.slice(1).map((n) => nameOf(n.path));
+  }
+
+  /**
+   * Parent id of a scan node, resolved through the path index instead of a
+   * stored field. Returns null for the scan root (its parent path is outside
+   * the tree) and for nodes whose parent has already been pruned.
+   */
+  private parentIdOf(node: Node | null | undefined): string | null {
+    if (!node) return null;
+    const parentPath = parentPathOf(node.path);
+    return parentPath ? (this.pathToId.get(parentPath) ?? null) : null;
   }
 
   /**
@@ -642,7 +653,7 @@ class AppStore {
   drillInto(name: string) {
     const target = this.currentNode
       ? (this.childIds.get(this.currentNode.id) ?? []).find(
-          (id) => this.nodeRecords.get(id)?.name === name
+          (id) => nameOf(this.nodeRecords.get(id)?.path ?? '') === name
         )
       : undefined;
     const targetNode = target ? this.nodeRecords.get(target) : null;
@@ -798,16 +809,28 @@ class AppStore {
       // The pump only forwards directory entries; keep the guard anyway.
       if (!incoming.isDir) continue;
       const first = !this.rootId;
-      const node: Node = { ...incoming, ext: extOf(incoming.name) };
+      // Slim record: the full WireNode carries name / parentId / modifiedMs
+      // that the tree derives or uses transiently (see the Node type).
+      const node: Node = {
+        id: incoming.id,
+        path: incoming.path,
+        isDir: incoming.isDir,
+        size: incoming.size,
+        deletable: incoming.deletable,
+        pending: incoming.pending,
+        status: incoming.status
+      };
       this.nodeRecords.set(node.id, node);
       this.pathToId.set(node.path, node.id);
-      if (node.parentId) {
-        const list = this.childIds.get(node.parentId);
+      // The backend streams parents before children, so the transient parent
+      // id is enough to keep the child index complete.
+      if (incoming.parentId) {
+        const list = this.childIds.get(incoming.parentId);
         if (list) {
           if (!list.includes(node.id)) list.push(node.id);
-        } else this.childIds.set(node.parentId, [node.id]);
+        } else this.childIds.set(incoming.parentId, [node.id]);
       }
-      if (first && node.parentId === null) {
+      if (first && incoming.parentId === null) {
         this.rootId = node.id;
         this.currentNodeId = node.id;
         // The scan root is the explorer's initial folder.
@@ -1632,10 +1655,11 @@ class AppStore {
     const detach = new Map<string, string[]>();
     for (const id of remove) {
       const node = this.nodeRecords.get(id);
-      if (node?.parentId && !remove.has(node.parentId)) {
-        const list = detach.get(node.parentId) ?? [];
+      const parentId = this.parentIdOf(node);
+      if (parentId && !remove.has(parentId)) {
+        const list = detach.get(parentId) ?? [];
         list.push(id);
-        detach.set(node.parentId, list);
+        detach.set(parentId, list);
       }
     }
 
@@ -1647,7 +1671,7 @@ class AppStore {
     // the explorer stops showing bytes that are already gone.
     const sizeDeltas = prunedSizeDeltas(
       remove,
-      (id) => this.nodeRecords.get(id)?.parentId ?? null,
+      (id) => this.parentIdOf(this.nodeRecords.get(id)),
       (id) => this.nodeRecords.get(id)?.size
     );
     for (const [id, delta] of sizeDeltas) {
@@ -1661,7 +1685,7 @@ class AppStore {
     let nextCurrent: string | null = null;
     if (this.currentNodeId && remove.has(this.currentNodeId)) {
       nextCurrent = findSurvivingAncestor(this.currentNodeId, remove, (id) =>
-        this.nodeRecords.get(id)?.parentId ?? null
+        this.parentIdOf(this.nodeRecords.get(id))
       );
     }
 
@@ -1699,7 +1723,7 @@ class AppStore {
   /** Add a node to the deletion queue via the backend user-mark path. */
   async addManualCandidate(node: Node) {
     if (!node.deletable) {
-      this.toastError(t('toast.noDeletePermission', [node.name]));
+      this.toastError(t('toast.noDeletePermission', [nameOf(node.path)]));
       return;
     }
     const existing = this.findingsById.get(node.id);
@@ -1707,7 +1731,7 @@ class AppStore {
       const next = new Set(this.selectedIds);
       next.add(existing.id);
       this.selectedIds = next;
-      this.toast(t('toast.addedToQueue', [node.name]));
+      this.toast(t('toast.addedToQueue', [nameOf(node.path)]));
       return;
     }
     try {
@@ -1718,9 +1742,9 @@ class AppStore {
       const next = new Set(this.selectedIds);
       next.add(finding.id);
       this.selectedIds = next;
-      this.toast(t('toast.addedToQueue', [node.name]));
+      this.toast(t('toast.addedToQueue', [nameOf(node.path)]));
     } catch (error) {
-      this.toastError(t('toast.cannotAdd', [node.name, String(error)]));
+      this.toastError(t('toast.cannotAdd', [nameOf(node.path), String(error)]));
     }
   }
 
@@ -1945,9 +1969,9 @@ class AppStore {
   /** Add one Explorer item (a folder or file) as a path-based routine. */
   async addRoutineFromNode(node: Node) {
     try {
-      await saveRoutine(node.name, '', node.size, node.path);
+      await saveRoutine(nameOf(node.path), '', node.size, node.path);
       await this.loadRoutines();
-      this.toast(t('toast.routineSaved', [node.name]));
+      this.toast(t('toast.routineSaved', [nameOf(node.path)]));
     } catch (error) {
       this.toastError(t('toast.settingsFailed', [String(error)]));
     }
@@ -2050,10 +2074,25 @@ class AppStore {
   }
 }
 
-function extOf(name: string): string {
-  const lower = name.toLowerCase();
-  const idx = lower.lastIndexOf('.');
-  return idx >= 0 ? lower.slice(idx) : '';
+/**
+ * Last path segment of a directory, used wherever a scan node's display name
+ * is needed (scan nodes no longer store a `name` field).
+ */
+function nameOf(path: string): string {
+  if (path === '/' || path === '') return '/'; // volume root
+  const slash = path.lastIndexOf('/');
+  return slash < 0 ? path : path.slice(slash + 1);
+}
+
+/**
+ * Parent directory path of a scan node. The root volume has no parent; paths
+ * with a single segment (e.g. `/Users`) belong to the volume root `/`.
+ */
+function parentPathOf(path: string): string | null {
+  if (path === '/' || path === '') return null;
+  const slash = path.lastIndexOf('/');
+  if (slash <= 0) return '/';
+  return path.slice(0, slash);
 }
 
 function formatSize(bytes: number): string {

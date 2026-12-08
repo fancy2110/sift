@@ -16,7 +16,8 @@ import type {
   UninstallManifest,
   RestoreReport,
   PmActionPlan,
-  PmRunReport
+  PmRunReport,
+  WireNode
 } from './types';
 
 // ---- transport selection ----------------------------------------------------
@@ -289,8 +290,8 @@ export function dirSizes(paths: string[]): Promise<DirSize[]> {
   return call<DirSize[]>('dir_sizes', { paths });
 }
 
-export function listDirFiles(path: string): Promise<Node[]> {
-  return call<Node[]>('list_dir_files', { path });
+export function listDirFiles(path: string): Promise<WireNode[]> {
+  return call<WireNode[]>('list_dir_files', { path });
 }
 
 /**
@@ -614,7 +615,7 @@ export interface PermissionRequest {
 
 export interface BatchUpdate {
   epoch: number;
-  discovered: Node[];
+  discovered: WireNode[];
   sized: {
     id: string;
     size: number | null;

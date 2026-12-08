@@ -18,10 +18,10 @@ import type {
   Finding,
   HistoryEntry,
   MonitorStatus,
-  Node,
   Routine,
   RoutineSuggestion,
-  VolumeInfo
+  VolumeInfo,
+  WireNode
 } from '../types';
 import type { CleanupRule } from '../ipc';
 
@@ -408,8 +408,8 @@ export function createMockBackend(bus: EventBus): MockBackend {
     state.timers = [];
   };
 
-  /** Turn a mock dir into the Node shape streamed by the real scanner. */
-  const dirNode = (dir: MockDir, pending: boolean): Node => ({
+  /** Turn a mock dir into the WireNode shape streamed by the real scanner. */
+  const dirNode = (dir: MockDir, pending: boolean): WireNode => ({
     id: dir.id,
     parentId: dir.parentId,
     name: dir.name,
@@ -419,11 +419,10 @@ export function createMockBackend(bus: EventBus): MockBackend {
     modifiedMs: dir.mtimeMs,
     deletable: true,
     pending,
-    status: pending ? 'awaiting' : 'ok',
-    ext: undefined
+    status: pending ? 'awaiting' : 'ok'
   });
 
-  const fileNode = (dirPath: string, file: MockFile): Node => {
+  const fileNode = (dirPath: string, file: MockFile): WireNode => {
     const path = `${dirPath}/${file.name}`;
     return {
       id: idFor(path),
@@ -435,8 +434,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
       modifiedMs: file.mtimeMs,
       deletable: true,
       pending: false,
-      status: 'ok',
-      ext: extOf(file.name)
+      status: 'ok'
     };
   };
 
@@ -458,7 +456,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
         id: dir.id,
         size: dir.size,
         pending: options.pending,
-        status: (options.pending ? 'awaiting' : 'ok') as Node['status']
+        status: (options.pending ? 'awaiting' : 'ok') as WireNode['status']
       })),
       permissions: [],
       progress: {
