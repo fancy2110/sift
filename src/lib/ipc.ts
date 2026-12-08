@@ -618,6 +618,8 @@ export interface BatchUpdate {
   discovered: WireNode[];
   sized: {
     id: string;
+    /** Directory path, when the pump still knows it (SizedInfo.path). */
+    path: string | null;
     size: number | null;
     pending: boolean;
     status: Node['status'];

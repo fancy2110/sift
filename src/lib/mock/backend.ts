@@ -454,6 +454,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
       discovered: dirs.map((dir) => dirNode(dir, options.pending)),
       sized: dirs.map((dir) => ({
         id: dir.id,
+        path: dir.path,
         size: dir.size,
         pending: options.pending,
         status: (options.pending ? 'awaiting' : 'ok') as WireNode['status']
