@@ -5,7 +5,8 @@
 //! The I/O side (fetch queue) fills the index and publishes a revision; every
 //! consumer can subscribe and refresh from the same snapshot.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
@@ -109,6 +110,8 @@ struct FolderListing {
     resolved: String,
     entries: Vec<FolderEntry>,
     at_ms: i64,
+    /// Monotonic insertion counter for O(log n) LRU eviction.
+    tick: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +175,11 @@ impl TreeValidation {
 #[derive(Debug)]
 pub struct FolderIndex {
     listings: Mutex<HashMap<String, FolderListing>>,
+    /// Min-heap of (tick, path) in insertion order; stale entries (a path
+    /// re-listed or dropped) are skipped lazily during eviction, so the LRU
+    /// eviction is O(log n) instead of a full scan of every listing.
+    evict_heap: Mutex<BinaryHeap<Reverse<(u64, String)>>>,
+    evict_clock: AtomicU64,
     sizes: Mutex<HashMap<String, SizeRecord>>,
     nodes: Mutex<HashMap<String, NodeRecord>>,
     children: Mutex<HashMap<String, HashSet<String>>>,
@@ -187,6 +195,8 @@ impl Default for FolderIndex {
     fn default() -> Self {
         Self {
             listings: Mutex::new(HashMap::new()),
+            evict_heap: Mutex::new(BinaryHeap::new()),
+            evict_clock: AtomicU64::new(0),
             sizes: Mutex::new(HashMap::new()),
             nodes: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
@@ -239,23 +249,34 @@ impl FolderIndex {
     ) -> FolderChange {
         {
             let mut listings = self.listings.lock().unwrap();
+            let mut evict_heap = self.evict_heap.lock().unwrap();
             if !listings.contains_key(requested) && listings.len() >= MAX_LISTINGS {
-                if let Some(oldest) = listings
-                    .iter()
-                    .min_by_key(|(_, listing)| listing.at_ms)
-                    .map(|(path, _)| path.clone())
-                {
-                    listings.remove(&oldest);
+                // Pop the oldest entry, skipping stale heap records (a path
+                // that was re-listed or dropped since). Amortized O(log n).
+                while let Some(Reverse((tick, path))) = evict_heap.peek() {
+                    let (tick, path) = (*tick, path.clone());
+                    evict_heap.pop();
+                    if listings
+                        .get(&path)
+                        .map(|listing| listing.tick == tick)
+                        .unwrap_or(false)
+                    {
+                        listings.remove(&path);
+                        break;
+                    }
                 }
             }
+            let tick = self.evict_clock.fetch_add(1, Ordering::Relaxed) + 1;
             listings.insert(
                 requested.to_string(),
                 FolderListing {
                     resolved: resolved.to_string(),
                     entries: entries.clone(),
                     at_ms: now_ms(),
+                    tick,
                 },
             );
+            evict_heap.push(Reverse((tick, requested.to_string())));
         }
         self.register_listing(requested, &entries);
         self.snapshot_dirty.store(true, Ordering::Relaxed);
@@ -477,6 +498,7 @@ impl FolderIndex {
     pub fn clear(&self) {
         self.snapshot_dirty.store(true, Ordering::Relaxed);
         self.listings.lock().unwrap().clear();
+        self.evict_heap.lock().unwrap().clear();
         self.sizes.lock().unwrap().clear();
         self.nodes.lock().unwrap().clear();
         self.children.lock().unwrap().clear();
@@ -916,6 +938,9 @@ impl FolderIndex {
                     resolved,
                     entries,
                     at_ms,
+                    // Restored listings are re-ranked lazily on their next
+                    // apply; the eviction heap starts empty.
+                    tick: 0,
                 },
             );
         }
@@ -1604,5 +1629,28 @@ mod tests {
         index.remove_path("/x");
         assert_eq!(index.list("/x").state, ListingState::Missing);
         assert_eq!(index.size("/x").state, ListingState::Missing);
+    }
+
+    #[test]
+    fn the_listing_cache_evicts_the_oldest_entry_first() {
+        let index = FolderIndex::default();
+        let root = "/evict";
+        let dirs: Vec<String> = (0..MAX_LISTINGS + 2)
+            .map(|index| format!("{root}/d{index:04}"))
+            .collect();
+        for dir in &dirs {
+            index.apply(dir, dir, vec![]);
+        }
+        // The two oldest entries were evicted; every remaining one is Fresh.
+        assert_eq!(index.list(&dirs[0]).state, ListingState::Missing);
+        assert_eq!(index.list(&dirs[1]).state, ListingState::Missing);
+        for dir in dirs.iter().skip(2) {
+            assert_eq!(index.list(dir).state, ListingState::Fresh);
+        }
+        // A re-listed evicted path is served again and no longer evicts
+        // anything extra.
+        index.apply(&dirs[0], &dirs[0], vec![]);
+        assert_eq!(index.list(&dirs[0]).state, ListingState::Fresh);
+        assert_eq!(index.list(&dirs[1]).state, ListingState::Missing);
     }
 }
