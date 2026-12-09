@@ -86,7 +86,8 @@ import type {
   Routine,
   RoutineSuggestion,
   VolumeInfo,
-  EnvironmentSummary
+  EnvironmentSummary,
+  WireNode
 } from './types';
 import { t, tr, renderStoreWarning, i18n } from './i18n.svelte';
 import { startupMark } from './startup';
@@ -149,17 +150,19 @@ class AppStore {
    * volume holds well over a million directories; wrapping every record in a
    * deep $state proxy costs gigabytes. Only the open folder's entries are
    * exposed reactively (`listEntries`); other records are looked up on demand.
+   *
+   * Single path-keyed map: the backend sized updates carry the path, so the
+   * front end no longer keeps a separate path→id index. The node itself keeps
+   * its id for findings / permission-request bookkeeping.
    */
-  nodeRecords = new Map<string, Node>();
-  /** Directory id -> ids of its directory children (plain index). */
+  nodeByPath = new Map<string, Node>();
+  /** Directory id -> paths of its directory children (plain index). */
   childIds = new Map<string, string[]>();
-  /** Path -> id, so external events (auto-clean finished) resolve in O(1). */
-  pathToId = new Map<string, string>();
   rootId: string | null = null;
-  // Reactive: the explorer crumbs are derived from this id. A plain field
+  // Reactive: the explorer crumbs are derived from this path. A plain field
   // would leave drillPath/breadcrumbs stale after a drill because Svelte's
   // fine-grained updates only re-run expressions that read some $state.
-  currentNodeId = $state<string | null>(null);
+  currentNodePath = $state<string | null>(null);
   /** File entries of the open folder (fetched live; merged into listEntries). */
   currentFiles: Node[] = [];
   /** Reactive slice: entries of the open folder, folders first then size. */
@@ -300,8 +303,8 @@ class AppStore {
   }
 
   get currentNode(): Node | null {
-    return this.currentNodeId
-      ? (this.nodeRecords.get(this.currentNodeId) ?? null)
+    return this.currentNodePath
+      ? (this.nodeByPath.get(this.currentNodePath) ?? null)
       : null;
   }
 
@@ -312,16 +315,25 @@ class AppStore {
     while (cur && !guard.has(cur.id)) {
       guard.add(cur.id);
       chain.unshift(cur);
-      cur = cur.parentId
-        ? (this.nodeRecords.get(cur.parentId) ?? null)
-        : null;
+      cur = this.parentNodeOf(cur);
     }
     return chain;
   }
 
   /** Drill segments below the scan root (drives explorer crumbs). */
   get drillPath(): string[] {
-    return this.breadcrumbs.slice(1).map((n) => n.name);
+    return this.breadcrumbs.slice(1).map((n) => nameOf(n.path));
+  }
+
+  /**
+   * Parent node of a scan node, resolved through the path-keyed map instead
+   * of a stored field. Returns null for the scan root (its parent path is
+   * outside the tree) and for nodes whose parent has already been pruned.
+   */
+  private parentNodeOf(node: Node | null | undefined): Node | null {
+    if (!node) return null;
+    const parentPath = parentPathOf(node.path);
+    return parentPath ? (this.nodeByPath.get(parentPath) ?? null) : null;
   }
 
   /**
@@ -330,13 +342,14 @@ class AppStore {
    * bounded by the open folder's entry count instead of tree size.
    */
   private rebuildCurrentEntries() {
-    if (!this.currentNodeId) {
+    const cur = this.currentNode;
+    if (!cur) {
       this.listEntries = [];
       return;
     }
     const dirs: Node[] = [];
-    for (const id of this.childIds.get(this.currentNodeId) ?? []) {
-      const node = this.nodeRecords.get(id);
+    for (const path of this.childIds.get(cur.id) ?? []) {
+      const node = this.nodeByPath.get(path);
       if (node) dirs.push(node);
     }
     this.listEntries = [...dirs, ...this.currentFiles]
@@ -443,7 +456,7 @@ class AppStore {
       onScanBatch((batch) => this.handleBatch(batch)),
       onScanDone((event) => this.handleScanDone(event)),
       onScanRefreshed((event) => this.handleRefreshed(event)),
-      onFsDeleted((event) => this.pruneIds(new Set([event.id]))),
+      onFsDeleted((event) => this.pruneIds(new Set([event.path]))),
       onFoldersChanged((change) => this.handleFoldersChanged(change)),
       onFoldersFailed((event) => this.handleFoldersFailed(event)),
       onSizesChanged((change) => this.handleSizeChanged(change)),
@@ -590,12 +603,11 @@ class AppStore {
   }
 
   private resetScanState() {
-    this.nodeRecords = new Map();
+    this.nodeByPath = new Map();
     this.childIds = new Map();
-    this.pathToId = new Map();
     this.findings = [];
     this.rootId = null;
-    this.currentNodeId = null;
+    this.currentNodePath = null;
     this.currentFiles = [];
     this.listEntries = [];
     this.selectedIds = new Set();
@@ -642,12 +654,12 @@ class AppStore {
   drillInto(name: string) {
     const target = this.currentNode
       ? (this.childIds.get(this.currentNode.id) ?? []).find(
-          (id) => this.nodeRecords.get(id)?.name === name
+          (path) => nameOf(path) === name
         )
       : undefined;
-    const targetNode = target ? this.nodeRecords.get(target) : null;
+    const targetNode = target ? this.nodeByPath.get(target) : null;
     if (!targetNode || !targetNode.isDir) return;
-    this.currentNodeId = targetNode.id;
+    this.currentNodePath = targetNode.path;
     this.currentFiles = [];
     this.rebuildCurrentEntries();
     setScanFocus(targetNode.path);
@@ -658,7 +670,7 @@ class AppStore {
   jumpCrumb(index: number) {
     const target = this.breadcrumbs[index + 1];
     if (target) {
-      this.currentNodeId = target.id;
+      this.currentNodePath = target.path;
       this.currentFiles = [];
       this.rebuildCurrentEntries();
       setScanFocus(target.path);
@@ -691,6 +703,8 @@ class AppStore {
         this.toast(t('toast.confirmationNeeded'), 'info');
         break;
       case 'cleanupFinished': {
+        // `removed` holds directory paths of the scan tree (the path-keyed
+        // map); finding ids stay id-keyed for the smart list.
         const removed = new Set<string>();
         const removedPaths = new Set(data.paths ?? []);
         // Findings know the id (and the size) of a removed *file*; the tree
@@ -701,12 +715,11 @@ class AppStore {
         for (const path of removedPaths) {
           const finding = findingByPath.get(path);
           if (finding) {
-            removed.add(finding.id);
+            removed.add(finding.path);
             removedFindings.push(finding);
             continue;
           }
-          const id = this.pathToId.get(path);
-          if (id) removed.add(id);
+          if (this.nodeByPath.has(path)) removed.add(path);
         }
         // Debit files that are not inside a removed directory (that subtree
         // is debited once by pruneIds).
@@ -723,9 +736,10 @@ class AppStore {
         );
         if (removed.size > 0) {
           this.pruneIds(removed);
-          this.findings = this.findings.filter((finding) => !removed.has(finding.id));
+          this.findings = this.findings.filter((finding) => !removed.has(finding.path));
+          const removedFindingIds = new Set(removedFindings.map((f) => f.id));
           this.selectedIds = new Set(
-            [...this.selectedIds].filter((id) => !removed.has(id))
+            [...this.selectedIds].filter((id) => !removedFindingIds.has(id))
           );
           this.refreshVolumes();
         }
@@ -798,18 +812,30 @@ class AppStore {
       // The pump only forwards directory entries; keep the guard anyway.
       if (!incoming.isDir) continue;
       const first = !this.rootId;
-      const node: Node = { ...incoming, ext: extOf(incoming.name) };
-      this.nodeRecords.set(node.id, node);
-      this.pathToId.set(node.path, node.id);
-      if (node.parentId) {
-        const list = this.childIds.get(node.parentId);
+      // Slim record: the full WireNode carries name / parentId / modifiedMs
+      // that the tree derives or uses transiently (see the Node type).
+      const node: Node = {
+        id: incoming.id,
+        path: incoming.path,
+        isDir: incoming.isDir,
+        size: incoming.size,
+        deletable: incoming.deletable,
+        pending: incoming.pending,
+        status: incoming.status
+      };
+      this.nodeByPath.set(node.path, node);
+      // The backend streams parents before children, so the transient parent
+      // id is enough to keep the child index complete. Child ids are stored
+      // as paths so pruning can reach the path-keyed records directly.
+      if (incoming.parentId) {
+        const list = this.childIds.get(incoming.parentId);
         if (list) {
-          if (!list.includes(node.id)) list.push(node.id);
-        } else this.childIds.set(node.parentId, [node.id]);
+          if (!list.includes(node.path)) list.push(node.path);
+        } else this.childIds.set(incoming.parentId, [node.path]);
       }
-      if (first && node.parentId === null) {
+      if (first && incoming.parentId === null) {
         this.rootId = node.id;
-        this.currentNodeId = node.id;
+        this.currentNodePath = node.path;
         // The scan root is the explorer's initial folder.
         this.rebuildCurrentEntries();
         this.refreshCurrentFiles();
@@ -817,7 +843,11 @@ class AppStore {
     }
 
     for (const sized of batch.sized) {
-      const node = this.nodeRecords.get(sized.id);
+      // SizedInfo.path lets the pump update a node by path; a missing path
+      // (pre-#182 backend, or a directory the pump no longer knows) cannot be
+      // resolved without an id index and is skipped.
+      if (!sized.path) continue;
+      const node = this.nodeByPath.get(sized.path);
       if (node) {
         // `null` size marks a status-only update; keep the last known size.
         if (sized.size !== null) node.size = sized.size;
@@ -854,9 +884,7 @@ class AppStore {
    * trustworthy total and fall back to the lazy walk.
    */
   private treeSize(path: string): number | undefined {
-    const id = this.pathToId.get(path);
-    if (!id) return undefined;
-    const node = this.nodeRecords.get(id);
+    const node = this.nodeByPath.get(path);
     if (!node || !node.isDir || node.pending) return undefined;
     if (node.status !== 'ok' && node.status !== 'estimated') return undefined;
     return node.size;
@@ -1133,14 +1161,14 @@ class AppStore {
   private async refreshCurrentFiles() {
     const node = this.currentNode;
     if (!node) return;
-    let entries: Node[];
+    let entries: WireNode[];
     try {
       entries = await listDirFiles(node.path);
     } catch {
       return;
     }
     // A navigation may have happened before the reply landed.
-    if (this.currentNodeId !== node.id) return;
+    if (this.currentNodePath !== node.path) return;
     this.currentFiles = entries.filter((entry) => !entry.isDir);
     // Marked state derives from findings (see insightFor), so the re-fetched
     // copies need no annotation and can never strip an existing mark.
@@ -1216,13 +1244,12 @@ class AppStore {
 
   /** Push the finished scan's directory sizes into the shared Rust index. */
   private async ingestScanTree() {
-    const entries = [...this.nodeRecords.values()]
+    const entries = [...this.nodeByPath.values()]
       .filter((node) => node.isDir && node.size > 0)
       .map((node) => ({
         path: node.path,
         size: node.size,
-        isDir: true,
-        mtimeMs: node.modifiedMs ?? null
+        isDir: true
       }));
     for (let i = 0; i < entries.length; i += 1000) {
       try {
@@ -1315,8 +1342,14 @@ class AppStore {
         this.selectedIds = next;
       } catch (error) {
         // Startup adoption must stay silent: "no scan yet" is a normal state,
-        // not something to interrupt the first screen with.
-        if (!quiet) this.toastError(t('toast.analyzeFailed', [tr(String(error))]));
+        // not something to interrupt the first screen with. The backend also
+        // releases the scan tree once a completed analysis has no pending
+        // authorization decisions, so a later re-analysis (scheduled pass,
+        // cleanup-rule run) legitimately reports noScanYet again — that is not
+        // a user-facing failure either.
+        if (!quiet && String(error) !== 'err.noScanYet') {
+          this.toastError(t('toast.analyzeFailed', [tr(String(error))]));
+        }
       } finally {
         this.analysisRun = null;
       }
@@ -1528,7 +1561,9 @@ class AppStore {
       if (result.ok) {
         const target = targets.find((f) => f.path === result.path);
         if (target) {
-          removed.add(target.id);
+          // `removed` holds paths: pruneIds and the size bookkeeping below
+          // operate on the path-keyed scan tree.
+          removed.add(target.path);
           bytes += target.size;
         }
       } else if (result.cancelled) {
@@ -1546,25 +1581,25 @@ class AppStore {
     // inside a removed directory is already part of that subtree, so skip it
     // to avoid counting the same bytes twice.
     const removedDirs = targets
-      .filter((target) => removed.has(target.id) && target.isDir)
+      .filter((target) => removed.has(target.path) && target.isDir)
       .map((target) => `${target.path}/`);
     for (const target of targets) {
-      if (!removed.has(target.id) || target.isDir) continue;
+      if (!removed.has(target.path) || target.isDir) continue;
       if (removedDirs.some((dir) => target.path.startsWith(dir))) continue;
       this.debitFileFromAncestors(target.path, target.size);
     }
 
     this.pruneIds(removed);
-    this.findings = this.findings.filter((f) => !removed.has(f.id));
+    this.findings = this.findings.filter((f) => !removed.has(f.path));
     if (removed.size > 0) {
       // Update the shared scan data in place: subtract each removed item from
       // its cached ancestors instead of throwing the whole cache away.
       const debits = targets
-        .filter((target) => removed.has(target.id))
+        .filter((target) => removed.has(target.path))
         .map((target) => ({ path: target.path, bytes: target.size }));
       debitSizes(debits);
       for (const target of targets) {
-        if (removed.has(target.id)) applyDeletion(target.path, target.size);
+        if (removed.has(target.path)) applyDeletion(target.path, target.size);
       }
       void dirSizeDebit(debits);
     }
@@ -1574,7 +1609,7 @@ class AppStore {
     // targets (which still exist as findings) instead of the filtered list.
     const keptSelected = new Set<string>();
     for (const target of targets) {
-      if (!removed.has(target.id) && cancelledPaths.has(target.path)) {
+      if (!removed.has(target.path) && cancelledPaths.has(target.path)) {
         keptSelected.add(target.id);
       }
     }
@@ -1613,31 +1648,36 @@ class AppStore {
   }
 
   /**
-   * Remove the given nodes and every descendant, in a single pass through the
-   * parent links.
+   * Remove the given directory paths and every descendant, in a single pass
+   * through the child index. Roots are paths (the map is path-keyed); ids are
+   * resolved through the records when a parent link is needed.
    */
   private pruneIds(roots: Set<string>) {
     if (roots.size === 0) return;
     const remove = new Set(roots);
 
-    // Walk the plain child index to collect every descendant.
+    // Walk the plain child index to collect every descendant. Child paths are
+    // resolved from the path-keyed records via the child index (id -> paths).
     const queue = [...roots];
     while (queue.length > 0) {
-      const id = queue.pop()!;
-      for (const child of this.childIds.get(id) ?? []) {
-        if (remove.add(child)) queue.push(child);
+      const path = queue.pop()!;
+      const node = this.nodeByPath.get(path);
+      if (!node) continue;
+      for (const childPath of this.childIds.get(node.id) ?? []) {
+        if (remove.add(childPath)) queue.push(childPath);
       }
     }
 
     // Detach removed roots from parents that survive, before deleting records.
     const detach = new Map<string, string[]>();
-    for (const id of remove) {
-      const node = this.nodeRecords.get(id);
-      if (node?.parentId && !remove.has(node.parentId)) {
-        const list = detach.get(node.parentId) ?? [];
-        list.push(id);
-        detach.set(node.parentId, list);
-      }
+    for (const path of remove) {
+      const parentPath = parentPathOf(path);
+      if (!parentPath || remove.has(parentPath)) continue;
+      const parent = this.nodeByPath.get(parentPath);
+      if (!parent) continue;
+      const list = detach.get(parent.id) ?? [];
+      list.push(path);
+      detach.set(parent.id, list);
     }
 
     // All parent-chain lookups below must run while the node records still
@@ -1648,11 +1688,11 @@ class AppStore {
     // the explorer stops showing bytes that are already gone.
     const sizeDeltas = prunedSizeDeltas(
       remove,
-      (id) => this.nodeRecords.get(id)?.parentId ?? null,
-      (id) => this.nodeRecords.get(id)?.size
+      (path) => parentPathOf(path),
+      (path) => this.nodeByPath.get(path)?.size
     );
-    for (const [id, delta] of sizeDeltas) {
-      const node = this.nodeRecords.get(id);
+    for (const [path, delta] of sizeDeltas) {
+      const node = this.nodeByPath.get(path);
       if (node) node.size = Math.max(0, node.size - delta);
     }
 
@@ -1660,34 +1700,35 @@ class AppStore {
     // every parent lookup returns undefined, which previously left the view
     // stranded on a deleted node with an empty directory listing.
     let nextCurrent: string | null = null;
-    if (this.currentNodeId && remove.has(this.currentNodeId)) {
-      nextCurrent = findSurvivingAncestor(this.currentNodeId, remove, (id) =>
-        this.nodeRecords.get(id)?.parentId ?? null
+    if (this.currentNodePath && remove.has(this.currentNodePath)) {
+      nextCurrent = findSurvivingAncestor(
+        this.currentNodePath,
+        remove,
+        (path) => parentPathOf(path)
       );
     }
 
-    for (const id of remove) {
-      const node = this.nodeRecords.get(id);
-      if (node) this.pathToId.delete(node.path);
-      this.nodeRecords.delete(id);
-      this.childIds.delete(id);
+    for (const path of remove) {
+      const node = this.nodeByPath.get(path);
+      if (node) this.childIds.delete(node.id);
+      this.nodeByPath.delete(path);
     }
     for (const [parentId, removedChildren] of detach) {
       const list = this.childIds.get(parentId);
       if (list) {
         this.childIds.set(
           parentId,
-          list.filter((id) => !removedChildren.includes(id))
+          list.filter((childPath) => !removedChildren.includes(childPath))
         );
       }
     }
 
-    this.currentFiles = this.currentFiles.filter((file) => !remove.has(file.id));
+    this.currentFiles = this.currentFiles.filter((file) => !remove.has(file.path));
 
-    if (this.currentNodeId && remove.has(this.currentNodeId)) {
-      this.currentNodeId = nextCurrent;
+    if (this.currentNodePath && remove.has(this.currentNodePath)) {
+      this.currentNodePath = nextCurrent;
       if (nextCurrent) {
-        const node = this.nodeRecords.get(nextCurrent);
+        const node = this.nodeByPath.get(nextCurrent);
         if (node) setScanFocus(node.path);
       }
     }
@@ -1700,7 +1741,7 @@ class AppStore {
   /** Add a node to the deletion queue via the backend user-mark path. */
   async addManualCandidate(node: Node) {
     if (!node.deletable) {
-      this.toastError(t('toast.noDeletePermission', [node.name]));
+      this.toastError(t('toast.noDeletePermission', [nameOf(node.path)]));
       return;
     }
     const existing = this.findingsById.get(node.id);
@@ -1708,7 +1749,7 @@ class AppStore {
       const next = new Set(this.selectedIds);
       next.add(existing.id);
       this.selectedIds = next;
-      this.toast(t('toast.addedToQueue', [node.name]));
+      this.toast(t('toast.addedToQueue', [nameOf(node.path)]));
       return;
     }
     try {
@@ -1719,9 +1760,9 @@ class AppStore {
       const next = new Set(this.selectedIds);
       next.add(finding.id);
       this.selectedIds = next;
-      this.toast(t('toast.addedToQueue', [node.name]));
+      this.toast(t('toast.addedToQueue', [nameOf(node.path)]));
     } catch (error) {
-      this.toastError(t('toast.cannotAdd', [node.name, String(error)]));
+      this.toastError(t('toast.cannotAdd', [nameOf(node.path), String(error)]));
     }
   }
 
@@ -1816,11 +1857,10 @@ class AppStore {
       // `slash === 0` means the next ancestor is the volume root, not a
       // parent segment with an empty name.
       dir = slash === 0 ? '/' : dir.slice(0, slash);
-      const id = this.pathToId.get(dir);
-      if (id && !done.has(id)) {
-        done.add(id);
-        const node = this.nodeRecords.get(id);
-        if (node) node.size = Math.max(0, node.size - size);
+      const node = this.nodeByPath.get(dir);
+      if (node && !done.has(node.id)) {
+        done.add(node.id);
+        node.size = Math.max(0, node.size - size);
       }
       if (dir === '/') break;
     }
@@ -1946,9 +1986,9 @@ class AppStore {
   /** Add one Explorer item (a folder or file) as a path-based routine. */
   async addRoutineFromNode(node: Node) {
     try {
-      await saveRoutine(node.name, '', node.size, node.path);
+      await saveRoutine(nameOf(node.path), '', node.size, node.path);
       await this.loadRoutines();
-      this.toast(t('toast.routineSaved', [node.name]));
+      this.toast(t('toast.routineSaved', [nameOf(node.path)]));
     } catch (error) {
       this.toastError(t('toast.settingsFailed', [String(error)]));
     }
@@ -2051,10 +2091,25 @@ class AppStore {
   }
 }
 
-function extOf(name: string): string {
-  const lower = name.toLowerCase();
-  const idx = lower.lastIndexOf('.');
-  return idx >= 0 ? lower.slice(idx) : '';
+/**
+ * Last path segment of a directory, used wherever a scan node's display name
+ * is needed (scan nodes no longer store a `name` field).
+ */
+function nameOf(path: string): string {
+  if (path === '/' || path === '') return '/'; // volume root
+  const slash = path.lastIndexOf('/');
+  return slash < 0 ? path : path.slice(slash + 1);
+}
+
+/**
+ * Parent directory path of a scan node. The root volume has no parent; paths
+ * with a single segment (e.g. `/Users`) belong to the volume root `/`.
+ */
+function parentPathOf(path: string): string | null {
+  if (path === '/' || path === '') return null;
+  const slash = path.lastIndexOf('/');
+  if (slash <= 0) return '/';
+  return path.slice(0, slash);
 }
 
 function formatSize(bytes: number): string {

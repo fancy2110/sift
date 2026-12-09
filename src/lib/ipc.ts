@@ -16,7 +16,8 @@ import type {
   UninstallManifest,
   RestoreReport,
   PmActionPlan,
-  PmRunReport
+  PmRunReport,
+  WireNode
 } from './types';
 
 // ---- transport selection ----------------------------------------------------
@@ -266,11 +267,11 @@ export function dirSizePeek(paths: string[]): Promise<DirSize[]> {
   return call<DirSize[]>('dir_size_peek', { paths });
 }
 
+/** One directory total handed to the Rust size index (matches ScanEntryDto). */
 export interface ScanIndexEntry {
   path: string;
   size: number;
   isDir: boolean;
-  mtimeMs: number | null;
 }
 
 export function scanIndexIngest(entries: ScanIndexEntry[]): Promise<void> {
@@ -289,8 +290,8 @@ export function dirSizes(paths: string[]): Promise<DirSize[]> {
   return call<DirSize[]>('dir_sizes', { paths });
 }
 
-export function listDirFiles(path: string): Promise<Node[]> {
-  return call<Node[]>('list_dir_files', { path });
+export function listDirFiles(path: string): Promise<WireNode[]> {
+  return call<WireNode[]>('list_dir_files', { path });
 }
 
 /**
@@ -614,9 +615,11 @@ export interface PermissionRequest {
 
 export interface BatchUpdate {
   epoch: number;
-  discovered: Node[];
+  discovered: WireNode[];
   sized: {
     id: string;
+    /** Directory path, when the pump still knows it (SizedInfo.path). */
+    path: string | null;
     size: number | null;
     pending: boolean;
     status: Node['status'];
