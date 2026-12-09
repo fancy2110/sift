@@ -212,8 +212,16 @@ fn fetch_list(app: &AppHandle, queue: &FetchQueue, path: &str) {
             // The listing is cheap and already visible; child totals are the
             // expensive part. Schedule only folders the Store does not have a
             // fresh total for, at a lower priority than the visible listing.
+            // Sizes are read in one batch so a spilled index runs one query.
+            let views = store.folders().sizes_batch(&children);
+            let sizes: std::collections::HashMap<&str, &sift_store::SizeView> = views
+                .iter()
+                .map(|view| (view.path.as_str(), view))
+                .collect();
             for child in children {
-                let view = store.folders().size(&child);
+                let Some(view) = sizes.get(child.as_str()) else {
+                    continue;
+                };
                 // Derived means "sum of what we know so far", not a recursive
                 // measurement; keep it on the queue until exact.
                 if view.state != sift_store::ListingState::Fresh || !view.verified {

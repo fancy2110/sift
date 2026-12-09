@@ -88,11 +88,22 @@ fn resolve(path: &str) -> Result<PathBuf, String> {
 }
 
 /// Overlay Store totals onto a listing. Directory rows arrive with size 0;
-/// the Store may already know the total from a scan or a size task.
+/// the Store may already know the total from a scan or a size task. Sizes are
+/// read in one batch so a spilled index does not run one query per entry.
 fn entries_with_store_sizes(
     folders: &sift_store::FolderIndex,
     entries: Vec<sift_store::FolderEntry>,
 ) -> Vec<DirEntryDto> {
+    let dir_paths: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.is_dir && !sift_store::is_special_volume(&entry.path))
+        .map(|entry| entry.path.clone())
+        .collect();
+    let views = folders.sizes_batch(&dir_paths);
+    let sizes: std::collections::HashMap<&str, &sift_store::SizeView> = views
+        .iter()
+        .map(|view| (view.path.as_str(), view))
+        .collect();
     entries
         .into_iter()
         // Data is a separate volume/root. Do not show it as an ordinary child
@@ -106,11 +117,18 @@ fn entries_with_store_sizes(
                 // Keep listing construction bounded: never parse the legacy
                 // size index here. A missing/derived total is filled by the
                 // parallel size pass after the list is painted.
-                folders.size(&entry.path).size.unwrap_or(entry.size)
+                sizes
+                    .get(entry.path.as_str())
+                    .and_then(|view| view.size)
+                    .unwrap_or(entry.size)
             } else {
                 entry.size
             },
-            size_verified: !entry.is_dir || folders.size(&entry.path).verified,
+            size_verified: !entry.is_dir
+                || sizes
+                    .get(entry.path.as_str())
+                    .map(|view| view.verified)
+                    .unwrap_or(false),
             special: entry.is_dir && sift_store::is_special_volume(&entry.path),
             modified_ms: entry.modified_ms,
         })
@@ -142,11 +160,23 @@ pub async fn list_dir_entries(
     let entries = entries_with_store_sizes(&folders, view.entries);
     // The listing is cheap; a directory without a fresh Store total is the
     // missing data that belongs on the size queue, not a synchronous walk.
+    let dir_paths: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.is_dir)
+        .map(|entry| entry.path.clone())
+        .collect();
+    let views = folders.sizes_batch(&dir_paths);
+    let sizes: std::collections::HashMap<&str, &sift_store::SizeView> = views
+        .iter()
+        .map(|view| (view.path.as_str(), view))
+        .collect();
     for entry in &entries {
         if !entry.is_dir {
             continue;
         }
-        let view = folders.size(&entry.path);
+        let Some(view) = sizes.get(entry.path.as_str()) else {
+            continue;
+        };
         // A derived total is only a partial sum (direct files + already-known
         // children); it must still be measured recursively.
         if view.state != sift_store::ListingState::Fresh || !view.verified {
