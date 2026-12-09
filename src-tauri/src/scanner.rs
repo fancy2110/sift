@@ -976,6 +976,76 @@ pub fn node_id(path: &str) -> String {
     NodeKey::from_path(Path::new(path)).to_string()
 }
 
+/// One directory's direct subdirectories, read on demand from the scan index.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanChildrenDto {
+    pub path: String,
+    pub children: Vec<NodeInfo>,
+    /// True when the folder is not yet recorded in the Store tree (the scan
+    /// has not listed it yet, or it was never scanned). The front end keeps
+    /// the pending affordance and re-queries when `store://folders-changed`
+    /// fires for this path.
+    pub pending: bool,
+}
+
+/// Direct subdirectories of `path`, from the Store's [`FolderIndex`].
+///
+/// The arena scan tree is released after analysis, so drill navigation goes
+/// through the same read model as the explorer. Directory sizes prefer the
+/// measured total (list + size semantics); a child whose total is not yet
+/// measured reports size 0 with `pending = true`, the same affordance the
+/// scan stream used, so the front end reuses its pending UI unchanged.
+#[tauri::command]
+pub async fn scan_children(
+    services: State<'_, AppServices>,
+    path: String,
+) -> Result<ScanChildrenDto, String> {
+    let folders = services.store.folders();
+    let Some(parent) = folders.node(&path) else {
+        return Ok(ScanChildrenDto {
+            path,
+            children: Vec::new(),
+            pending: true,
+        });
+    };
+    if !parent.is_dir {
+        return Ok(ScanChildrenDto {
+            path,
+            children: Vec::new(),
+            pending: false,
+        });
+    }
+    let parent_key = NodeKey::from_path(Path::new(&path));
+    let mut children = Vec::new();
+    for child in folders.children(&path) {
+        // The tree records directories only; the data volume is an embedded
+        // root and must not appear as an ordinary child (same rule as the
+        // explorer's listing overlay).
+        if !child.is_dir || sift_store::is_special_volume(&child.path) {
+            continue;
+        }
+        let key = NodeKey::from_path(Path::new(&child.path));
+        children.push(NodeInfo {
+            id: key.to_string(),
+            parent_id: Some(parent_key.to_string()),
+            name: child.name.clone(),
+            path: child.path.clone(),
+            is_dir: true,
+            size: child.size.unwrap_or(0),
+            modified_ms: None,
+            deletable: true,
+            pending: child.size.is_none(),
+            status: NodeStatus::Ok,
+        });
+    }
+    Ok(ScanChildrenDto {
+        path,
+        children,
+        pending: false,
+    })
+}
+
 /// On-demand snapshot of a folder's entries for the explorer.
 ///
 /// The scan tree records directories permanently, but individual file entries
@@ -1271,5 +1341,81 @@ mod tests {
         manager.release_scan_tree(&tree);
         assert!(manager.last_tree().is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Probe the on-demand child-read path on a large index (item 138 browse
+    /// latency budget: a single `scan_children` round trip should stay well
+    /// under 10 ms). Run with `cargo test -p sift --lib -- --ignored
+    /// scan_children_latency_probe --nocapture`; needs a couple of seconds.
+    #[test]
+    #[ignore]
+    fn scan_children_latency_probe() {
+        use sift_store::FolderIndex;
+
+        // Build a wide index of ~1M directories (fan-out 10, 6 levels) with
+        // measured sizes, mirroring a post-scan FolderIndex.
+        let index = FolderIndex::default();
+        let mut nodes = Vec::new();
+        const FANOUT: usize = 10;
+        const LEVELS: u32 = 6;
+        // Root plus every level's fan-out expansion (geometric sum).
+        let mut paths: Vec<String> = vec!["/".to_string()];
+        let mut level_start = 0usize;
+        for _level in 1..=LEVELS {
+            let end = paths.len();
+            for parent in level_start..end {
+                for child in 0..FANOUT {
+                    paths.push(join_path(&paths[parent], &format!("d{child}")));
+                }
+            }
+            level_start = end;
+        }
+        let total_paths = paths.len();
+        for (i, path) in paths.iter().enumerate() {
+            let parent = if i == 0 {
+                None
+            } else {
+                let slash = path.rfind('/').unwrap();
+                // A single leading slash (a direct child of the root) means
+                // the parent is the volume root itself.
+                if slash == 0 {
+                    Some("/".to_string())
+                } else {
+                    Some(path[..slash].to_string())
+                }
+            };
+            let size = (i as u64 % 1_000_000_000) + 1;
+            nodes.push(sift_store::ScanNode {
+                path: path.clone(),
+                parent,
+                is_dir: true,
+                size: Some(size),
+                exact: true,
+            });
+        }
+        // Apply in chunks so the tree is registered progressively.
+        for chunk in nodes.chunks(200_000) {
+            index.apply_scan_nodes(chunk);
+        }
+
+        // Time 1000 `children` reads at a mid-depth folder, the dominant cost
+        // of one `scan_children` reply (plus the size overlay it does).
+        let probe = format!("/d0/d0/d0");
+        let started = std::time::Instant::now();
+        let mut count = 0usize;
+        for _ in 0..1000 {
+            count += index.children(&probe).len();
+        }
+        let per_read_us = started.elapsed().as_micros() as f64 / 1000.0;
+        println!(
+            "scan_children probe: {} children/folder, {:.0} µs per children() read ({} folders indexed, {} total)",
+            count as f64 / 1000.0,
+            per_read_us,
+            total_paths,
+            nodes.len()
+        );
+        // The budget is 10 ms per round trip; even an order of magnitude of
+        // serialization/transport margin keeps this far inside.
+        assert!(per_read_us < 10_000.0, "children() took {per_read_us} µs");
     }
 }
