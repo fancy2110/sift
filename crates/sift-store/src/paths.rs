@@ -78,6 +78,13 @@ impl StorePaths {
         self.root.join("scan-journal.sqlite")
     }
 
+    /// SQLite runtime index for the folder tree (nodes + sizes). Built when a
+    /// scan's index is spilled; preferred over the snapshot at startup so a
+    /// full-volume tree does not have to be re-materialized in memory.
+    pub fn folder_index_db(&self) -> PathBuf {
+        self.root.join("folder-index.sqlite")
+    }
+
     /// Compact, compressed snapshot of the Store’s file tree/listings/sizes.
     pub fn tree_snapshot(&self) -> PathBuf {
         self.root.join("tree.snapshot.gz")
