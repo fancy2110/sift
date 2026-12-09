@@ -54,8 +54,7 @@ pub struct SizeRow {
     pub at_ms: i64,
 }
 
-/// Write-failure state shared with the background worker. Failures are never
-/// silent: each one is logged and counted.
+/// State shared with the background worker: write-failure accounting.
 #[derive(Default)]
 struct WorkerStats {
     failed_writes: AtomicU64,
@@ -63,8 +62,18 @@ struct WorkerStats {
 }
 
 enum Msg {
-    UpsertNodes(Vec<NodeRow>),
-    UpsertSizes(Vec<SizeRow>),
+    /// Upsert rows and return them via `reply` so the caller recycles the
+    /// buffers: a scan produces millions of rows, and freeing them on the
+    /// worker thread would leave the worker's malloc arena at the churn
+    /// high-water (the RSS regression the always-spilled design must avoid).
+    UpsertNodes {
+        rows: Vec<NodeRow>,
+        reply: Sender<Vec<NodeRow>>,
+    },
+    UpsertSizes {
+        rows: Vec<SizeRow>,
+        reply: Sender<Vec<SizeRow>>,
+    },
     DeleteSizes(Vec<String>),
     DeleteSubtree {
         path: String,
@@ -74,6 +83,9 @@ enum Msg {
         reply: Sender<Result<(), String>>,
     },
     IsComplete {
+        reply: Sender<bool>,
+    },
+    HasRows {
         reply: Sender<bool>,
     },
     Counts {
@@ -179,6 +191,14 @@ impl FolderDb {
         rx.recv().unwrap_or_default()
     }
 
+    /// Whether the index holds at least one node row (a live index from a
+    /// previous session). Cheap: `EXISTS` on the primary key.
+    pub fn has_rows(&self) -> bool {
+        let (reply, rx) = channel();
+        let _ = self.cmd.send(Msg::HasRows { reply });
+        rx.recv().unwrap_or_default()
+    }
+
     /// Drop every row and mark the index incomplete. Blocks until the worker
     /// has committed so a following dump starts from an empty store.
     pub fn clear(&self) -> Result<(), String> {
@@ -203,21 +223,32 @@ impl FolderDb {
 
     // ---- writes (fire and forget; the worker commits in batches) ----------
 
-    /// Upsert directory rows. Fire-and-forget: the caller never waits for
-    /// fsync, matching the scan hot path.
-    pub fn upsert_nodes(&self, rows: Vec<NodeRow>) {
+    /// Upsert directory rows and wait for the worker to take them, then
+    /// return the rows for the caller to recycle (clear and reuse). The
+    /// worker inserts at its own pace and the caller recycles the buffers on
+    /// its own thread, so neither thread's malloc arena grows with the churn
+    /// of a full-volume scan.
+    pub fn upsert_nodes(&self, rows: Vec<NodeRow>) -> Vec<NodeRow> {
         if rows.is_empty() {
-            return;
+            return rows;
         }
-        let _ = self.cmd.send(Msg::UpsertNodes(rows));
+        let (reply, rx) = channel();
+        if self.cmd.send(Msg::UpsertNodes { rows, reply }).is_err() {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
     }
 
-    /// Upsert size rows. Fire-and-forget.
-    pub fn upsert_sizes(&self, rows: Vec<SizeRow>) {
+    /// Upsert size rows, blocking and returning the rows for recycling.
+    pub fn upsert_sizes(&self, rows: Vec<SizeRow>) -> Vec<SizeRow> {
         if rows.is_empty() {
-            return;
+            return rows;
         }
-        let _ = self.cmd.send(Msg::UpsertSizes(rows));
+        let (reply, rx) = channel();
+        if self.cmd.send(Msg::UpsertSizes { rows, reply }).is_err() {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
     }
 
     /// Drop size rows for the given paths. Fire-and-forget.
@@ -384,7 +415,9 @@ fn migrate_schema(conn: &mut rusqlite::Connection, version: i64) -> rusqlite::Re
     }
 
     debug_assert_eq!(current, SCHEMA_VERSION);
-    conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    // A small page cache bounds SQLite's in-process memory: the scan writes
+    // millions of rows, and the default cache would grow with them.
+    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-64;")?;
     Ok(())
 }
 
@@ -430,17 +463,19 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
             Err(_) => break, // every sender dropped: the index is gone
         };
         match msg {
-            Msg::UpsertNodes(rows) => {
+            Msg::UpsertNodes { rows, reply } => {
                 if let Err(err) = upsert_nodes(&tx, &rows) {
                     record_write_error(stats, "upsert nodes", err);
                 }
                 buffered += rows.len();
+                let _ = reply.send(rows);
             }
-            Msg::UpsertSizes(rows) => {
+            Msg::UpsertSizes { rows, reply } => {
                 if let Err(err) = upsert_sizes(&tx, &rows) {
                     record_write_error(stats, "upsert sizes", err);
                 }
                 buffered += rows.len();
+                let _ = reply.send(rows);
             }
             Msg::DeleteSizes(paths) => {
                 if let Err(err) = delete_sizes(&tx, &paths) {
@@ -469,6 +504,21 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
                 }
                 let complete = is_complete(conn).unwrap_or(false);
                 let _ = reply.send(complete);
+                tx = match conn.unchecked_transaction() {
+                    Ok(tx) => tx,
+                    Err(err) => {
+                        record_write_error(stats, "reopen transaction", err);
+                        return;
+                    }
+                };
+                buffered = 0;
+            }
+            Msg::HasRows { reply } => {
+                if let Err(err) = tx.commit() {
+                    record_write_error(stats, "commit before has_rows", err);
+                }
+                let rows = has_rows(conn).unwrap_or(false);
+                let _ = reply.send(rows);
                 tx = match conn.unchecked_transaction() {
                     Ok(tx) => tx,
                     Err(err) => {
@@ -704,6 +754,10 @@ fn is_complete(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     if completed.as_deref() != Some("1") {
         return Ok(false);
     }
+    has_rows(conn)
+}
+
+fn has_rows(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     let has_nodes: i64 = conn.query_row("SELECT EXISTS(SELECT 1 FROM nodes LIMIT 1)", [], |row| {
         row.get(0)
     })?;
@@ -897,11 +951,18 @@ fn now_ms_i64() -> i64 {
 fn finish_dump(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     // The tables were emptied by the pre-dump clear, so a plain insert is a
     // full reload; the ORDER BY keeps the B-tree appends sequential.
+    // An empty dump (no chunks) still needs the staging tables to exist.
+    // OR REPLACE keeps the reload correct even if rows were written directly
+    // before the dump (tests do this); the real spill clears first, so
+    // conflicts are absent there.
     conn.execute_batch(
-        // OR REPLACE keeps the reload correct even if rows were written
-        // directly before the dump (tests do this); the real spill clears
-        // first, so conflicts are absent there.
-        "INSERT OR REPLACE INTO nodes SELECT path, parent, is_dir, purpose\n\
+        "CREATE TEMP TABLE IF NOT EXISTS staging_nodes(\n\
+             path TEXT, parent TEXT, is_dir INTEGER, purpose TEXT\n\
+         );\n\
+         CREATE TEMP TABLE IF NOT EXISTS staging_sizes(\n\
+             path TEXT, size INTEGER, exact INTEGER, verified INTEGER, at_ms INTEGER\n\
+         );\n\
+         INSERT OR REPLACE INTO nodes SELECT path, parent, is_dir, purpose\n\
              FROM staging_nodes ORDER BY path;\n\
          INSERT OR REPLACE INTO sizes SELECT path, size, exact, verified, at_ms\n\
              FROM staging_sizes ORDER BY path;\n\

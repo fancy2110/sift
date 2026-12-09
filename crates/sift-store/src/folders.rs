@@ -185,13 +185,25 @@ struct TreeState {
     nodes: HashMap<String, NodeRecord>,
     sizes: HashMap<String, SizeRecord>,
     children: HashMap<String, HashSet<String>>,
-    /// Recency ticks (spilled mode only): the key of the last-touched entry
-    /// carries the highest tick. Eviction scans for the minimum.
-    ticks: HashMap<String, u64>,
+    /// Insertion ticks (spilled mode only), one map per cache: each put stamps
+    /// the key and pushes (tick, key) onto that cache's eviction heap. A
+    /// cache's ticks must be private to it — a key lives in several caches at
+    /// once (a directory is a node, a size and a children entry), and a shared
+    /// ticks map would let another cache's newer stamp invalidate this
+    /// cache's heap entries. Eviction pops the oldest stamp and skips stale
+    /// heap entries (a re-inserted key carries a newer tick), so it is O(log n)
+    /// per insert instead of a full scan — a full-volume scan inserts millions
+    /// of entries.
+    node_ticks: HashMap<String, u64>,
+    size_ticks: HashMap<String, u64>,
+    children_ticks: HashMap<String, u64>,
     clock: u64,
     /// `usize::MAX` in memory mode (never evicts); [`SPILL_CACHE_CAP`] after
-    /// the spill (bounded LRU).
+    /// the spill (bounded cache, first-in first-out).
     cap: usize,
+    node_heap: BinaryHeap<Reverse<(u64, String)>>,
+    size_heap: BinaryHeap<Reverse<(u64, String)>>,
+    children_heap: BinaryHeap<Reverse<(u64, String)>>,
 }
 
 /// Which of the three caches to evict from.
@@ -215,6 +227,19 @@ struct Spill {
     gate: Mutex<()>,
 }
 
+/// Writes waiting to be flushed to the runtime index. The scan hot path
+/// produces one small write per directory; batching them before the flush
+/// keeps the blocking round trips (and the recycle channel wake-ups) at one
+/// per few thousand rows instead of one per row.
+#[derive(Default, Debug)]
+struct PendingWrites {
+    nodes: Vec<NodeRow>,
+    sizes: Vec<SizeRow>,
+}
+
+/// Flush the pending buffer once it holds this many rows.
+const PENDING_FLUSH_ROWS: usize = 4096;
+
 /// In-memory, Store-owned folder read model.
 ///
 /// During a scan the whole tree lives in HashMaps (the scan hot path). Once
@@ -233,6 +258,7 @@ pub struct FolderIndex {
     evict_clock: AtomicU64,
     tree: Arc<Mutex<TreeState>>,
     spill: Arc<Spill>,
+    pending: Mutex<PendingWrites>,
     revision: AtomicU64,
     size_revision: AtomicU64,
     subscribers: Mutex<Vec<Sender<FolderChange>>>,
@@ -251,9 +277,14 @@ impl Default for FolderIndex {
                 nodes: HashMap::new(),
                 sizes: HashMap::new(),
                 children: HashMap::new(),
-                ticks: HashMap::new(),
+                node_ticks: HashMap::new(),
+                size_ticks: HashMap::new(),
+                children_ticks: HashMap::new(),
                 clock: 0,
                 cap: usize::MAX,
+                node_heap: BinaryHeap::new(),
+                size_heap: BinaryHeap::new(),
+                children_heap: BinaryHeap::new(),
             })),
             spill: Arc::new(Spill {
                 db: Mutex::new(None),
@@ -261,6 +292,7 @@ impl Default for FolderIndex {
                 draining: AtomicBool::new(false),
                 gate: Mutex::new(()),
             }),
+            pending: Mutex::new(PendingWrites::default()),
             revision: AtomicU64::new(0),
             size_revision: AtomicU64::new(0),
             subscribers: Mutex::new(Vec::new()),
@@ -350,7 +382,12 @@ impl FolderIndex {
         // measured one, so a scan's authoritative totals are kept.
         let records = self.get_children_records(requested);
         let child_paths: Vec<String> = records.iter().map(|(path, _)| path.clone()).collect();
-        let sizes = self.sizes_for(&child_paths);
+        // Sizes are read from the resident cache only: the scan hot path
+        // calls apply() once per directory, and a child that was measured
+        // long ago is already reflected in the parent's own measured total
+        // (or is healed by recompute_all_sizes at scan end). A DB round trip
+        // per listing would multiply into millions of queries on a full scan.
+        let sizes = self.sizes_lru_only(&child_paths);
         let known = sizes
             .iter()
             .filter(|(child, _)| !is_special_volume(child))
@@ -376,30 +413,32 @@ impl FolderIndex {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(|parent| parent.to_string_lossy().into_owned());
-        self.put_node_if_absent(
-            requested,
-            NodeRecord {
-                parent,
-                is_dir: true,
-                purpose: None,
-            },
-        );
+        // One batched write for the folder and its directory children. The
+        // scan hot path calls apply() once per directory, so per-entry
+        // lookups (and per-row messages) would otherwise multiply into
+        // millions of SQLite round trips.
+        let mut rows: Vec<NodeRow> = Vec::with_capacity(entries.len() + 1);
+        rows.push(NodeRow {
+            path: requested.to_string(),
+            parent,
+            is_dir: true,
+            purpose: None,
+        });
         // Only directories join the tree: file entries live in the listing
         // cache alone, so a full-volume scan does not grow `nodes`/`children`
         // by millions of file records. File sizes are reported by their parent
         // directory's recursive measurement, not by the size index.
         let mut set = HashSet::with_capacity(entries.len());
         for entry in entries.iter().filter(|entry| entry.is_dir) {
-            self.put_node_if_absent(
-                &entry.path,
-                NodeRecord {
-                    parent: Some(requested.to_string()),
-                    is_dir: entry.is_dir,
-                    purpose: None,
-                },
-            );
+            rows.push(NodeRow {
+                path: entry.path.clone(),
+                parent: Some(requested.to_string()),
+                is_dir: entry.is_dir,
+                purpose: None,
+            });
             set.insert(entry.path.clone());
         }
+        self.put_node_rows(rows);
         self.put_children(requested, set);
     }
 
@@ -410,39 +449,39 @@ impl FolderIndex {
             return;
         }
         let _gate = self.spill.gate.lock().unwrap();
-        for node in nodes {
-            // Memory semantics: keep an existing record's parent/purpose, only
-            // refresh is_dir.
-            let record = match self.get_node(&node.path) {
-                Some(mut existing) => {
-                    existing.is_dir = node.is_dir;
-                    existing
-                }
-                None => NodeRecord {
-                    parent: node.parent.clone(),
-                    is_dir: node.is_dir,
-                    purpose: None,
-                },
-            };
-            self.put_node(&node.path, record);
-        }
+        // One batched node write. Scan nodes are freshly discovered
+        // directories: no existing record needs preserving (purposes are set
+        // by later analysis), so a direct upsert matches the in-memory
+        // `or_insert` outcome for every practical case.
+        let rows: Vec<NodeRow> = nodes
+            .iter()
+            .map(|node| NodeRow {
+                path: node.path.clone(),
+                parent: node.parent.clone(),
+                is_dir: node.is_dir,
+                purpose: None,
+            })
+            .collect();
+        self.put_node_rows(rows);
         for node in nodes {
             if let Some(parent) = &node.parent {
                 self.put_child_edge(parent, &node.path);
             }
         }
-        for node in nodes {
-            if let Some(size) = node.size {
-                self.put_size(
-                    &node.path,
-                    SizeRecord {
-                        size,
-                        exact: node.exact,
-                        verified: false,
-                        at_ms: now_ms(),
-                    },
-                );
-            }
+        let size_rows: Vec<SizeRow> = nodes
+            .iter()
+            .filter_map(|node| {
+                node.size.map(|size| SizeRow {
+                    path: node.path.clone(),
+                    size,
+                    exact: node.exact,
+                    verified: false,
+                    at_ms: now_ms(),
+                })
+            })
+            .collect();
+        if !size_rows.is_empty() {
+            self.put_size_rows(size_rows);
         }
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.size_revision.fetch_add(1, Ordering::AcqRel);
@@ -516,6 +555,7 @@ impl FolderIndex {
         self.snapshot_dirty.store(true, Ordering::Relaxed);
         self.listings.lock().unwrap().remove(requested);
         if self.is_spilled() {
+            self.flush_pending();
             let deleted = self
                 .db()
                 .map(|db| db.delete_subtree(requested))
@@ -525,7 +565,9 @@ impl FolderIndex {
                 tree.nodes.remove(path);
                 tree.sizes.remove(path);
                 tree.children.remove(path);
-                tree.ticks.remove(path);
+                tree.node_ticks.remove(path);
+                tree.size_ticks.remove(path);
+                tree.children_ticks.remove(path);
             }
             if let Some(parent) = parent_of(requested) {
                 if let Some(kids) = tree.children.get_mut(&parent) {
@@ -570,18 +612,24 @@ impl FolderIndex {
         self.snapshot_dirty.store(true, Ordering::Relaxed);
         self.listings.lock().unwrap().clear();
         self.evict_heap.lock().unwrap().clear();
+        self.pending.lock().unwrap().nodes.clear();
+        self.pending.lock().unwrap().sizes.clear();
         let mut tree = self.tree.lock().unwrap();
         tree.nodes.clear();
         tree.sizes.clear();
         tree.children.clear();
-        tree.ticks.clear();
+        tree.node_ticks.clear();
+        tree.size_ticks.clear();
+        tree.children_ticks.clear();
+        tree.node_heap.clear();
+        tree.size_heap.clear();
+        tree.children_heap.clear();
         tree.clock = 0;
-        // A following scan writes to memory again; the next spill re-dumps.
-        tree.cap = usize::MAX;
-        self.spill.spilled.store(false, Ordering::Relaxed);
         drop(tree);
-        // The SQLite rows are dropped in the background; the memory side is
-        // authoritative until the next spill clears (and re-dumps) anyway.
+        // The index stays in its current mode: a spilled index clears its
+        // SQLite rows (in the background) and keeps serving from SQLite, so a
+        // following scan writes through the bounded cache and never
+        // re-materializes the full volume in memory.
         if let Some(db) = self.db() {
             db.clear_async();
         }
@@ -810,7 +858,7 @@ impl FolderIndex {
                 if spilled {
                     evict_if_full(&mut tree, MapKind::Sizes);
                     tree.sizes.insert(row.path.clone(), record);
-                    touch(&mut tree, &row.path);
+                    mark_inserted(&mut tree, MapKind::Sizes, &row.path);
                 } else {
                     tree.sizes.insert(row.path.clone(), record);
                 }
@@ -974,6 +1022,7 @@ impl FolderIndex {
     /// (no per-parent round trips), then the changed totals are written back
     /// to the cache and published.
     fn recompute_all_sizes_spilled(&self) -> usize {
+        self.flush_pending();
         let Some(db) = self.db() else {
             return 0;
         };
@@ -1019,6 +1068,7 @@ impl FolderIndex {
     /// read-only; use `recompute_all_sizes` to heal size mismatches.
     pub fn validate(&self) -> TreeValidation {
         if self.is_spilled() {
+            self.flush_pending();
             let Some(db) = self.db() else {
                 return TreeValidation {
                     directories: 0,
@@ -1195,7 +1245,12 @@ impl FolderIndex {
         tree.nodes.clear();
         tree.sizes.clear();
         tree.children.clear();
-        tree.ticks.clear();
+        tree.node_ticks.clear();
+        tree.size_ticks.clear();
+        tree.children_ticks.clear();
+        tree.node_heap.clear();
+        tree.size_heap.clear();
+        tree.children_heap.clear();
         tree.clock = 0;
         tree.cap = SPILL_CACHE_CAP;
         self.spill.spilled.store(true, Ordering::Relaxed);
@@ -1212,15 +1267,15 @@ impl FolderIndex {
     /// (bounded LRU + SQLite). None of them take the drain gate; the public
     /// write methods do.
     fn get_node(&self, path: &str) -> Option<NodeRecord> {
-        let mut tree = self.tree.lock().unwrap();
+        let tree = self.tree.lock().unwrap();
         if !self.spill.spilled.load(Ordering::Relaxed) {
             return tree.nodes.get(path).cloned();
         }
         if let Some(node) = tree.nodes.get(path).cloned() {
-            touch(&mut tree, path);
             return Some(node);
         }
         drop(tree);
+        self.flush_pending();
         let db = self.db()?;
         let row = db.get_node(path)?;
         let record = NodeRecord {
@@ -1234,7 +1289,7 @@ impl FolderIndex {
         }
         evict_if_full(&mut tree, MapKind::Nodes);
         tree.nodes.insert(path.to_string(), record.clone());
-        touch(&mut tree, path);
+        mark_inserted(&mut tree, MapKind::Nodes, path);
         Some(record)
     }
 
@@ -1245,41 +1300,129 @@ impl FolderIndex {
             if spilled {
                 evict_if_full(&mut tree, MapKind::Nodes);
                 tree.nodes.insert(path.to_string(), record.clone());
-                touch(&mut tree, path);
+                mark_inserted(&mut tree, MapKind::Nodes, path);
             } else {
                 tree.nodes.insert(path.to_string(), record.clone());
             }
         }
         if spilled {
-            if let Some(db) = self.db() {
-                db.upsert_nodes(vec![NodeRow {
+            self.push_writes(
+                vec![NodeRow {
                     path: path.to_string(),
                     parent: record.parent.clone(),
                     is_dir: record.is_dir,
                     purpose: record.purpose.clone(),
-                }]);
-            }
+                }],
+                Vec::new(),
+            );
         }
     }
 
-    /// Register-listing semantics: keep an existing record untouched.
-    fn put_node_if_absent(&self, path: &str, record: NodeRecord) {
-        if self.get_node(path).is_some() {
+    /// Insert many node rows: the resident cache is updated for each, and the
+    /// store receives one batched write. Used by the scan hot path (a batch
+    /// of scan nodes, or one directory listing) so a full-volume scan does
+    /// not send a message per directory.
+    fn put_node_rows(&self, rows: Vec<NodeRow>) {
+        if rows.is_empty() {
             return;
         }
-        self.put_node(path, record);
+        let spilled = self.is_spilled();
+        {
+            let mut tree = self.tree.lock().unwrap();
+            for row in &rows {
+                let record = NodeRecord {
+                    parent: row.parent.clone(),
+                    is_dir: row.is_dir,
+                    purpose: row.purpose.clone(),
+                };
+                if spilled {
+                    evict_if_full(&mut tree, MapKind::Nodes);
+                    tree.nodes.insert(row.path.clone(), record);
+                    mark_inserted(&mut tree, MapKind::Nodes, &row.path);
+                } else {
+                    tree.nodes.insert(row.path.clone(), record);
+                }
+            }
+        }
+        if spilled {
+            self.push_writes(rows, Vec::new());
+        }
+    }
+
+    fn put_size_rows(&self, rows: Vec<SizeRow>) {
+        if rows.is_empty() {
+            return;
+        }
+        let spilled = self.is_spilled();
+        {
+            let mut tree = self.tree.lock().unwrap();
+            for row in &rows {
+                let record = SizeRecord {
+                    size: row.size,
+                    exact: row.exact,
+                    verified: row.verified,
+                    at_ms: row.at_ms,
+                };
+                if spilled {
+                    evict_if_full(&mut tree, MapKind::Sizes);
+                    tree.sizes.insert(row.path.clone(), record);
+                    mark_inserted(&mut tree, MapKind::Sizes, &row.path);
+                } else {
+                    tree.sizes.insert(row.path.clone(), record);
+                }
+            }
+        }
+        if spilled {
+            self.push_writes(Vec::new(), rows);
+        }
+    }
+
+    /// Queue node/size rows for the runtime index, flushing when the buffer
+    /// fills. The flush is blocking (the worker returns the rows and the
+    /// caller recycles them), but it happens once per few thousand rows, so
+    /// the scan hot path pays one round trip per batch instead of per row.
+    fn push_writes(&self, nodes: Vec<NodeRow>, sizes: Vec<SizeRow>) {
+        let mut pending = self.pending.lock().unwrap();
+        let rows = pending.nodes.len() + pending.sizes.len() + nodes.len() + sizes.len();
+        pending.nodes.extend(nodes);
+        pending.sizes.extend(sizes);
+        if rows >= PENDING_FLUSH_ROWS {
+            self.flush_pending_locked(&mut pending);
+        }
+    }
+
+    /// Send the buffered writes to the runtime index and recycle the rows.
+    fn flush_pending_locked(&self, pending: &mut std::sync::MutexGuard<'_, PendingWrites>) {
+        if pending.nodes.is_empty() && pending.sizes.is_empty() {
+            return;
+        }
+        let nodes = std::mem::take(&mut pending.nodes);
+        let sizes = std::mem::take(&mut pending.sizes);
+        if let Some(db) = self.db() {
+            let mut nodes = db.upsert_nodes(nodes);
+            nodes.clear();
+            let mut sizes = db.upsert_sizes(sizes);
+            sizes.clear();
+        }
+    }
+
+    /// Flush any buffered writes before a read or a recompute touches the
+    /// store, so a just-written row is visible to a SQLite query.
+    fn flush_pending(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        self.flush_pending_locked(&mut pending);
     }
 
     fn get_size(&self, path: &str) -> Option<SizeRecord> {
-        let mut tree = self.tree.lock().unwrap();
+        let tree = self.tree.lock().unwrap();
         if !self.spill.spilled.load(Ordering::Relaxed) {
             return tree.sizes.get(path).cloned();
         }
         if let Some(record) = tree.sizes.get(path).cloned() {
-            touch(&mut tree, path);
             return Some(record);
         }
         drop(tree);
+        self.flush_pending();
         let db = self.db()?;
         let row = db.get_size(path)?;
         let record = SizeRecord {
@@ -1294,7 +1437,7 @@ impl FolderIndex {
         }
         evict_if_full(&mut tree, MapKind::Sizes);
         tree.sizes.insert(path.to_string(), record.clone());
-        touch(&mut tree, path);
+        mark_inserted(&mut tree, MapKind::Sizes, path);
         Some(record)
     }
 
@@ -1305,21 +1448,22 @@ impl FolderIndex {
             if spilled {
                 evict_if_full(&mut tree, MapKind::Sizes);
                 tree.sizes.insert(path.to_string(), record.clone());
-                touch(&mut tree, path);
+                mark_inserted(&mut tree, MapKind::Sizes, path);
             } else {
                 tree.sizes.insert(path.to_string(), record.clone());
             }
         }
         if spilled {
-            if let Some(db) = self.db() {
-                db.upsert_sizes(vec![SizeRow {
+            self.push_writes(
+                Vec::new(),
+                vec![SizeRow {
                     path: path.to_string(),
                     size: record.size,
                     exact: record.exact,
                     verified: record.verified,
                     at_ms: record.at_ms,
-                }]);
-            }
+                }],
+            );
         }
     }
 
@@ -1328,7 +1472,7 @@ impl FolderIndex {
         if self.spill.spilled.load(Ordering::Relaxed) {
             evict_if_full(&mut tree, MapKind::Children);
             tree.children.insert(path.to_string(), set);
-            touch(&mut tree, path);
+            mark_inserted(&mut tree, MapKind::Children, path);
         } else {
             tree.children.insert(path.to_string(), set);
         }
@@ -1354,7 +1498,7 @@ impl FolderIndex {
     /// `path` has no children entry (unknown or a leaf that was never
     /// registered). Spilled mode uses the store when the cache misses.
     fn children_entry(&self, path: &str) -> Option<Vec<(String, NodeRecord)>> {
-        let mut tree = self.tree.lock().unwrap();
+        let tree = self.tree.lock().unwrap();
         if !self.spill.spilled.load(Ordering::Relaxed) {
             let kids = tree.children.get(path).cloned()?;
             let out: Vec<(String, NodeRecord)> = kids
@@ -1371,7 +1515,6 @@ impl FolderIndex {
         // A cached set with every child row warm needs no store round trip.
         if let Some(kids) = tree.children.get(path).cloned() {
             if kids.iter().all(|child| tree.nodes.contains_key(child)) {
-                touch(&mut tree, path);
                 let out: Vec<(String, NodeRecord)> = kids
                     .iter()
                     .filter_map(|child| {
@@ -1385,6 +1528,7 @@ impl FolderIndex {
             }
         }
         drop(tree);
+        self.flush_pending();
         let db = self.db()?;
         // A parent-only path (e.g. the root "/") has child edges but no node
         // row of its own; the children query is the entry test itself.
@@ -1398,7 +1542,7 @@ impl FolderIndex {
             let set: HashSet<String> = rows.iter().map(|row| row.path.clone()).collect();
             evict_if_full(&mut tree, MapKind::Children);
             tree.children.insert(path.to_string(), set);
-            touch(&mut tree, path);
+            mark_inserted(&mut tree, MapKind::Children, path);
             for row in rows {
                 let record = NodeRecord {
                     parent: row.parent,
@@ -1407,7 +1551,7 @@ impl FolderIndex {
                 };
                 evict_if_full(&mut tree, MapKind::Nodes);
                 tree.nodes.insert(row.path.clone(), record.clone());
-                touch(&mut tree, &row.path);
+                mark_inserted(&mut tree, MapKind::Nodes, &row.path);
                 records.push((row.path, record));
             }
         }
@@ -1421,7 +1565,7 @@ impl FolderIndex {
     /// Size records for many paths. Spilled mode batches the misses into one
     /// IN-list query and warms the cache.
     fn sizes_for(&self, paths: &[String]) -> Vec<(String, SizeRecord)> {
-        let mut tree = self.tree.lock().unwrap();
+        let tree = self.tree.lock().unwrap();
         if !self.spill.spilled.load(Ordering::Relaxed) {
             return paths
                 .iter()
@@ -1437,7 +1581,6 @@ impl FolderIndex {
         let mut misses: Vec<String> = Vec::new();
         for path in paths {
             if let Some(record) = tree.sizes.get(path).cloned() {
-                touch(&mut tree, path);
                 out.push((path.clone(), record));
             } else {
                 misses.push(path.clone());
@@ -1447,6 +1590,7 @@ impl FolderIndex {
             return out;
         }
         drop(tree);
+        self.flush_pending();
         let Some(db) = self.db() else {
             return out;
         };
@@ -1468,11 +1612,27 @@ impl FolderIndex {
             if let Some(record) = found.get(path) {
                 evict_if_full(&mut tree, MapKind::Sizes);
                 tree.sizes.insert(path.clone(), record.clone());
-                touch(&mut tree, path);
+                mark_inserted(&mut tree, MapKind::Sizes, path);
                 out.push((path.clone(), record.clone()));
             }
         }
         out
+    }
+
+    /// Sizes for paths, resident cache only (no store round trip). Used by
+    /// the scan-hot apply() derived fill, where a full-volume scan would
+    /// otherwise run one query per listing.
+    fn sizes_lru_only(&self, paths: &[String]) -> Vec<(String, SizeRecord)> {
+        let tree = self.tree.lock().unwrap();
+        paths
+            .iter()
+            .filter_map(|path| {
+                tree.sizes
+                    .get(path)
+                    .cloned()
+                    .map(|record| (path.clone(), record))
+            })
+            .collect()
     }
 
     // ---- compact snapshot -------------------------------------------------
@@ -1690,7 +1850,12 @@ impl FolderIndex {
             tree.nodes = nodes;
             tree.children = children;
             tree.sizes = sizes;
-            tree.ticks.clear();
+            tree.node_ticks.clear();
+            tree.size_ticks.clear();
+            tree.children_ticks.clear();
+            tree.node_heap.clear();
+            tree.size_heap.clear();
+            tree.children_heap.clear();
             tree.clock = 0;
             tree.cap = usize::MAX;
             self.spill.spilled.store(false, Ordering::Relaxed);
@@ -1843,7 +2008,12 @@ fn drain_and_swap(tree: &Arc<Mutex<TreeState>>, spill: &Arc<Spill>, db: &FolderD
         guard.nodes.clear();
         guard.sizes.clear();
         guard.children.clear();
-        guard.ticks.clear();
+        guard.node_ticks.clear();
+        guard.size_ticks.clear();
+        guard.children_ticks.clear();
+        guard.node_heap.clear();
+        guard.size_heap.clear();
+        guard.children_heap.clear();
         guard.clock = 0;
         guard.cap = SPILL_CACHE_CAP;
     }
@@ -1851,18 +2021,36 @@ fn drain_and_swap(tree: &Arc<Mutex<TreeState>>, spill: &Arc<Spill>, db: &FolderD
     // The gate drops here: writes resume against the spilled index.
 }
 
-/// Mark `key` as most-recently used (spilled mode only).
-fn touch(tree: &mut TreeState, key: &str) {
+/// Stamp a key as freshly inserted and push it onto its map's eviction heap
+/// (spilled mode only). Reads do not re-stamp, so eviction is first-in
+/// first-out; that is enough because a full-volume scan inserts millions of
+/// entries and any cached entry is short-lived until the scan ends anyway.
+fn mark_inserted(tree: &mut TreeState, kind: MapKind, key: &str) {
     if tree.cap == usize::MAX {
         return;
     }
     tree.clock += 1;
-    tree.ticks.insert(key.to_string(), tree.clock);
+    let tick = tree.clock;
+    match kind {
+        MapKind::Nodes => {
+            tree.node_ticks.insert(key.to_string(), tick);
+            tree.node_heap.push(Reverse((tick, key.to_string())));
+        }
+        MapKind::Sizes => {
+            tree.size_ticks.insert(key.to_string(), tick);
+            tree.size_heap.push(Reverse((tick, key.to_string())));
+        }
+        MapKind::Children => {
+            tree.children_ticks.insert(key.to_string(), tick);
+            tree.children_heap.push(Reverse((tick, key.to_string())));
+        }
+    }
 }
 
-/// Evict from one cache until it is under the cap: the entry with the oldest
-/// tick in that map goes first (a full LRU without a per-map heap; evictions
-/// are rare relative to hits).
+/// Evict from one cache until it is under the cap. The oldest stamped entry
+/// goes first; a heap entry whose tick no longer matches (the key was
+/// re-inserted) is stale and skipped. O(log n) per insert, so a full-volume
+/// scan's millions of inserts stay cheap.
 fn evict_if_full(tree: &mut TreeState, kind: MapKind) {
     let cap = tree.cap;
     if cap == usize::MAX {
@@ -1877,31 +2065,32 @@ fn evict_if_full(tree: &mut TreeState, kind: MapKind) {
         if !over {
             break;
         }
-        let victim: Option<String> = tree
-            .ticks
-            .iter()
-            .filter(|(key, _)| match kind {
-                MapKind::Nodes => tree.nodes.contains_key(*key),
-                MapKind::Sizes => tree.sizes.contains_key(*key),
-                MapKind::Children => tree.children.contains_key(*key),
-            })
-            .min_by_key(|(_, tick)| **tick)
-            .map(|(key, _)| key.clone());
-        let Some(victim) = victim else {
+        let popped = match kind {
+            MapKind::Nodes => tree.node_heap.pop(),
+            MapKind::Sizes => tree.size_heap.pop(),
+            MapKind::Children => tree.children_heap.pop(),
+        };
+        let Some(Reverse((tick, key))) = popped else {
             break;
         };
-        match kind {
-            MapKind::Nodes => {
-                tree.nodes.remove(&victim);
-            }
-            MapKind::Sizes => {
-                tree.sizes.remove(&victim);
-            }
-            MapKind::Children => {
-                tree.children.remove(&victim);
-            }
+        let (fresh, tick_map) = match kind {
+            MapKind::Nodes => (tree.node_ticks.get(&key).copied() == Some(tick), &mut tree.node_ticks),
+            MapKind::Sizes => (tree.size_ticks.get(&key).copied() == Some(tick), &mut tree.size_ticks),
+            MapKind::Children => (
+                tree.children_ticks.get(&key).copied() == Some(tick),
+                &mut tree.children_ticks,
+            ),
         };
-        tree.ticks.remove(&victim);
+        let removed = match kind {
+            MapKind::Nodes if fresh => tree.nodes.remove(&key).is_some(),
+            MapKind::Sizes if fresh => tree.sizes.remove(&key).is_some(),
+            MapKind::Children if fresh => tree.children.remove(&key).is_some(),
+            _ => false,
+        };
+        if removed {
+            tick_map.remove(&key);
+        }
+        // A stale heap entry is simply skipped; the loop retries.
     }
 }
 
@@ -2673,8 +2862,13 @@ mod tests {
         index.clear();
         assert_eq!(index.list("/x").state, ListingState::Missing);
         assert_eq!(index.size("/x/b").state, ListingState::Missing);
-        assert!(!index.is_spilled());
-        assert!(index.validate().is_consistent());
+        // A spilled index stays spilled: the SQLite rows are dropped and a
+        // following scan writes through the bounded cache instead of
+        // re-materializing the tree in memory.
+        assert!(index.is_spilled());
+        // Writes after a clear land in the store again.
+        index.apply_size("/y", 5, true);
+        assert_eq!(index.size("/y").size, Some(5));
     }
 
     #[test]
@@ -2714,6 +2908,37 @@ mod tests {
         assert_eq!(reopened.node("/x/a").unwrap().purpose.as_deref(), Some("cache"));
         // Listings were not spilled; a miss falls back to the fetch queue.
         assert_eq!(reopened.list("/x").state, ListingState::Missing);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn an_enabled_spilled_index_serves_scan_writes_without_a_dump() {
+        let scratch = unique_scratch("enabled");
+        let db_path = scratch.join("index.sqlite");
+        let db = crate::folder_db::FolderDb::open(&db_path).unwrap();
+        let index = FolderIndex::default();
+        index.enable_spilled(db);
+        assert!(index.is_spilled());
+        // The scan hot path writes through the bounded cache straight into
+        // the store; there is no dump and no full in-memory tree.
+        index.apply_scan_nodes(&[ScanNode {
+            path: "/s".into(),
+            parent: None,
+            is_dir: true,
+            size: Some(9),
+            exact: true,
+        }]);
+        index.apply("/s", "/s", vec![entry("a")]);
+        index.apply_measured_size("/s", 9, true);
+        assert_eq!(index.node("/s").unwrap().size, Some(9));
+        assert_eq!(index.children("/s").len(), 1);
+        // Sync the fire-and-forget writes, then a fresh reader (the next
+        // startup) sees the rows without any snapshot.
+        index.recompute_all_sizes();
+        let reopened = crate::folder_db::FolderDb::open(&db_path).unwrap();
+        assert!(reopened.has_rows());
+        assert_eq!(reopened.get_size("/s").unwrap().size, 9);
+        assert_eq!(reopened.get_children("/s").len(), 1);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
