@@ -294,6 +294,21 @@ export function listDirFiles(path: string): Promise<WireNode[]> {
   return call<WireNode[]>('list_dir_files', { path });
 }
 
+/** One directory's direct subdirectories, read on demand from the scan index. */
+export interface ScanChildren {
+  path: string;
+  children: WireNode[];
+  /** The folder is not yet recorded in the scan index (still scanning, or
+   * never scanned); keep the pending affordance and re-query on
+   * `store://folders-changed`. */
+  pending: boolean;
+}
+
+/** Fetch a folder's direct subdirectories on demand (drill navigation). */
+export function scanChildren(path: string): Promise<ScanChildren> {
+  return call<ScanChildren>('scan_children', { path });
+}
+
 /**
  * Resolve a directory parked pending macOS authorization.
  * `granted` re-walks it; `false` closes it as denied/unknown. When the user

@@ -37,10 +37,10 @@ import {
   listVolumes,
   markPath,
   monitorStatus,
+  scanChildren,
   setProtectedPaths,
   setCleanupMethod,
   dirSizeDebit,
-  scanIndexIngest,
   onFsDeleted,
   onFoldersChanged,
   onFoldersFailed,
@@ -72,6 +72,7 @@ import {
   type PermissionRequest,
   type ProgressInfo,
   type RefreshedEvent,
+  type ScanChildren,
   type ScanDoneEvent
 } from './ipc';
 import { findSurvivingAncestor, prunedSizeDeltas } from './tree-prune';
@@ -146,10 +147,12 @@ class AppStore {
   scopeId = $state<string | null>(null);
 
   /**
-   * Directory records of the active scan in plain, non-reactive maps. A whole
-   * volume holds well over a million directories; wrapping every record in a
-   * deep $state proxy costs gigabytes. Only the open folder's entries are
-   * exposed reactively (`listEntries`); other records are looked up on demand.
+   * Bounded mirror of the scan tree. A whole volume holds well over a
+   * million directories; wrapping every record in a deep $state proxy costs
+   * gigabytes, so the front end keeps only the working set — the drill chain
+   * plus the open folder's children — in plain, non-reactive maps. Every
+   * other directory stays in the backend (FolderIndex) and is fetched on
+   * demand via `scan_children`.
    *
    * Single path-keyed map: the backend sized updates carry the path, so the
    * front end no longer keeps a separate path→id index. The node itself keeps
@@ -158,6 +161,12 @@ class AppStore {
   nodeByPath = new Map<string, Node>();
   /** Directory id -> paths of its directory children (plain index). */
   childIds = new Map<string, string[]>();
+  /** LRU recency of the bounded cache (most-recently-used last). */
+  private cacheOrder: string[] = [];
+  /** Paths whose child listing the scan index has confirmed (a
+   * `scan_children` reply with `pending = false`, or the folder's own
+   * discovery batch). Only these may render without a fresh IPC round trip. */
+  private settledChildren = new Set<string>();
   rootId: string | null = null;
   // Reactive: the explorer crumbs are derived from this path. A plain field
   // would leave drillPath/breadcrumbs stale after a drill because Svelte's
@@ -325,6 +334,23 @@ class AppStore {
     return this.breadcrumbs.slice(1).map((n) => nameOf(n.path));
   }
 
+  /** Bumped whenever a drill load settles or re-pends, so the derived
+   *  `currentFolderPending` re-evaluates in templates. */
+  private drillRevision = $state(0);
+
+  /**
+   * True while the open folder's children have not been confirmed by the
+   * scan index (a first open during a scan, or a folder the scan never
+   * reached). The pending affordance mirrors the scan stream's per-node
+   * `pending`; it clears when `store://folders-changed` or a discovery batch
+   * confirms the listing.
+   */
+  get currentFolderPending(): boolean {
+    this.drillRevision;
+    const path = this.currentNodePath;
+    return path ? !this.settledChildren.has(path) : false;
+  }
+
   /**
    * Parent node of a scan node, resolved through the path-keyed map instead
    * of a stored field. Returns null for the scan root (its parent path is
@@ -334,6 +360,114 @@ class AppStore {
     if (!node) return null;
     const parentPath = parentPathOf(node.path);
     return parentPath ? (this.nodeByPath.get(parentPath) ?? null) : null;
+  }
+
+  // ---- bounded scan-tree cache ----------------
+
+  /**
+   * Cap on materialized scan nodes. A drill chain of ~10 plus one folder's
+   * children (a few hundred) is a generous working set; the rest of a
+   * multi-million-directory tree stays in the backend (FolderIndex) and is
+   * fetched on demand by `scan_children`, keeping the webview heap bounded
+   * regardless of volume size.
+   */
+  private static readonly MAX_CACHED_TREE_NODES = 256;
+
+  /** Insert or refresh a scan node in the bounded cache. Returns the cached
+   *  record (the existing object when already present, so callers that keep
+   *  snapshots see the same identity). */
+  private cacheNode(node: Node): Node {
+    const existing = this.nodeByPath.get(node.path);
+    if (existing) {
+      // Sizes/pending keep arriving during the scan; refresh in place.
+      existing.size = node.size;
+      existing.pending = node.pending;
+      existing.status = node.status;
+      this.touch(node.path);
+      return existing;
+    }
+    this.nodeByPath.set(node.path, node);
+    this.touch(node.path);
+    this.evictCache();
+    return node;
+  }
+
+  /** Mark a path as most-recently-used. */
+  private touch(path: string) {
+    const index = this.cacheOrder.indexOf(path);
+    if (index >= 0) this.cacheOrder.splice(index, 1);
+    this.cacheOrder.push(path);
+  }
+
+  /** Drop a path (and its child index) from the bounded cache. */
+  private dropNode(path: string) {
+    const node = this.nodeByPath.get(path);
+    if (node) this.childIds.delete(node.id);
+    this.nodeByPath.delete(path);
+    this.settledChildren.delete(path);
+    const index = this.cacheOrder.indexOf(path);
+    if (index >= 0) this.cacheOrder.splice(index, 1);
+  }
+
+  /** Evict least-recently-used entries until the cache fits its cap. The
+   *  drill chain and the open folder's children are the synchronous working
+   *  set and are never evicted. */
+  private evictCache() {
+    while (this.nodeByPath.size > AppStore.MAX_CACHED_TREE_NODES) {
+      let victim: string | null = null;
+      for (const path of this.cacheOrder) {
+        if (!this.isWorkingSet(path)) {
+          victim = path;
+          break;
+        }
+      }
+      if (victim === null) break; // everything cached is part of the view
+      this.dropNode(victim);
+    }
+  }
+
+  /** Whether `path` must stay cached: the current folder, one of its
+   *  ancestors (the breadcrumb chain), or one of its direct children. */
+  private isWorkingSet(path: string): boolean {
+    const current = this.currentNode;
+    if (!current) return path === this.rootId;
+    const chain = new Set<string>();
+    let cur: Node | null = current;
+    const guard = new Set<string>();
+    while (cur && !guard.has(cur.id)) {
+      guard.add(cur.id);
+      chain.add(cur.path);
+      cur = this.parentNodeOf(cur);
+    }
+    if (chain.has(path)) return true;
+    for (const childPath of this.childIds.get(current.id) ?? []) {
+      if (childPath === path) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Materialize a `scan_children` reply: insert (or refresh) each child node
+   * and index it under the folder's id. Later `scan://batch` sized events
+   * keep updating the cached records by path.
+   */
+  private rememberChildren(path: string, children: WireNode[]) {
+    const folder = this.nodeByPath.get(path);
+    if (!folder) return;
+    const list = this.childIds.get(folder.id) ?? [];
+    for (const child of children) {
+      const node = this.cacheNode({
+        id: child.id,
+        path: child.path,
+        isDir: child.isDir,
+        size: child.size,
+        deletable: child.deletable,
+        pending: child.pending,
+        status: child.status
+      });
+      if (!list.includes(node.path)) list.push(node.path);
+    }
+    this.childIds.set(folder.id, list);
   }
 
   /**
@@ -605,6 +739,8 @@ class AppStore {
   private resetScanState() {
     this.nodeByPath = new Map();
     this.childIds = new Map();
+    this.cacheOrder = [];
+    this.settledChildren = new Set();
     this.findings = [];
     this.rootId = null;
     this.currentNodePath = null;
@@ -651,7 +787,7 @@ class AppStore {
 
   // ---- explorer drill ----
 
-  drillInto(name: string) {
+  async drillInto(name: string) {
     const target = this.currentNode
       ? (this.childIds.get(this.currentNode.id) ?? []).find(
           (path) => nameOf(path) === name
@@ -659,28 +795,57 @@ class AppStore {
       : undefined;
     const targetNode = target ? this.nodeByPath.get(target) : null;
     if (!targetNode || !targetNode.isDir) return;
-    this.currentNodePath = targetNode.path;
+    await this.navigateTo(targetNode.path);
+  }
+
+  async jumpCrumb(index: number) {
+    const target = this.breadcrumbs[index + 1];
+    if (target) await this.navigateTo(target.path);
+  }
+
+  async goUp() {
+    if (this.drillPath.length > 0) await this.jumpCrumb(this.drillPath.length - 2);
+  }
+
+  /**
+   * Move the drill cursor to `path` and load the folder's children on
+   * demand. The children render instantly when the folder was browsed
+   * before (cached); the first open of a folder the scan has not listed yet
+   * stays pending until the scan confirms it.
+   */
+  private async navigateTo(path: string) {
+    this.currentNodePath = path;
     this.currentFiles = [];
-    this.rebuildCurrentEntries();
-    setScanFocus(targetNode.path);
+    setScanFocus(path);
     this.watchCurrentDir();
+    await this.loadChildren(path);
     this.refreshCurrentFiles();
   }
 
-  jumpCrumb(index: number) {
-    const target = this.breadcrumbs[index + 1];
-    if (target) {
-      this.currentNodePath = target.path;
-      this.currentFiles = [];
+  /**
+   * Load (or refresh) the current folder's children through `scan_children`.
+   * `force` bypasses the cached fast path so a `store://folders-changed`
+   * event can resolve a pending folder.
+   */
+  async loadChildren(path: string, force = false) {
+    if (this.currentNodePath !== path) return;
+    const folder = this.nodeByPath.get(path);
+    const cached = folder ? (this.childIds.get(folder.id) ?? null) : null;
+    if (!force && cached && this.settledChildren.has(path)) {
       this.rebuildCurrentEntries();
-      setScanFocus(target.path);
-      this.watchCurrentDir();
-      this.refreshCurrentFiles();
+      return;
     }
-  }
-
-  goUp() {
-    if (this.drillPath.length > 0) this.jumpCrumb(this.drillPath.length - 2);
+    try {
+      const reply = await scanChildren(path);
+      if (this.currentNodePath !== path) return; // navigated away meanwhile
+      this.rememberChildren(path, reply.children);
+      if (reply.pending) this.settledChildren.delete(path);
+      else this.settledChildren.add(path);
+      this.drillRevision += 1;
+    } catch (error) {
+      this.toastError(t('toast.settingsFailed', [String(error)]));
+    }
+    if (this.currentNodePath === path) this.rebuildCurrentEntries();
   }
 
   // ---- scan event handling ----
@@ -703,8 +868,10 @@ class AppStore {
         this.toast(t('toast.confirmationNeeded'), 'info');
         break;
       case 'cleanupFinished': {
-        // `removed` holds directory paths of the scan tree (the path-keyed
-        // map); finding ids stay id-keyed for the smart list.
+        // `removed` holds directory paths of the bounded browse cache (the
+        // path-keyed map) plus finding paths; finding ids stay id-keyed for
+        // the smart list. Paths the cache does not hold are owned by the
+        // backend (FolderIndex), whose sizes the monitor already debited.
         const removed = new Set<string>();
         const removedPaths = new Set(data.paths ?? []);
         // Findings know the id (and the size) of a removed *file*; the tree
@@ -756,6 +923,14 @@ class AppStore {
   }
 
   private handleFoldersChanged(change: { path: string; resolved: string }) {
+    // The drill cursor may be parked on this folder waiting for the scan to
+    // list it; reload its children so the pending affordance resolves.
+    if (
+      this.currentNodePath &&
+      (change.resolved === this.currentNodePath || change.path === this.currentNodePath)
+    ) {
+      void this.loadChildren(this.currentNodePath, true);
+    }
     if (!this.explorerPath) {
       // The first open used the implicit home path; the Store resolved it.
       this.explorerPath = change.resolved || change.path;
@@ -812,33 +987,55 @@ class AppStore {
       // The pump only forwards directory entries; keep the guard anyway.
       if (!incoming.isDir) continue;
       const first = !this.rootId;
-      // Slim record: the full WireNode carries name / parentId / modifiedMs
-      // that the tree derives or uses transiently (see the Node type).
-      const node: Node = {
-        id: incoming.id,
-        path: incoming.path,
-        isDir: incoming.isDir,
-        size: incoming.size,
-        deletable: incoming.deletable,
-        pending: incoming.pending,
-        status: incoming.status
-      };
-      this.nodeByPath.set(node.path, node);
-      // The backend streams parents before children, so the transient parent
-      // id is enough to keep the child index complete. Child ids are stored
-      // as paths so pruning can reach the path-keyed records directly.
-      if (incoming.parentId) {
-        const list = this.childIds.get(incoming.parentId);
-        if (list) {
-          if (!list.includes(node.path)) list.push(node.path);
-        } else this.childIds.set(incoming.parentId, [node.path]);
-      }
       if (first && incoming.parentId === null) {
-        this.rootId = node.id;
-        this.currentNodePath = node.path;
-        // The scan root is the explorer's initial folder.
+        // The scan root is the drill cursor's initial folder. Cache it and
+        // confirm its listing (children are read on demand from now on).
+        this.rootId = incoming.id;
+        this.currentNodePath = incoming.path;
+        this.cacheNode({
+          id: incoming.id,
+          path: incoming.path,
+          isDir: true,
+          size: incoming.size,
+          deletable: incoming.deletable,
+          pending: incoming.pending,
+          status: incoming.status
+        });
+        this.settledChildren.add(incoming.path);
         this.rebuildCurrentEntries();
         this.refreshCurrentFiles();
+        continue;
+      }
+      // Keep only nodes of the visible subtree: records the cache already
+      // holds (refresh sizes/pending in place) and children of the open
+      // folder. Everything else stays in the backend (FolderIndex) and is
+      // fetched on demand via `scan_children`, so a multi-million-directory
+      // scan never materializes here.
+      const cached = this.nodeByPath.get(incoming.path);
+      if (cached) {
+        cached.size = incoming.size;
+        cached.pending = incoming.pending;
+        cached.status = incoming.status;
+        this.touch(incoming.path);
+      } else if (this.currentNode && incoming.parentId === this.currentNode.id) {
+        const node = this.cacheNode({
+          id: incoming.id,
+          path: incoming.path,
+          isDir: incoming.isDir,
+          size: incoming.size,
+          deletable: incoming.deletable,
+          pending: incoming.pending,
+          status: incoming.status
+        });
+        const list = this.childIds.get(this.currentNode.id) ?? [];
+        if (!list.includes(node.path)) list.push(node.path);
+        this.childIds.set(this.currentNode.id, list);
+      }
+      // The folder itself being discovered confirms its listing (its
+      // children arrive in the same batch).
+      if (incoming.path === this.currentNodePath) {
+        this.settledChildren.add(incoming.path);
+        this.drillRevision += 1;
       }
     }
 
@@ -879,9 +1076,10 @@ class AppStore {
    * home). Reading a directory does not require a completed scan.
    */
   /**
-   * The scan tree already holds a rolled-up size for every directory it saw.
-   * Reuse it before walking the filesystem again; pending/denied nodes have no
-   * trustworthy total and fall back to the lazy walk.
+   * The bounded scan cache holds a rolled-up size for directories that were
+   * materialized. Reuse it before walking the filesystem again; pending/denied
+   * nodes have no trustworthy total and fall back to the lazy walk. Paths the
+   * cache no longer holds fall through to `dirSize` (the shared size cache).
    */
   private treeSize(path: string): number | undefined {
     const node = this.nodeByPath.get(path);
@@ -1242,25 +1440,6 @@ class AppStore {
     }
   }
 
-  /** Push the finished scan's directory sizes into the shared Rust index. */
-  private async ingestScanTree() {
-    const entries = [...this.nodeByPath.values()]
-      .filter((node) => node.isDir && node.size > 0)
-      .map((node) => ({
-        path: node.path,
-        size: node.size,
-        isDir: true
-      }));
-    for (let i = 0; i < entries.length; i += 1000) {
-      try {
-        await scanIndexIngest(entries.slice(i, i + 1000));
-      } catch {
-        // The index is best-effort; the UI still has the scan tree.
-        break;
-      }
-    }
-  }
-
   private async handleScanDone(event: ScanDoneEvent) {
     // This scan was cancelled to make room for a scope switch; release the
     // switch wait without touching the (about-to-be-reset) view state.
@@ -1282,9 +1461,10 @@ class AppStore {
     this.rescanRequested = false;
     if (this.analysedScan) return;
     this.analysedScan = true;
-    // The scan's per-directory sizes are authoritative; publish them to the
-    // shared index so the explorer never re-walks large trees.
-    void this.ingestScanTree();
+    // Directory sizes were applied to the shared index by the pump as each
+    // directory closed, so nothing needs to be pushed back after the scan
+    // (the arena tree is released post-analysis and the front end never holds
+    // it; the backend spill owns the read model in the B1 design).
     await this.runAnalysis();
   }
 

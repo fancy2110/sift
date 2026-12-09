@@ -653,6 +653,22 @@ export function createMockBackend(bus: EventBus): MockBackend {
           resolve((FILES[path] ?? []).map((file) => fileNode(path, file)) as unknown as T);
           break;
         }
+        case 'scan_children': {
+          const path = String(args.path ?? '');
+          // The scan's directory tree, with deleted subtrees removed. When no
+          // scan has run yet, fall back to the fixture tree so drill
+          // navigation is exercisable in browser mode.
+          const dirs =
+            state.scanDirs.length > 0
+              ? state.scanDirs
+              : dirRecords('/', state.deletedPaths);
+          const parent = dirs.find((dir) => dir.path === path);
+          const children = dirs
+            .filter((dir) => dir.parentId === idFor(path) && dir.path !== path)
+            .map((dir) => dirNode(dir, false));
+          resolve({ path, children, pending: !parent } as unknown as T);
+          break;
+        }
         case 'resolve_permission':
         case 'watch_fs':
         case 'unwatch_fs':
