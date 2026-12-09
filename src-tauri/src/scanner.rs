@@ -80,6 +80,9 @@ pub struct ProgressInfo {
 #[serde(rename_all = "camelCase")]
 pub struct SizedInfo {
     pub id: String,
+    /// Path of the sized directory, when the pump still knows it. Lets the
+    /// front end update a node by path without maintaining a path→id map.
+    pub path: Option<String>,
     /// New size, or `None` for a status-only update that must not change the
     /// last size the UI already showed.
     pub size: Option<u64>,
@@ -128,6 +131,15 @@ pub struct ScanManager {
     files: AtomicU64,
     /// Whether a tray-menu refresh thread is currently running.
     menu_refreshing: AtomicBool,
+    /// Epoch of the scan the counters below describe; the pump only counts
+    /// events for the current scan so a replaced scan's stragglers cannot
+    /// pollute a new scan's accounting.
+    current_epoch: AtomicU64,
+    /// Directories of the current scan parked pending an authorization
+    /// decision (PermissionRequested, not yet resolved). A non-zero value
+    /// keeps the scan tree resident so the post-completion grant → refresh →
+    /// re-analysis chain still works.
+    pending_permissions: AtomicU64,
     pub control: Mutex<Option<ScanControl>>,
     last_tree: Mutex<Option<Arc<Mutex<ScanTree>>>>,
     last_root: Mutex<Option<PathBuf>>,
@@ -203,6 +215,69 @@ impl ScanManager {
     /// The tree produced by the most recent scan, if any.
     pub fn last_tree(&self) -> Option<Arc<Mutex<ScanTree>>> {
         self.last_tree.lock().unwrap().clone()
+    }
+
+    /// Directories of the current scan still parked pending an authorization
+    /// decision. The scan tree must stay resident while this is non-zero so
+    /// the user can grant a card after the scan finished and the refresh walk
+    /// plus re-analysis still works.
+    pub fn pending_permissions(&self) -> u64 {
+        self.pending_permissions.load(Ordering::SeqCst)
+    }
+
+    /// Whether `epoch` describes the currently installed scan. The pump uses
+    /// this to ignore stragglers from a replaced scan.
+    pub(crate) fn is_current_epoch(&self, epoch: u64) -> bool {
+        self.current_epoch.load(Ordering::SeqCst) == epoch
+    }
+
+    /// Remember a directory parked pending an authorization decision.
+    pub(crate) fn note_permission_pending(&self) {
+        self.pending_permissions.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Forget a directory whose authorization decision was resolved.
+    #[allow(deprecated)] // fetch_update is the MSRV-1.85 form of try_update
+    pub(crate) fn note_permission_resolved(&self) {
+        let _ = self.pending_permissions.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    /// End the lingering scan coordinator and release the last scan tree.
+    ///
+    /// Called after an analysis so the arena tree (up to hundreds of MiB on a
+    /// full volume) is not retained for the lifetime of the app. Browsing and
+    /// the size index keep working from the Store snapshot; a re-analysis
+    /// needs a new scan. `expected` is the tree the caller just analysed: if
+    /// a newer scan replaced it meanwhile, that scan is left untouched.
+    pub fn release_scan_tree(&self, expected: &Arc<Mutex<ScanTree>>) {
+        // Never kill a scan that is still walking: a mid-scan refresh analysis
+        // must not shut the coordinator down under the engine.
+        if self.running.load(Ordering::SeqCst) {
+            return;
+        }
+        // While any authorization decision is still pending the tree must stay
+        // resident: the user may grant a card after the scan finished, and the
+        // refresh walk + re-analysis needs it.
+        if self.pending_permissions.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let mut last = self.last_tree.lock().unwrap();
+        let matches = last
+            .as_ref()
+            .map(|tree| Arc::ptr_eq(tree, expected))
+            .unwrap_or(false);
+        if !matches {
+            return; // the scan was replaced or already released
+        }
+        *last = None;
+        drop(last);
+        if let Some(control) = self.control.lock().unwrap().take() {
+            control.shutdown();
+        }
     }
 
     pub fn last_root(&self) -> Option<PathBuf> {
@@ -298,6 +373,10 @@ pub fn start_scan_with(
         .with_focus(PathBuf::from(&focus))
         .with_policy(ScanPolicy::thorough());
     let epoch = request.id.0;
+    // A fresh scan owns the permission accounting; a replaced scan's lingering
+    // events are ignored by the epoch guard.
+    manager.current_epoch.store(epoch, Ordering::SeqCst);
+    manager.pending_permissions.store(0, Ordering::SeqCst);
     if volume_used > 0 {
         request = request.with_volume_used_bytes(volume_used);
     }
@@ -451,7 +530,14 @@ fn pump_events(
 
     // Live index: the engine reports sizes by node key, so keep the path for
     // every directory it announces and feed the core size tree as they close.
+    // Entries are removed as soon as a directory is sized (and not parked
+    // awaiting a permission decision), so the map holds the scan frontier
+    // instead of every directory ever announced.
     let mut dir_paths: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Directories parked pending a permission decision. They are settled at
+    // zero during the walk but may be re-measured by a refresh walk later, so
+    // their dir_paths entry must survive until the decision resolves.
+    let mut awaiting: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let mut discovered: Vec<NodeInfo> = vec![root_info];
     let mut sized: Vec<SizedInfo> = Vec::new();
@@ -574,6 +660,7 @@ fn pump_events(
                 // The directory itself is known and still filling in.
                 sized.push(SizedInfo {
                     id: dir.key.to_string(),
+                    path: Some(dir.path.clone()),
                     size: Some(dir.size.dominant()),
                     pending: true,
                     status: NodeStatus::Ok,
@@ -636,9 +723,10 @@ fn pump_events(
                 estimated,
                 ..
             } => {
+                let key_text = key.to_string();
+                let path = dir_paths.get(&key_text).cloned();
                 if !pending {
-                    if let Some(path) = dir_paths.get(&key.to_string()) {
-                        crate::size_tree::record_scan_dir(path, new_size.dominant());
+                    if let Some(path) = path.as_deref() {
                         if let Some(services) = app.try_state::<AppServices>() {
                             services
                                 .store
@@ -646,9 +734,16 @@ fn pump_events(
                                 .apply_measured_size(path, new_size.dominant(), true);
                         }
                     }
+                    // A closed directory is done unless it is still parked
+                    // awaiting a permission decision; release its path early
+                    // so the scan does not retain every directory forever.
+                    if !awaiting.contains(&key_text) {
+                        dir_paths.remove(&key_text);
+                    }
                 }
                 sized.push(SizedInfo {
-                    id: key.to_string(),
+                    id: key_text,
+                    path,
                     size: Some(new_size.dominant()),
                     pending,
                     status: if estimated {
@@ -661,8 +756,22 @@ fn pump_events(
             ScanEvent::DirectoryClosed { key, status, .. } => {
                 // The final size arrives through the `DirectorySized` flush;
                 // publish only the terminal status.
+                let key_text = key.to_string();
+                if status != DirCloseStatus::Awaiting {
+                    // Only a directory that actually had a pending card is a
+                    // resolution; a plain close (e.g. the root) must not
+                    // decrement the pending count.
+                    if awaiting.remove(&key_text) {
+                        if let Some(manager) = app.try_state::<ScanManager>() {
+                            if manager.is_current_epoch(epoch) {
+                                manager.note_permission_resolved();
+                            }
+                        }
+                    }
+                }
                 sized.push(SizedInfo {
-                    id: key.to_string(),
+                    id: key_text.clone(),
+                    path: dir_paths.get(&key_text).cloned(),
                     size: None,
                     pending: false,
                     status: match status {
@@ -687,7 +796,9 @@ fn pump_events(
             }
             ScanEvent::Calibrated { key, size, .. } => {
                 // Exact size of a previously predicted giant directory.
-                if let Some(path) = dir_paths.get(&key.to_string()) {
+                let key_text = key.to_string();
+                let path = dir_paths.get(&key_text).cloned();
+                if let Some(path) = path.as_deref() {
                     if let Some(services) = app.try_state::<AppServices>() {
                         services
                             .store
@@ -696,7 +807,8 @@ fn pump_events(
                     }
                 }
                 sized.push(SizedInfo {
-                    id: key.to_string(),
+                    id: key_text,
+                    path,
                     size: Some(size.dominant()),
                     pending: false,
                     status: NodeStatus::Ok,
@@ -705,6 +817,13 @@ fn pump_events(
             ScanEvent::PermissionRequested { key, path, name, tcc, .. } => {
                 // Ask the front end to drive an NSOpenPanel grant or a skip;
                 // mark the parked node without touching its last known size.
+                if awaiting.insert(key.to_string()) {
+                    if let Some(manager) = app.try_state::<ScanManager>() {
+                        if manager.is_current_epoch(epoch) {
+                            manager.note_permission_pending();
+                        }
+                    }
+                }
                 permissions.push(PermissionInfo {
                     id: key.to_string(),
                     path,
@@ -713,6 +832,7 @@ fn pump_events(
                 });
                 sized.push(SizedInfo {
                     id: key.to_string(),
+                    path: None,
                     size: None,
                     pending: false,
                     status: NodeStatus::Awaiting,
@@ -927,5 +1047,229 @@ mod tests {
         assert!(manager.last_root().is_none());
         assert_eq!(manager.next_scan_id(), ScanId(1));
         assert_eq!(manager.next_scan_id(), ScanId(2));
+        assert_eq!(manager.pending_permissions(), 0);
+    }
+
+    fn sample_tree() -> Arc<Mutex<ScanTree>> {
+        let root = std::path::PathBuf::from("/tmp");
+        let key = NodeKey::from_path(&root);
+        Arc::new(Mutex::new(ScanTree::new(
+            key,
+            &root,
+            sift_core::TreeConfig::default(),
+        )))
+    }
+
+    #[test]
+    fn releasing_the_scan_tree_drops_tree_and_control() {
+        let manager = ScanManager::new();
+        let tree = sample_tree();
+        *manager.last_tree.lock().unwrap() = Some(Arc::clone(&tree));
+        assert!(manager.last_tree().is_some());
+        manager.release_scan_tree(&tree);
+        assert!(manager.last_tree().is_none());
+        assert!(manager.control.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_permissions_keep_the_tree_for_post_completion_grants() {
+        let manager = ScanManager::new();
+        let tree = sample_tree();
+        *manager.last_tree.lock().unwrap() = Some(Arc::clone(&tree));
+        // A directory was parked pending an authorization decision.
+        manager.note_permission_pending();
+        assert_eq!(manager.pending_permissions(), 1);
+        // The analysis decision must keep the tree resident.
+        assert_ne!(manager.pending_permissions(), 0);
+        manager.release_scan_tree(&tree);
+        assert!(manager.last_tree().is_some());
+        // The user grants the card; the refresh re-settles the directory and
+        // the pump reports the resolution. The next analysis may release.
+        manager.note_permission_resolved();
+        assert_eq!(manager.pending_permissions(), 0);
+        manager.release_scan_tree(&tree);
+        assert!(manager.last_tree().is_none());
+    }
+
+    #[test]
+    fn a_scan_without_pending_permissions_releases_after_analysis() {
+        let manager = ScanManager::new();
+        let tree = sample_tree();
+        *manager.last_tree.lock().unwrap() = Some(Arc::clone(&tree));
+        assert_eq!(manager.pending_permissions(), 0);
+        manager.release_scan_tree(&tree);
+        assert!(manager.last_tree().is_none());
+    }
+
+    #[test]
+    fn a_still_running_scan_is_never_released() {
+        let manager = ScanManager::new();
+        let tree = sample_tree();
+        *manager.last_tree.lock().unwrap() = Some(Arc::clone(&tree));
+        // A mid-scan refresh analysis must not shut the coordinator down.
+        manager.running.store(true, Ordering::SeqCst);
+        manager.release_scan_tree(&tree);
+        assert!(manager.last_tree().is_some());
+        manager.running.store(false, Ordering::SeqCst);
+        manager.release_scan_tree(&tree);
+        assert!(manager.last_tree().is_none());
+    }
+
+    #[test]
+    fn releasing_does_not_kill_a_replacement_scan() {
+        let manager = ScanManager::new();
+        let old_tree = sample_tree();
+        let new_tree = sample_tree();
+        *manager.last_tree.lock().unwrap() = Some(Arc::clone(&new_tree));
+        // A stale analysis that ran against the old tree must not release the
+        // replacement scan's tree.
+        manager.release_scan_tree(&old_tree);
+        assert!(manager.last_tree().is_some());
+        assert!(Arc::ptr_eq(
+            &manager.last_tree().unwrap(),
+            &new_tree,
+        ));
+    }
+
+    #[test]
+    fn permission_accounting_never_underflows_and_tracks_the_current_epoch() {
+        let manager = ScanManager::new();
+        manager.current_epoch.store(7, Ordering::SeqCst);
+        assert!(manager.is_current_epoch(7));
+        assert!(!manager.is_current_epoch(5));
+        manager.note_permission_pending();
+        assert_eq!(manager.pending_permissions(), 1);
+        manager.note_permission_resolved();
+        assert_eq!(manager.pending_permissions(), 0);
+        // An extra resolution (a straggler or a double event) never underflows.
+        manager.note_permission_resolved();
+        assert_eq!(manager.pending_permissions(), 0);
+    }
+
+    // ---- end-to-end: real engine + pump-equivalent accounting ---------------
+
+    #[cfg(unix)]
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+
+    /// chmod-based permission tests are meaningless for root, which bypasses
+    /// mode bits.
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        unsafe { geteuid() == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_authorization_holds_the_tree_until_the_post_completion_grant_resolves() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return;
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("sift-grant-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("keep.bin"), vec![0u8; 200]).unwrap();
+        let locked = base.join("x");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("data.bin"), vec![0u8; 400]).unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&locked, perms).unwrap();
+
+        let scan_id = ScanId(21);
+        let engine = sift_scan::ScanEngine::with_workers(2);
+        let handle = engine
+            .scan(sift_core::ScanRequest::new(scan_id, base.clone()))
+            .unwrap();
+        let manager = ScanManager::new();
+        manager.current_epoch.store(scan_id.0, Ordering::SeqCst);
+        let tree = Arc::clone(&handle.tree);
+        *manager.last_tree.lock().unwrap() = Some(Arc::clone(&tree));
+
+        // Drive the pump-equivalent accounting until the main walk finishes.
+        let mut requested_key: Option<String> = None;
+        let mut awaiting: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        'pump: loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scan did not finish in time"
+            );
+            match handle.events.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(ScanEvent::PermissionRequested { key, .. }) => {
+                    awaiting.insert(key.to_string());
+                    manager.note_permission_pending();
+                    requested_key = Some(key.to_string());
+                }
+                Ok(ScanEvent::DirectoryClosed { key, status, .. }) => {
+                    // Only a directory that actually had a pending card is a
+                    // resolution (mirrors the real pump's awaiting set).
+                    let key_text = key.to_string();
+                    if status != DirCloseStatus::Awaiting
+                        && awaiting.remove(&key_text)
+                        && manager.is_current_epoch(scan_id.0)
+                    {
+                        manager.note_permission_resolved();
+                    }
+                }
+                Ok(ScanEvent::Finished { .. }) => break 'pump,
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("scan disconnected early")
+                }
+            }
+        }
+
+        // The locked directory is still awaiting: the analysis decision must
+        // keep the tree (and the lingering coordinator) resident.
+        assert_eq!(manager.pending_permissions(), 1);
+        manager.release_scan_tree(&tree);
+        assert!(
+            manager.last_tree().is_some(),
+            "a pending authorization keeps the tree for the grant flow"
+        );
+
+        // Post-completion grant: restore access, resolve, drain to refresh.
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        let key = requested_key.expect("a permission request must have arrived");
+        handle.control().resolve_permission(key, true, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut refreshed = false;
+        while std::time::Instant::now() < deadline {
+            match handle.events.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(ScanEvent::DirectoryClosed { key, status, .. }) => {
+                    let key_text = key.to_string();
+                    if status != DirCloseStatus::Awaiting
+                        && awaiting.remove(&key_text)
+                        && manager.is_current_epoch(scan_id.0)
+                    {
+                        manager.note_permission_resolved();
+                    }
+                }
+                Ok(ScanEvent::RefreshFinished { .. }) => {
+                    refreshed = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(refreshed, "the grant must complete a refresh walk");
+        assert_eq!(
+            manager.pending_permissions(),
+            0,
+            "the resolved directory frees the tree"
+        );
+        manager.release_scan_tree(&tree);
+        assert!(manager.last_tree().is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
