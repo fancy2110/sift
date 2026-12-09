@@ -189,26 +189,46 @@ impl Store {
                 change_subscribers: Mutex::new(Vec::new()),
             };
         if let Some(paths) = &store.paths {
-            match store.folders.restore_from(&paths.tree_snapshot()) {
-                Ok(true) => {
-                    let report = store.folders.validate();
-                    if !report.is_consistent() {
-                        eprintln!(
-                            "tree snapshot inconsistent: {} listing mismatch(es), {} size mismatch(es); recomputing",
-                            report.listing_mismatches,
-                            report.size_mismatches.len()
-                        );
-                        store.folders.recompute_all_sizes();
+            // A complete SQLite runtime index is preferred at startup: the
+            // tree is served from disk with a bounded LRU cache instead of
+            // re-materializing a full-volume tree (~2.9 GiB) in memory. The
+            // compact snapshot stays the fallback recovery source.
+            let spill_fallback = match crate::folder_db::FolderDb::open(paths.folder_index_db()) {
+                Ok(db) if db.is_complete() => {
+                    store.folders.enable_spilled(db);
+                    None
+                }
+                Ok(_) => Some(()),
+                Err(error) => {
+                    eprintln!("folder index open failed (falling back to snapshot): {error}");
+                    Some(())
+                }
+            };
+            if spill_fallback.is_some() {
+                match store.folders.restore_from(&paths.tree_snapshot()) {
+                    Ok(true) => {
+                        let report = store.folders.validate();
+                        if !report.is_consistent() {
+                            eprintln!(
+                                "tree snapshot inconsistent: {} listing mismatch(es), {} size mismatch(es); recomputing",
+                                report.listing_mismatches,
+                                report.size_mismatches.len()
+                            );
+                            store.folders.recompute_all_sizes();
+                        }
+                        // The compact snapshot supersedes the legacy monolithic
+                        // JSON; remove the old file only after a successful restore.
+                        let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
+                        // Dump the restored tree to the runtime index in the
+                        // background so steady-state memory drops to the LRU.
+                        let _ = store.folders.spill(&paths.folder_index_db());
                     }
-                    // The compact snapshot supersedes the legacy monolithic
-                    // JSON; remove the old file only after a successful restore.
-                    let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
+                    Ok(false) => {
+                        // First run after upgrading: keep the legacy file as a
+                        // fallback until a scan writes the new snapshot.
+                    }
+                    Err(error) => eprintln!("tree snapshot restore failed: {error}"),
                 }
-                Ok(false) => {
-                    // First run after upgrading: keep the legacy file as a
-                    // fallback until a scan writes the new snapshot.
-                }
-                Err(error) => eprintln!("tree snapshot restore failed: {error}"),
             }
         }
         (store, warnings)
@@ -669,6 +689,17 @@ impl Store {
     /// Where the store writes, when it persists at all.
     pub fn paths(&self) -> Option<&StorePaths> {
         self.paths.as_ref()
+    }
+
+    /// Dump the folder index to its SQLite runtime index (if the store has a
+    /// write location). Called after a scan analysis so the full-volume tree
+    /// leaves memory; idempotent.
+    pub fn spill_folders(&self) {
+        if let Some(paths) = &self.paths {
+            if let Err(error) = self.folders.spill(&paths.folder_index_db()) {
+                eprintln!("folder index spill failed (keeping the tree in memory): {error}");
+            }
+        }
     }
 
     /// A path for diagnostics and the "reveal in Finder" affordance.
