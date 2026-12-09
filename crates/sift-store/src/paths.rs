@@ -89,6 +89,15 @@ impl StorePaths {
     pub fn tree_snapshot(&self) -> PathBuf {
         self.root.join("tree.snapshot.gz")
     }
+
+    /// A stale pre-spill dump written by a long-gone build. Nothing reads the
+    /// `.oversized` variant anymore; at ~700 MiB on a full-volume scan it is
+    /// pure disk waste, so startup removes it. The live artifact is
+    /// [`Self::tree_snapshot`] (the SQLite runtime index is the primary
+    /// store; `size-tree.json` itself is only removed after a restore).
+    pub fn legacy_oversized_tree(&self) -> PathBuf {
+        self.root.join("size-tree.json.oversized")
+    }
 }
 
 #[cfg(test)]

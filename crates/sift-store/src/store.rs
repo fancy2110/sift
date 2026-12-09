@@ -93,6 +93,12 @@ impl Store {
     pub fn open(paths: StorePaths) -> (Self, Vec<crate::atomic::StoreWarning>) {
         let mut warnings = Vec::new();
 
+        // A stale pre-spill dump from an older build: no code reads the
+        // `.oversized` variant anymore, and on a full-volume scan it wasted
+        // ~700 MiB. Remove it at startup; the live artifacts are the SQLite
+        // runtime index and the compact snapshot.
+        let _ = std::fs::remove_file(paths.legacy_oversized_tree());
+
         let verdicts = match read_document::<Vec<VerdictRecord>>(&paths.verdicts()) {
             crate::atomic::LoadOutcome::Loaded(records) => {
                 VerdictTable::from_records(records, DEFAULT_VERDICT_CAP)
@@ -936,6 +942,22 @@ mod tests {
         let (store, _) = Store::open(paths.clone());
         assert!(store.folders().is_spilled());
         assert!(legacy.exists());
+        drop(store);
+    }
+
+    #[test]
+    fn a_stale_oversized_tree_dump_is_removed_at_startup() {
+        let paths = temp_paths("legacy-oversized");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let stale = paths.legacy_oversized_tree();
+        std::fs::write(&stale, b"{}").unwrap();
+        let (store, _) = Store::open(paths.clone());
+        assert!(
+            !stale.exists(),
+            "the stale .oversized dump must be removed at startup"
+        );
+        // The live size-tree file is untouched by this cleanup.
+        assert!(!paths.root().join("size-tree.json").exists());
         drop(store);
     }
 
