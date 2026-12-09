@@ -27,8 +27,8 @@ use analyze::AppServices;
 use fetch_queue::FetchQueue;
 use disks::{home_dir, list_volumes};
 use scanner::{
-    cancel_scan, list_dir_files, pause_scan, resolve_permission, resume_scan, scan_running,
-    set_scan_focus, start_scan, ScanManager,
+    cancel_scan, list_dir_files, pause_scan, resolve_permission, resume_scan, scan_children,
+    scan_running, set_scan_focus, start_scan, ScanManager,
 };
 use tauri::Manager as _;
 use watcher::{unwatch_fs, watch_fs, FsWatcherState};
@@ -117,6 +117,7 @@ pub fn run() {
             scan_running,
             resolve_permission,
             list_dir_files,
+            scan_children,
             explorer::list_dir_entries,
             explorer::folders_clear,
             explorer::store_node,
