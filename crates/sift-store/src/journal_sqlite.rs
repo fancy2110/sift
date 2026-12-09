@@ -19,6 +19,11 @@ use sift_scan::{ClosedDir, DiscoveredDir, RestoredDir, RestoredScan, ScanJournal
 /// of a single commit; further messages go into the next drain immediately.
 const MAX_DRAIN: usize = 4096;
 
+/// Journals whose main database file grew past this size get a full `VACUUM`
+/// rebuild when a scan completes cleanly, dropping the free pages a finished
+/// scan left behind. Smaller journals only merge/truncate their WAL (cheap).
+const RECLAIM_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Current on-disk schema version, stored in `PRAGMA user_version`. Bump and
 /// add a step in [`migrate_schema`] whenever a table or column changes. An
 /// older database opened by a newer binary migrates forward; a newer database
@@ -124,6 +129,7 @@ fn apply_batch(conn: &rusqlite::Connection, msgs: Vec<WriterMsg>, stats: &Writer
         }
     };
 
+    let mut completed = false;
     let mut shutdown = false;
     for msg in msgs {
         match msg {
@@ -198,6 +204,9 @@ fn apply_batch(conn: &rusqlite::Connection, msgs: Vec<WriterMsg>, stats: &Writer
                 {
                     record_write_error(stats, "complete", err);
                 }
+                // A clean completion empties the scan's rows; below, after the
+                // batch commits, the disk is reclaimed (WAL merge + VACUUM).
+                completed = true;
             }
             WriterMsg::Shutdown => shutdown = true,
         }
@@ -206,7 +215,48 @@ fn apply_batch(conn: &rusqlite::Connection, msgs: Vec<WriterMsg>, stats: &Writer
     if let Err(err) = tx.commit() {
         record_write_error(stats, "commit", err);
     }
+    // Off the hot path: nothing else waits on the writer while it reclaims.
+    if completed {
+        reclaim_after_complete(conn, RECLAIM_THRESHOLD_BYTES);
+    }
+    if shutdown {
+        // Merge any still-pending WAL frames (e.g. an interrupted scan's
+        // resume rows) so the `-wal` file does not linger large on disk.
+        checkpoint(conn);
+    }
     shutdown
+}
+
+/// Merge the WAL into the main database and truncate the `-wal` file.
+/// `wal_checkpoint(TRUNCATE)` returns one row (busy, log, checkpointed); a
+/// busy result from a concurrent reader is fine — the frames still merge on
+/// the next checkpoint — so any outcome is accepted.
+fn checkpoint(conn: &rusqlite::Connection) {
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+}
+
+/// Reclaim disk space after a clean completion. First the WAL is merged and
+/// truncated so it cannot grow across scans. Then, when the main database has
+/// ballooned (a finished scan deleted millions of rows but the file kept the
+/// pages), a one-shot `VACUUM` rebuilds it and drops the free pages. VACUUM
+/// rewrites the whole file, so it is guarded by a size threshold and runs only
+/// after the whole batch committed — never on the scan hot path.
+fn reclaim_after_complete(conn: &rusqlite::Connection, threshold: u64) {
+    checkpoint(conn);
+    let main_size = conn
+        .path()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if main_size > threshold {
+        if let Err(err) = conn.execute_batch("VACUUM") {
+            eprintln!("sift journal: VACUUM failed: {err}");
+            return;
+        }
+        // In WAL mode VACUUM rewrites through the WAL; merge + truncate again
+        // so the compacted database is what stays on disk.
+        checkpoint(conn);
+    }
 }
 
 /// Log and record one background write failure.
@@ -482,6 +532,103 @@ mod tests {
         assert!(journal.load("/root").is_empty());
     }
 
+    /// A clean completion must merge the WAL into the main database and
+    /// truncate the `-wal` file, so repeated scans cannot leave WAL frames
+    /// accumulating on disk.
+    #[test]
+    fn completion_merges_and_truncates_the_wal() {
+        let scratch = unique_scratch("complete-wal");
+        let db = scratch.join("journal.db");
+        {
+            let journal = SqliteScanJournal::open(&db).unwrap();
+            let scan_root = "/root";
+            journal.begin(&dir("R", "", "root", scan_root, 0));
+            // Enough rows that the WAL holds un-checkpointed frames.
+            let chunk: Vec<DiscoveredDir> = (0..10_000)
+                .map(|i| {
+                    dir(
+                        &format!("D{i}"),
+                        "R",
+                        &format!("d{i}"),
+                        &format!("/root/d{i}"),
+                        1,
+                    )
+                })
+                .collect();
+            journal.discovered(scan_root, chunk);
+            journal.complete(scan_root);
+            // Dropping sends Shutdown; the writer drains the complete message
+            // (reclaiming disk) and then checkpoints on exit.
+            drop(journal);
+            wait_for_quiet(&db);
+        }
+        let wal_size = std::fs::metadata(db.with_extension("wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_size, 0, "WAL must be truncated after completion");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Reclaiming must rebuild a bloated database: rows deleted by a completed
+    /// scan leave free pages that `VACUUM` drops, shrinking the file.
+    #[test]
+    fn reclaim_drops_free_pages_from_a_bloated_database() {
+        let scratch = unique_scratch("reclaim-vacuum");
+        let db = scratch.join("journal.db");
+        {
+            let mut conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x TEXT);")
+                .unwrap();
+            // ~25 MiB of rows, then delete them all: the file keeps the pages.
+            let payload = "x".repeat(512);
+            {
+                let mut tx = conn.transaction().unwrap();
+                {
+                    let mut stmt = tx
+                        .prepare("INSERT INTO t(x) VALUES (?1)")
+                        .unwrap();
+                    for i in 0..50_000 {
+                        stmt.execute(rusqlite::params![format!("{payload}{i}")]).unwrap();
+                    }
+                }
+                tx.commit().unwrap();
+            }
+            conn.execute_batch("DELETE FROM t; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            let before = std::fs::metadata(&db).unwrap().len();
+            assert!(before > 10 * 1024 * 1024, "fixture must be meaningfully large");
+            reclaim_after_complete(&conn, 0);
+            let after = std::fs::metadata(&db).unwrap().len();
+            assert!(
+                after * 10 < before,
+                "VACUUM must reclaim free pages: {before} -> {after}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A small journal must NOT be vacuumed (only checkpointed): the threshold
+    /// guards a wasteful full rewrite of a database that never ballooned.
+    #[test]
+    fn small_journals_skip_vacuum() {
+        let scratch = unique_scratch("reclaim-threshold");
+        let db = scratch.join("journal.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x TEXT);")
+                .unwrap();
+            conn.execute("INSERT INTO t(x) VALUES ('a')", []).unwrap();
+            // Settle the file: merge the insert's WAL frame before measuring.
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let before = std::fs::metadata(&db).unwrap().len();
+            // Threshold far above the file size: checkpoint only, no VACUUM.
+            reclaim_after_complete(&conn, u64::MAX);
+            let after = std::fs::metadata(&db).unwrap().len();
+            assert_eq!(after, before, "no vacuum below the threshold");
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     /// Thousands of records queued back-to-back must all survive: this is the
     /// case the old bounded channel blocked on, freezing the coordinator.
     #[test]
@@ -602,6 +749,19 @@ mod tests {
             "unexpected error: {err}"
         );
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The writer reclaims asynchronously; wait until the WAL is quiet so
+    /// file-size assertions observe the finished reclaim.
+    fn wait_for_quiet(db: &std::path::Path) {
+        for _ in 0..200 {
+            let wal = db.with_extension("wal");
+            let size = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+            if size == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 
     fn unique_scratch(tag: &str) -> std::path::PathBuf {
