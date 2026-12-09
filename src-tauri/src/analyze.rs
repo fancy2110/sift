@@ -293,6 +293,14 @@ pub(crate) fn analyze_current_with(
         manager.release_scan_tree(&tree);
     }
 
+    // The scan's shared index is final: spill the FolderIndex to its SQLite
+    // runtime index so a full-volume tree (≈2.9 GiB resident) drops to a
+    // bounded LRU cache. Skipped while a scan is still walking (a mid-scan
+    // refresh analysis must not stall the pump on the spill write barrier).
+    if !manager.is_running() {
+        services.store.spill_folders();
+    }
+
     // Requirement 2: persist what is definitively cleanable plus the verdicts.
     services.store.record_analysis(&report, now_ms());
 

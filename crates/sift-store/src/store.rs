@@ -189,26 +189,74 @@ impl Store {
                 change_subscribers: Mutex::new(Vec::new()),
             };
         if let Some(paths) = &store.paths {
-            match store.folders.restore_from(&paths.tree_snapshot()) {
-                Ok(true) => {
-                    let report = store.folders.validate();
-                    if !report.is_consistent() {
-                        eprintln!(
-                            "tree snapshot inconsistent: {} listing mismatch(es), {} size mismatch(es); recomputing",
-                            report.listing_mismatches,
-                            report.size_mismatches.len()
-                        );
-                        store.folders.recompute_all_sizes();
+            // The SQLite runtime index is the primary store: the tree is served
+            // from disk through a bounded cache, so a full-volume scan never
+            // materializes ~2.9 GiB of HashMaps in memory (steady-state target
+            // <500 MiB). A scan writes straight into the index as directories
+            // are announced, so there is no one-shot dump and no allocator
+            // high-water mark after it. The compact snapshot migrates into the
+            // index on first run and remains the fallback recovery source.
+            let db_path = paths.folder_index_db();
+            let db = match crate::folder_db::FolderDb::open(&db_path) {
+                Ok(db) => Some(db),
+                Err(error) => {
+                    eprintln!("folder index open failed: {error}");
+                    // A corrupt/foreign file must not block startup; replace
+                    // it with a fresh empty index.
+                    let _ = std::fs::remove_file(&db_path);
+                    crate::folder_db::FolderDb::open(&db_path).ok()
+                }
+            };
+            match db {
+                Some(db) if !db.has_rows() => {
+                    // Empty index: migrate the last snapshot into it, then let
+                    // the background spill move the restored tree to SQLite.
+                    store.folders.enable_spilled(db);
+                    match store.folders.restore_from(&paths.tree_snapshot()) {
+                        Ok(true) => {
+                            let report = store.folders.validate();
+                            if !report.is_consistent() {
+                                eprintln!(
+                                    "tree snapshot inconsistent: {} listing mismatch(es), {} size mismatch(es); recomputing",
+                                    report.listing_mismatches,
+                                    report.size_mismatches.len()
+                                );
+                                store.folders.recompute_all_sizes();
+                            }
+                            // The compact snapshot supersedes the legacy
+                            // monolithic JSON; remove the old file only after a
+                            // successful restore.
+                            let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
+                            let _ = store.folders.spill(&db_path);
+                        }
+                        _ => {
+                            // No snapshot either (first install): stay spilled
+                            // on the empty index; a scan fills it.
+                        }
                     }
-                    // The compact snapshot supersedes the legacy monolithic
-                    // JSON; remove the old file only after a successful restore.
-                    let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
                 }
-                Ok(false) => {
-                    // First run after upgrading: keep the legacy file as a
-                    // fallback until a scan writes the new snapshot.
+                Some(db) => {
+                    // Live index from a previous session: serve straight from
+                    // it, no snapshot decode, no memory spike.
+                    store.folders.enable_spilled(db);
                 }
-                Err(error) => eprintln!("tree snapshot restore failed: {error}"),
+                None => {
+                    // No usable index at all: memory mode until the next
+                    // scan's spill.
+                    if let Ok(true) = store.folders.restore_from(&paths.tree_snapshot()) {
+                        let report = store.folders.validate();
+                        if !report.is_consistent() {
+                            eprintln!(
+                                "tree snapshot inconsistent: {} listing mismatch(es), {} size mismatch(es); recomputing",
+                                report.listing_mismatches,
+                                report.size_mismatches.len()
+                            );
+                            store.folders.recompute_all_sizes();
+                        }
+                        let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
+                        let _ = store.folders.spill(&db_path);
+                    }
+                }
             }
         }
         (store, warnings)
@@ -671,6 +719,17 @@ impl Store {
         self.paths.as_ref()
     }
 
+    /// Dump the folder index to its SQLite runtime index (if the store has a
+    /// write location). Called after a scan analysis so the full-volume tree
+    /// leaves memory; idempotent.
+    pub fn spill_folders(&self) {
+        if let Some(paths) = &self.paths {
+            if let Err(error) = self.folders.spill(&paths.folder_index_db()) {
+                eprintln!("folder index spill failed (keeping the tree in memory): {error}");
+            }
+        }
+    }
+
     /// A path for diagnostics and the "reveal in Finder" affordance.
     pub fn root_display(&self) -> String {
         self.paths
@@ -834,33 +893,13 @@ mod tests {
     }
 
     #[test]
-    fn opening_the_store_keeps_legacy_json_until_a_snapshot_exists() {
-        let paths = temp_paths("legacy-size-keep");
-        std::fs::create_dir_all(paths.root()).unwrap();
-        let legacy = paths.root().join("size-tree.json");
-        std::fs::write(&legacy, b"{}").unwrap();
-        let (store, _) = Store::open(paths.clone());
-        assert!(legacy.exists(), "no snapshot yet: keep the migration fallback");
-        store.folders().apply(
-            "/migrate",
-            "/migrate",
-            vec![crate::FolderEntry {
-                name: "x".into(),
-                path: "/migrate/x".into(),
-                is_dir: false,
-                size: 1,
-                modified_ms: None,
-            }],
-        );
-        assert!(store.snapshot_tree(true).unwrap());
-        assert!(!legacy.exists(), "snapshot written: drop the fallback");
-    }
-
-    #[test]
-    fn tree_snapshot_survives_reopen() {
-        let paths = temp_paths("tree-snapshot");
+    fn a_store_opens_spilled_and_its_writes_survive_reopen() {
+        let paths = temp_paths("runtime-index");
         {
             let (store, _) = Store::open(paths.clone());
+            // An empty index starts spilled: the tree is served from SQLite
+            // and writes land there, so a scan never materializes in memory.
+            assert!(store.folders().is_spilled());
             store.folders().apply(
                 "/snap",
                 "/snap",
@@ -873,11 +912,31 @@ mod tests {
                 }],
             );
             store.folders().apply_size("/snap/child", 1234, true);
-            assert!(store.snapshot_tree(true).unwrap());
         }
+        // Let the fire-and-forget writes land before the reopen reads.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let (store, _) = Store::open(paths);
-        assert_eq!(store.folders().list("/snap").entries.len(), 1);
+        assert!(store.folders().is_spilled());
+        // Listings are a memory-only cache (cold after a restart); the tree
+        // edges and sizes come from the runtime index.
         assert_eq!(store.folders().size("/snap/child").size, Some(1234));
+        let node = store.folders().node("/snap/child").unwrap();
+        assert_eq!(node.parent.as_deref(), Some("/snap"));
+        assert_eq!(store.folders().children("/snap").len(), 1);
+    }
+
+    #[test]
+    fn a_legacy_size_tree_file_is_left_in_place_when_no_snapshot_exists() {
+        let paths = temp_paths("legacy-size-keep");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let legacy = paths.root().join("size-tree.json");
+        std::fs::write(&legacy, b"{}").unwrap();
+        // No snapshot and no runtime index rows: the legacy file stays as a
+        // fallback (nothing reads it; it is removed once a snapshot restores).
+        let (store, _) = Store::open(paths.clone());
+        assert!(store.folders().is_spilled());
+        assert!(legacy.exists());
+        drop(store);
     }
 
     #[test]

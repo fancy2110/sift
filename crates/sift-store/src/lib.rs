@@ -29,6 +29,7 @@
 pub mod atomic;
 pub mod cleanable;
 pub mod environment;
+pub mod folder_db;
 pub mod folders;
 pub mod history;
 pub mod journal_sqlite;

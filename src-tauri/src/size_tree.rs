@@ -154,10 +154,11 @@ pub async fn scan_index_ingest(
 #[tauri::command]
 pub fn dir_size_peek(services: State<'_, AppServices>, paths: Vec<String>) -> Vec<DirSizeDto> {
     let folders = services.store.folders();
+    let views = folders.sizes_batch(&paths);
     paths
         .into_iter()
-        .map(|path| {
-            let view = folders.size(&path);
+        .zip(views)
+        .map(|(path, view)| {
             if view.state != sift_store::ListingState::Missing {
                 DirSizeDto {
                     path,
@@ -190,8 +191,8 @@ pub async fn dir_sizes_tree(
         let mut measured = Vec::new();
         {
             let folders = store.folders();
-            for path in &paths {
-                let view = folders.size(path);
+            let views = folders.sizes_batch(&paths);
+            for (path, view) in paths.iter().zip(views) {
                 // A partial walk (permissions) must not freeze the value: only
                 // exact totals are reused without re-measuring.
                 let reuse = view.state != sift_store::ListingState::Missing
