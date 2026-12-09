@@ -422,6 +422,7 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
         }
     };
     let mut buffered = 0usize;
+    let mut dump_prepared = false;
 
     loop {
         let msg = match rx.recv() {
@@ -543,13 +544,36 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
             Msg::DumpChunk { nodes, sizes, ack } => {
                 // Each paced chunk commits on its own so the ack is a real
                 // durability signal (the caller swaps only after the dump).
+                // Chunks land in unindexed staging tables: appends stay fast
+                // regardless of arrival order (the tree maps come out in hash
+                // order), and the bulk `INSERT ... SELECT ... ORDER BY path`
+                // in `finish_dump` feeds the indexed tables sequentially, which
+                // keeps random-order B-tree page splits out of the dump.
+                if !dump_prepared {
+                    if let Err(err) = conn.execute_batch(
+                        "DROP TABLE IF EXISTS staging_nodes;\n\
+                         CREATE TEMP TABLE staging_nodes(\n\
+                             path TEXT, parent TEXT, is_dir INTEGER, purpose TEXT\n\
+                         );\n\
+                         DROP TABLE IF EXISTS staging_sizes;\n\
+                         CREATE TEMP TABLE staging_sizes(\n\
+                             path TEXT, size INTEGER, exact INTEGER,\n\
+                             verified INTEGER, at_ms INTEGER\n\
+                         );\n\
+                         PRAGMA wal_autocheckpoint=0;\n\
+                         PRAGMA cache_size=-100000;",
+                    ) {
+                        record_write_error(stats, "prepare dump", err);
+                    }
+                    dump_prepared = true;
+                }
                 if let Err(err) = tx.commit() {
                     record_write_error(stats, "commit before dump chunk", err);
                 }
                 let result = (|| -> rusqlite::Result<()> {
                     let chunk_tx = conn.unchecked_transaction()?;
-                    upsert_nodes(&chunk_tx, &nodes)?;
-                    upsert_sizes(&chunk_tx, &sizes)?;
+                    stage_nodes(&chunk_tx, &nodes)?;
+                    stage_sizes(&chunk_tx, &sizes)?;
                     chunk_tx.commit()?;
                     Ok(())
                 })();
@@ -663,6 +687,7 @@ fn delete_sizes(tx: &rusqlite::Transaction<'_>, paths: &[String]) -> rusqlite::R
 fn clear_all(conn: &rusqlite::Connection) -> Result<(), String> {
     conn.execute_batch(
         "DELETE FROM nodes; DELETE FROM sizes; DELETE FROM meta;\n\
+         DROP TABLE IF EXISTS staging_nodes; DROP TABLE IF EXISTS staging_sizes;\n\
          INSERT INTO meta(key, value) VALUES ('completed', '0');",
     )
     .map_err(|err| err.to_string())
@@ -870,11 +895,54 @@ fn now_ms_i64() -> i64 {
 /// Commit the last dump chunk, truncate the WAL so the file stops growing,
 /// and stamp the index complete.
 fn finish_dump(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    // The tables were emptied by the pre-dump clear, so a plain insert is a
+    // full reload; the ORDER BY keeps the B-tree appends sequential.
     conn.execute_batch(
-        "INSERT INTO meta(key, value) VALUES('completed', '1')\n\
+        // OR REPLACE keeps the reload correct even if rows were written
+        // directly before the dump (tests do this); the real spill clears
+        // first, so conflicts are absent there.
+        "INSERT OR REPLACE INTO nodes SELECT path, parent, is_dir, purpose\n\
+             FROM staging_nodes ORDER BY path;\n\
+         INSERT OR REPLACE INTO sizes SELECT path, size, exact, verified, at_ms\n\
+             FROM staging_sizes ORDER BY path;\n\
+         DROP TABLE IF EXISTS staging_nodes;\n\
+         DROP TABLE IF EXISTS staging_sizes;\n\
+         INSERT INTO meta(key, value) VALUES('completed', '1')\n\
          ON CONFLICT(key) DO UPDATE SET value='1';\n\
+         PRAGMA wal_autocheckpoint=1000;\n\
          PRAGMA wal_checkpoint(TRUNCATE);",
     )?;
+    Ok(())
+}
+
+fn stage_nodes(tx: &rusqlite::Transaction<'_>, rows: &[NodeRow]) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO staging_nodes(path, parent, is_dir, purpose) VALUES (?1,?2,?3,?4)",
+    )?;
+    for row in rows {
+        stmt.execute(rusqlite::params![
+            row.path,
+            row.parent,
+            row.is_dir as i64,
+            row.purpose,
+        ])?;
+    }
+    Ok(())
+}
+
+fn stage_sizes(tx: &rusqlite::Transaction<'_>, rows: &[SizeRow]) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO staging_sizes(path, size, exact, verified, at_ms) VALUES (?1,?2,?3,?4,?5)",
+    )?;
+    for row in rows {
+        stmt.execute(rusqlite::params![
+            row.path,
+            row.size as i64,
+            row.exact as i64,
+            row.verified as i64,
+            row.at_ms,
+        ])?;
+    }
     Ok(())
 }
 
