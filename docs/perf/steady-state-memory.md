@@ -4,7 +4,7 @@ Scope: B1 (#183, scan-time SQLite spill) and B2 (#184, on-demand front-end
 subtrees) are merged; this document records the B3 end-to-end verification:
 journal disk reclamation, the real-app webview baseline, and steady-state
 memory across real roots. Everything below was measured on this machine
-(macOS, Apple Silicon, 48 GiB RAM, release build `sift` 0.6.1) with the real
+(macOS, Apple Silicon, 48 GiB RAM, release build `sift` 0.6.2) with the real
 scan engine, the real SQLite journal and the real `FolderIndex` spill — the
 same pipeline the app runs. The engine (sift-core/sift-scan) was not modified.
 
