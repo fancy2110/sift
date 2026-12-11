@@ -5,6 +5,27 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-10
+
+### Performance
+
+- Long-running steady-state memory is now bounded well under 500 MiB: scan results are spilled to a SQLite index as the scan progresses instead of accumulating in RAM, and the front end browses the tree through on-demand subtree loads instead of holding the full scan result. A full-volume scan no longer keeps the whole tree resident on the backend or the front end.
+- The folder index is served continuously from SQLite (`folder_db`): tree access is routed through a spillable store, the spill bulk-loads through unindexed staging tables, and explorer size reads are batched into one query so a spilled index still answers listings quickly.
+- The front end keeps only a bounded browse cache (new `scan_children` command for drill browsing), with `pathToId` merged into a single path-keyed node map. Verified on a 4,000,000-directory benchmark: 0 MiB heap delta vs the ~1 GiB full-tree model it replaces.
+- Stored directory nodes are slimmed (name/parentId derived, `ext` and `mtimeMs` dropped), file entries are no longer registered into `FolderIndex` during scan ingest, and listing eviction uses a min-heap LRU instead of a full scan.
+- The in-memory scan tree (and the lingering coordinator) is released as soon as analysis finishes, and per-directory path entries are freed as directories are sized.
+- Scan and browse behavior is unchanged: the scan engine was not modified and existing benchmarks show no regression.
+
+### Changed
+
+- Scan journal disk is reclaimed after a clean scan completion: `wal_checkpoint(TRUNCATE)` plus a guarded `VACUUM` (only when the file exceeds 100 MiB) shrink a 591 MiB journal to 24 KiB, the stale WAL is merged/truncated on completion and shutdown, and the dead `size-tree.json.oversized` dump is removed at startup — roughly 1.5 GiB of disk waste reclaimed.
+- The duplicate global tree is gone: `size-tree` is merged into `FolderIndex`, which now owns the folder tree, directory listings, sizes and purpose.
+
+### Fixed
+
+- The scan tree is kept while authorization cards are pending, so the authorization flow stays usable.
+- No more "no scan yet" toast once the scan tree has been released.
+
 ## [Unreleased]
 
 ## [0.6.1] - 2026-11-26
