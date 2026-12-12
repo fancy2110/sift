@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The scan tree is kept while authorization cards are pending, so the authorization flow stays usable.
 - No more "no scan yet" toast once the scan tree has been released.
 
+## [0.6.3] - 2026-12-12
+
+### Fixed
+
+- Fixed a data misalignment after a scan-interrupt recovery (journal resume): some parent directories reported a total size below the sum of their children. The fix adds a storage-side self-heal — once a scan completes, abnormal parent directories whose stored size is smaller than the sum of their children are recomputed to the children's sum, and previously polluted indexes are repaired on the next scan.
+
 ## [Unreleased]
 
 ## [0.6.1] - 2026-11-26
