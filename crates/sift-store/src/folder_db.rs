@@ -904,12 +904,20 @@ fn delete_subtree(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<V
 /// pairs. One pass over the tables, so it is cheap enough to run after every
 /// scan-ingest chunk even when the index is spilled.
 fn recompute_derived(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, u64)>> {
-    // Parents whose size is missing but whose children have sizes, or whose
-    // derived total differs from the stored one.
+    // Rebuild every derived directory total from its direct children.
+    // Measured (exact) totals are authoritative and normally untouched; the
+    // one exception is an exact total that *under-counts* its children: a
+    // measured total includes direct files, so with every child sized,
+    // stored < child_sum is by definition a corrupt/under-counted value (a
+    // journal-resumed scan can close a parent before its late child bytes
+    // arrive), and it is healed to the child sum as a derived total. The
+    // audit (`FolderIndex::audit`) flags the same condition as an anomaly.
     let mut select = conn.prepare(
         "WITH sums AS (\n\
-             SELECT n.parent AS p, COALESCE(SUM(s.size), 0) AS total\n\
-             FROM nodes n JOIN sizes s ON s.path = n.path\n\
+             SELECT n.parent AS p,\n\
+                    COALESCE(SUM(s.size), 0) AS total,\n\
+                    SUM(CASE WHEN s.path IS NULL THEN 1 ELSE 0 END) AS missing\n\
+             FROM nodes n LEFT JOIN sizes s ON s.path = n.path\n\
              WHERE n.parent IS NOT NULL\n\
                AND n.path NOT IN ('/System/Volumes/Data', '/System/Volumes/Data/')\n\
              GROUP BY n.parent\n\
@@ -919,6 +927,8 @@ fn recompute_derived(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(Strin
            NOT EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.p)\n\
            OR EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.p\n\
                       AND sizes.exact = 0 AND sizes.size != sums.total)\n\
+           OR (missing = 0 AND EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.p\n\
+                      AND sizes.exact = 1 AND sizes.size < sums.total))\n\
          )",
     )?;
     let rows = select.query_map([], |row| {
@@ -1172,6 +1182,92 @@ mod tests {
             "unexpected error: {err}"
         );
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn recompute_derived_heals_an_undercounted_exact_parent() {
+        let db = FolderDb::memory().unwrap();
+        // /a is measured (exact) but under-counts its children — the shape a
+        // journal-resumed scan leaves when a parent closes before late child
+        // bytes arrive. /ok is a healthy exact parent whose total legitimately
+        // exceeds the child sum (it holds direct files).
+        db.upsert_nodes(vec![
+            node("/", None),
+            node("/a", Some("/")),
+            node("/a/b", Some("/a")),
+            node("/a/c", Some("/a")),
+            node("/a/d", Some("/a")),
+            node("/ok", Some("/")),
+            node("/ok/x", Some("/ok")),
+            node("/ok/y", Some("/ok")),
+        ]);
+        db.upsert_sizes(vec![
+            size("/", 2_000),
+            size("/a", 10),
+            size("/a/b", 40),
+            size("/a/c", 30),
+            size("/a/d", 20),
+            size("/ok", 1_000),
+            size("/ok/x", 60),
+            size("/ok/y", 40),
+        ]);
+        let changed = db.recompute_derived();
+        // /a is healed to the child sum; the healthy exact parent is untouched.
+        assert_eq!(changed, vec![("/a".to_string(), 90)]);
+        let healed = db.get_size("/a").unwrap();
+        assert_eq!(healed.size, 90);
+        assert!(!healed.exact, "a healed parent becomes a derived total");
+        let ok = db.get_size("/ok").unwrap();
+        assert_eq!(ok.size, 1_000);
+        assert!(ok.exact, "a healthy exact parent must not be touched");
+    }
+
+    #[test]
+    fn recompute_derived_skips_an_exact_parent_with_missing_children() {
+        let db = FolderDb::memory().unwrap();
+        // /a is exact and under-counts, but one child has no size row: the
+        // child sum is incomplete, so the exact total is left alone (the
+        // missing child remains the anomaly to resolve first).
+        db.upsert_nodes(vec![
+            node("/", None),
+            node("/a", Some("/")),
+            node("/a/b", Some("/a")),
+            node("/a/c", Some("/a")),
+        ]);
+        db.upsert_sizes(vec![
+            size("/", 2_000),
+            size("/a", 10),
+            size("/a/b", 40),
+            // /a/c deliberately has no size row.
+        ]);
+        let changed = db.recompute_derived();
+        assert!(changed.is_empty(), "must not heal from an incomplete child sum");
+        let stored = db.get_size("/a").unwrap();
+        assert_eq!(stored.size, 10);
+        assert!(stored.exact);
+    }
+
+    #[test]
+    fn recompute_derived_heals_and_then_stays_stable() {
+        let db = FolderDb::memory().unwrap();
+        db.upsert_nodes(vec![
+            node("/", None),
+            node("/a", Some("/")),
+            node("/a/b", Some("/a")),
+            node("/a/c", Some("/a")),
+        ]);
+        db.upsert_sizes(vec![
+            size("/", 2_000),
+            size("/a", 10),
+            size("/a/b", 40),
+            size("/a/c", 50),
+        ]);
+        let first = db.recompute_derived();
+        assert_eq!(first, vec![("/a".to_string(), 90)]);
+        // A second pass sees the healed (derived) total equal to the child
+        // sum: nothing more to change.
+        let second = db.recompute_derived();
+        assert!(second.is_empty());
     }
 
     #[test]

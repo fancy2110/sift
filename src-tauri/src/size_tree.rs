@@ -116,8 +116,15 @@ pub struct ScanEntryDto {
     pub is_dir: bool,
 }
 
-/// Ingest results from the scan engine: every scanned directory contributes
-/// its exact size, so a scan refreshes the shared index for all features.
+/// Post-scan self-heal entry point (item 141, fix B).
+///
+/// The scan pump applies each directory's measured size to the shared index
+/// as it closes, so no entry list needs to be pushed back after a scan. This
+/// command runs the final reconciliation pass: `recompute_all_sizes` rebuilds
+/// every parent total from its direct children, which repairs the
+/// under-counted exact totals a journal-resumed scan can leave behind, and
+/// persists the shared tree. The front end calls it once after `scan://done`
+/// (with an empty entry list) so a resumed scan self-heals in one pass.
 #[tauri::command]
 pub async fn scan_index_ingest(
     services: State<'_, AppServices>,
@@ -125,9 +132,8 @@ pub async fn scan_index_ingest(
 ) -> Result<(), String> {
     let store = services.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if entries.is_empty() {
-            return;
-        }
+        // Optional legacy entries: apply any measured sizes still handed in
+        // (unused by the current front end, which heals with an empty list).
         for entry in &entries {
             if !entry.is_dir || !std::path::Path::new(&entry.path).is_absolute() {
                 continue;
@@ -139,8 +145,10 @@ pub async fn scan_index_ingest(
                 .folders()
                 .apply_measured_size(&entry.path, entry.size, true);
         }
-        // Fill missing/derived parent totals from their direct children; a
-        // measured total is kept as reported.
+        // Fill missing/derived parent totals from their direct children and
+        // repair under-counted exact totals; a measured total is kept as
+        // reported unless it under-counts (see folder_db::recompute_derived).
+        // Runs even with no entries so every scan completion self-heals.
         store.folders().recompute_all_sizes();
         // Persist the shared tree after the scan's final ingest, so a restart
         // can restore listings/sizes without a fresh walk.

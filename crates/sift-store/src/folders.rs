@@ -2848,6 +2848,33 @@ mod tests {
     }
 
     #[test]
+    fn recompute_all_sizes_heals_an_undercounted_exact_parent_in_spilled_mode() {
+        // The item 141 shape: a parent closed with an exact total that omits
+        // late child bytes (a journal-resumed scan). The exact total must be
+        // repaired to the child sum by recompute_all_sizes, and the cache +
+        // published events must reflect the healed value.
+        let (index, _scratch) = spilled_index();
+        tree_with_edges(&index, &[("/a/b", "/a"), ("/a/c", "/a"), ("/a", "/")]);
+        index.apply_size("/a/b", 40, true);
+        index.apply_size("/a/c", 50, true);
+        // The parent closes under-counted: exact 40 < child sum 90. The root
+        // closes healthy (measured 1000 >= child sums), like a real scan root.
+        index.apply_size("/a", 40, true);
+        index.apply_size("/", 1000, true);
+        let report = index.validate();
+        assert!(
+            !report.is_consistent(),
+            "the under-counted exact parent must be visible to validate"
+        );
+        let healed = index.recompute_all_sizes();
+        assert!(healed > 0, "the heal pass must repair the under-count");
+        let view = index.size("/a");
+        assert_eq!(view.size, Some(90));
+        assert!(!view.exact, "a healed parent becomes a derived total");
+        assert!(index.validate().is_consistent());
+    }
+
+    #[test]
     fn spilled_remove_path_and_clear_match_memory() {
         let (index, _scratch) = spilled_index();
         index.apply("/x", "/x", vec![entry("a"), entry("b")]);
