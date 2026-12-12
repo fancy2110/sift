@@ -636,6 +636,11 @@ export function createMockBackend(bus: EventBus): MockBackend {
           );
           break;
         }
+        case 'scan_index_ingest': {
+          // Post-scan self-heal: the mock has no persistent index to repair.
+          resolve(undefined as T);
+          break;
+        }
         case 'dir_sizes': {
           const paths = Array.isArray(args.paths) ? (args.paths as string[]) : [];
           resolve(

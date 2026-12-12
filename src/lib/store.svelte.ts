@@ -55,6 +55,7 @@ import {
   runRoutine,
   saveRoutine,
   scanRunning,
+  scanIndexIngest,
   setAutoCleanMode,
   setScheduledCleanup,
   setScanFocus,
@@ -1461,10 +1462,17 @@ class AppStore {
     this.rescanRequested = false;
     if (this.analysedScan) return;
     this.analysedScan = true;
-    // Directory sizes were applied to the shared index by the pump as each
-    // directory closed, so nothing needs to be pushed back after the scan
-    // (the arena tree is released post-analysis and the front end never holds
-    // it; the backend spill owns the read model in the B1 design).
+    // Post-scan self-heal (item 141, fix B): a journal-resumed scan can leave
+    // exact parent totals that under-count their children. The pump applies
+    // each directory's size as it closes, so no entries are pushed back here;
+    // the empty call only triggers the backend's recompute pass once the pump
+    // has fully drained. Best-effort: a failure skips the heal, not the
+    // analysis.
+    try {
+      await scanIndexIngest([]);
+    } catch {
+      // The heal is a repair pass; analysis still runs without it.
+    }
     await this.runAnalysis();
   }
 
