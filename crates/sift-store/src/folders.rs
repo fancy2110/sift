@@ -5,6 +5,7 @@
 //! The I/O side (fetch queue) fills the index and publishes a revision; every
 //! consumer can subscribe and refresh from the same snapshot.
 
+use sift_core::SizeQuality;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +21,22 @@ use flate2::Compression;
 use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
+
+// Keep scan rows compact until first use. Paths share the directory prefix,
+// and all names for a page share one allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListingRows {
+    Full(Vec<FolderEntry>),
+    Scan(Arc<scan_write::Packed>),
+}
+impl ListingRows {
+    fn expand(self, path: &str) -> Vec<FolderEntry> {
+        match self {
+            Self::Full(rows) => rows,
+            Self::Scan(rows) => rows.expand(path),
+        }
+    }
+}
 
 /// How long a complete listing is considered fresh.
 pub const LISTING_TTL_MS: i64 = 5 * 60 * 1000;
@@ -45,6 +62,8 @@ pub fn is_special_volume(path: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderEntry {
+    #[serde(default)]
+    pub inode: u64,
     pub name: String,
     pub path: String,
     pub is_dir: bool,
@@ -88,6 +107,8 @@ pub struct ScanNode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeView {
+    #[serde(default)]
+    pub quality: SizeQuality,
     pub path: String,
     pub name: String,
     pub parent: Option<String>,
@@ -115,7 +136,7 @@ pub struct FolderChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FolderListing {
     resolved: String,
-    entries: Vec<FolderEntry>,
+    entries: ListingRows,
     at_ms: i64,
     /// Monotonic insertion counter for O(log n) LRU eviction.
     tick: u64,
@@ -125,16 +146,21 @@ struct FolderListing {
 struct SizeRecord {
     size: u64,
     exact: bool,
-    /// True only when a Store size task recursively measured this path. Scan
-    /// sizes are useful immediately but must be verified before they suppress
-    /// a background measurement (a permission-limited scan can under-count).
+    /// A complete measurement by the scanner or a Store size task.
     verified: bool,
     at_ms: i64,
+    /// Direct file bytes of this directory, from its listing. Derived totals
+    /// are `direct_files + sum(children)` so a directory never loses its own
+    /// files, and recompute can repair an exact total that merely equals its
+    /// child sum (4096 == 4096) by folding the files back in.
+    direct_files: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SizeView {
+    #[serde(default)]
+    pub quality: SizeQuality,
     pub path: String,
     pub size: Option<u64>,
     pub exact: bool,
@@ -146,6 +172,8 @@ pub struct SizeView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SizeChange {
+    #[serde(default)]
+    pub quality: SizeQuality,
     pub revision: u64,
     pub path: String,
     pub size: u64,
@@ -220,8 +248,10 @@ struct Spill {
     db: Mutex<Option<FolderDb>>,
     /// True once the dump has completed and reads are served from SQLite.
     spilled: AtomicBool,
+    cold_edges: AtomicBool,
     /// True while the background dump is running.
     draining: AtomicBool,
+    drained: std::sync::Condvar,
     /// Write barrier: tree writes block while the dump runs so the chunked
     /// iteration sees a stable tree. Reads are unaffected.
     gate: Mutex<()>,
@@ -235,6 +265,7 @@ struct Spill {
 struct PendingWrites {
     nodes: Vec<NodeRow>,
     sizes: Vec<SizeRow>,
+    slots: HashMap<String, usize>,
 }
 
 /// Flush the pending buffer once it holds this many rows.
@@ -250,6 +281,13 @@ const PENDING_FLUSH_ROWS: usize = 4096;
 /// stay hot.
 #[derive(Debug)]
 pub struct FolderIndex {
+    analysis_invalid: AtomicBool,
+    audit_unknown: AtomicBool,
+    ack_errors: AtomicU64,
+    rejected: Mutex<HashSet<String>>,
+    has_live: AtomicBool,
+    live: AtomicU64,
+    visibility: std::sync::RwLock<()>,
     listings: Mutex<HashMap<String, FolderListing>>,
     /// Min-heap of (tick, path) in insertion order; stale entries (a path
     /// re-listed or dropped) are skipped lazily during eviction, so the LRU
@@ -270,7 +308,14 @@ pub struct FolderIndex {
 impl Default for FolderIndex {
     fn default() -> Self {
         Self {
+            analysis_invalid: AtomicBool::new(false),
+            audit_unknown: AtomicBool::new(false),
+            ack_errors: AtomicU64::new(0),
             listings: Mutex::new(HashMap::new()),
+            rejected: Default::default(),
+            has_live: AtomicBool::new(false),
+            live: AtomicU64::new(0),
+            visibility: Default::default(),
             evict_heap: Mutex::new(BinaryHeap::new()),
             evict_clock: AtomicU64::new(0),
             tree: Arc::new(Mutex::new(TreeState {
@@ -289,7 +334,9 @@ impl Default for FolderIndex {
             spill: Arc::new(Spill {
                 db: Mutex::new(None),
                 spilled: AtomicBool::new(false),
+                cold_edges: AtomicBool::new(false),
                 draining: AtomicBool::new(false),
+                drained: Default::default(),
                 gate: Mutex::new(()),
             }),
             pending: Mutex::new(PendingWrites::default()),
@@ -304,10 +351,171 @@ impl Default for FolderIndex {
 }
 
 impl FolderIndex {
-    /// Read the current view. Never performs I/O.
+    pub fn analysis_blocked(&self) -> bool {
+        self.audit_unknown.load(Ordering::Acquire) || self.analysis_invalid.load(Ordering::Acquire)
+    }
+    pub fn mark_analysis_invalid(&self, b: bool) {
+        self.analysis_invalid.store(b, Ordering::Release);
+    }
+    pub fn mark_audit_unknown(&self, b: bool) {
+        self.audit_unknown.store(b, Ordering::Release);
+    }
+    pub fn reject(&self, path: &str) {
+        self.invalidate(path);
+        self.rejected.lock().unwrap().insert(path.to_owned());
+    }
+    fn unknown(&self, p: &str) -> SizeQuality {
+        if self.rejected.lock().unwrap().contains(p) {
+            SizeQuality::Rejected
+        } else {
+            SizeQuality::Partial
+        }
+    }
+    pub fn live_revision(&self) -> u64 {
+        self.live.load(Ordering::Acquire)
+    }
+
+    /// Publish a batch only after SQLite has committed every path. While a
+    /// batch is in progress cache readers see either the old or new snapshot.
+    pub fn reconcile_live(
+        &self,
+        expected: u64,
+        updates: Vec<(String, Vec<FolderEntry>)>,
+        rejected: &[String],
+    ) -> Option<u64> {
+        self.reconcile_observed(expected, updates, rejected, HashMap::new())
+    }
+    pub fn signature(&self, path: &str) -> Option<(i64, u64)> {
+        self.db()?.signature(path)
+    }
+    pub fn reconcile_observed(
+        &self,
+        expected: u64,
+        mut updates: Vec<(String, Vec<FolderEntry>)>,
+        rejected: &[String],
+        signatures: HashMap<String, u64>,
+    ) -> Option<u64> {
+        let _exclusive = self.visibility.write().unwrap();
+        let _gate = self.spill.gate.lock().unwrap();
+        if updates.iter().any(|(p, rows)| {
+            rows.iter().any(|e| {
+                let entry = std::path::Path::new(&e.path);
+                entry.parent() != Some(std::path::Path::new(p))
+                    || entry.file_name().and_then(|s| s.to_str()) != Some(e.name.as_str())
+            })
+        }) || expected != self.live_revision()
+        {
+            return None;
+        }
+        let rev = self
+            .revision
+            .load(Ordering::Acquire)
+            .max(self.size_revision.load(Ordering::Acquire))
+            .max(expected)
+            .checked_add(1)?;
+        let refreshed: Vec<_> = updates.iter().map(|(p, _)| p.clone()).collect();
+        updates.sort_by_key(|(p, _)| std::path::Path::new(p).components().count());
+        if self.is_spilled() {
+            self.flush_pending();
+            let mut touched = HashSet::new();
+            let mut parents = HashSet::new();
+            for p in updates.iter().map(|r| &r.0).chain(rejected.iter()) {
+                parents.insert(p.clone());
+                touched.extend(
+                    std::path::Path::new(p)
+                        .ancestors()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                );
+            }
+            let db = self.db()?;
+            let removed = db.live(signatures, updates, rejected.to_owned(), rev)?;
+            self.spill.cold_edges.store(true, Ordering::Release);
+            let mut tree = self.tree.lock().unwrap();
+            let mut listings = self.listings.lock().unwrap();
+            for p in touched.iter().chain(removed.iter()) {
+                tree.sizes.remove(p);
+                tree.size_ticks.remove(p);
+            }
+            for p in parents.iter().chain(removed.iter()) {
+                tree.children.remove(p);
+                tree.children_ticks.remove(p);
+                listings.remove(p);
+            }
+            for p in removed {
+                tree.nodes.remove(&p);
+                tree.node_ticks.remove(&p);
+            }
+        } else {
+            // The memory-only index has no database. Hold the same reader
+            // barrier through the complete bottom-up update.
+            for (p, rows) in updates.into_iter().rev() {
+                let dirs: Vec<_> = rows
+                    .iter()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.path.clone())
+                    .collect();
+                let direct = rows
+                    .iter()
+                    .filter(|e| !e.is_dir)
+                    .map(|e| e.size)
+                    .sum::<u64>();
+                self.apply_locked(&p, &p, rows, None);
+                let sizes = self.sizes_for(&dirs);
+                let total = sizes
+                    .iter()
+                    .fold(direct, |s, (_, r)| s.saturating_add(r.size));
+                self.apply_size_locked(
+                    &p,
+                    total,
+                    sizes.len() == dirs.len() && sizes.iter().all(|(_, r)| r.exact),
+                );
+            }
+            for p in rejected {
+                self.listings.lock().unwrap().remove(p);
+                self.remove_size_row(p);
+                self.recompute_size_ancestors(p, rev, true);
+            }
+        }
+        let revision = rev
+            .max(self.revision.load(Ordering::Acquire))
+            .max(self.size_revision.load(Ordering::Acquire));
+        {
+            let mut denied = self.rejected.lock().unwrap();
+            for p in refreshed {
+                denied.remove(&p);
+            }
+            denied.extend(rejected.iter().cloned());
+        }
+        self.has_live.store(true, Ordering::Release);
+        self.live.store(revision, Ordering::Release);
+        self.revision.store(revision, Ordering::Release);
+        self.size_revision.store(revision, Ordering::Release);
+        self.snapshot_dirty.store(true, Ordering::Release);
+        Some(revision)
+    }
+
+    /// Read the current view, falling back to the durable live revision.
     pub fn list(&self, requested: &str) -> ListingView {
+        let _view = self.visibility.read().unwrap();
         let revision = self.revision.load(Ordering::Acquire);
         let listing = self.listings.lock().unwrap().get(requested).cloned();
+        if listing.is_none() && self.is_spilled() && self.has_live.load(Ordering::Acquire) {
+            if let Some((entries, at_ms, revision)) =
+                self.db().and_then(|db| db.live_listing(requested))
+            {
+                return ListingView {
+                    path: requested.into(),
+                    resolved: requested.into(),
+                    entries,
+                    state: if now_ms() - at_ms <= LISTING_TTL_MS {
+                        ListingState::Fresh
+                    } else {
+                        ListingState::Stale
+                    },
+                    revision,
+                };
+            }
+        }
         match listing {
             None => ListingView {
                 path: requested.to_string(),
@@ -325,7 +533,7 @@ impl FolderIndex {
                 ListingView {
                     path: requested.to_string(),
                     resolved: listing.resolved,
-                    entries: listing.entries,
+                    entries: listing.entries.expand(requested),
                     state,
                     revision,
                 }
@@ -334,70 +542,166 @@ impl FolderIndex {
     }
 
     /// Apply a completed OS read and publish the new revision.
+    ///
+    /// `entries` is the *complete* listing of the directory: the engine's
+    /// `DirectoryListed` and the fetch queue's `read_entries` always carry
+    /// every entry. A complete listing reconciles the tree edges — directory
+    /// children that disappeared on disk are removed (with their subtrees) so
+    /// a cleared directory cannot keep showing a stale total, and partial
+    /// truncations must never be passed here (they would guess-delete). The
+    /// direct file bytes of the listing are recorded on the directory's size
+    /// row so derived totals and the post-scan recompute never drop a
+    /// directory's own files.
     pub fn apply(
         &self,
         requested: &str,
         resolved: &str,
         entries: Vec<FolderEntry>,
     ) -> FolderChange {
-        {
-            let mut listings = self.listings.lock().unwrap();
-            let mut evict_heap = self.evict_heap.lock().unwrap();
-            if !listings.contains_key(requested) && listings.len() >= MAX_LISTINGS {
-                // Pop the oldest entry, skipping stale heap records (a path
-                // that was re-listed or dropped since). Amortized O(log n).
-                while let Some(Reverse((tick, path))) = evict_heap.peek() {
-                    let (tick, path) = (*tick, path.clone());
-                    evict_heap.pop();
-                    if listings
-                        .get(&path)
-                        .map(|listing| listing.tick == tick)
-                        .unwrap_or(false)
-                    {
-                        listings.remove(&path);
-                        break;
-                    }
-                }
-            }
-            let tick = self.evict_clock.fetch_add(1, Ordering::Relaxed) + 1;
-            listings.insert(
-                requested.to_string(),
-                FolderListing {
-                    resolved: resolved.to_string(),
-                    entries: entries.clone(),
-                    at_ms: now_ms(),
-                    tick,
-                },
-            );
-            evict_heap.push(Reverse((tick, requested.to_string())));
-        }
-        // The tree writes below are gated so a concurrent spill dump sees a
-        // stable tree; listing writes above are memory-only and ungated.
         let _gate = self.spill.gate.lock().unwrap();
+        self.apply_locked(requested, resolved, entries, None)
+    }
+
+    /// The normal SQLite path uses bounded pages. Evict resident read caches
+    /// after EOF because a subtree may have disappeared outside the cache.
+    pub fn stage_scan_page(
+        &self,
+        path: &str,
+        dirs: Vec<String>,
+        first: bool,
+        direct: Option<u64>,
+    ) -> bool {
+        let _view = self.visibility.write().unwrap();
+        let _gate = self.spill.gate.lock().unwrap();
+        self.flush_pending();
+        let Some(db) = self.db() else {
+            return false;
+        };
+        if !db.stage_page(path, dirs, first, direct) {
+            return false;
+        }
+        if direct.is_some() {
+            self.spill.cold_edges.store(true, Ordering::Release);
+            self.listings
+                .lock()
+                .unwrap()
+                .retain(|p, _| !std::path::Path::new(p).starts_with(path));
+            self.rejected.lock().unwrap().remove(path);
+            let mut t = self.tree.lock().unwrap();
+            t.nodes.clear();
+            t.sizes.clear();
+            t.children.clear();
+            t.node_ticks.clear();
+            t.size_ticks.clear();
+            t.children_ticks.clear();
+            t.node_heap.clear();
+            t.size_heap.clear();
+            t.children_heap.clear();
+            self.size_revision.fetch_add(1, Ordering::AcqRel);
+            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+        true
+    }
+
+    /// Only directory edges and direct file bytes survive multi-page reads.
+    /// A future file listing is read on demand, never from an incomplete page.
+    pub fn apply_streamed(&self, path: &str, dirs: Vec<FolderEntry>, direct: u64) {
+        let _gate = self.spill.gate.lock().unwrap();
+        self.apply_locked(path, path, dirs, Some(direct));
+    }
+    fn apply_locked(
+        &self,
+        requested: &str,
+        resolved: &str,
+        entries: Vec<FolderEntry>,
+        streamed: Option<u64>,
+    ) -> FolderChange {
+        if self.has_live.load(Ordering::Acquire) && self.is_spilled() {
+            if let Some(db) = self.db() {
+                db.forget_live(Some(requested.to_owned()));
+            }
+        }
+        self.rejected.lock().unwrap().remove(requested);
+        // Direct file contribution of this listing.
+        let direct_files: u64 = streamed.unwrap_or_else(|| {
+            entries
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .map(|entry| entry.size)
+                .sum()
+        });
+        let new_child_dirs: Vec<String> = entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.path.clone())
+            .collect();
+        let warm = self.tree.lock().unwrap().children.get(requested).cloned();
+        let cold = warm.is_none() && self.spill.cold_edges.load(Ordering::Relaxed);
+        let old_children = if cold {
+            self.get_children_records(requested)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect()
+        } else {
+            warm.unwrap_or_default()
+        };
+        let new_set: HashSet<String> = new_child_dirs.iter().cloned().collect();
+        let vanished: Vec<String> = old_children
+            .iter()
+            .filter(|child| !new_set.contains(child.as_str()))
+            .cloned()
+            .collect();
         self.register_listing(requested, &entries);
-        self.snapshot_dirty.store(true, Ordering::Relaxed);
-        // A parent's total comes from its own measurement (the engine or a
-        // size task) and includes direct files; the derived sum of direct
-        // children only fills missing or derived values, never replacing a
-        // measured one, so a scan's authoritative totals are kept.
-        let records = self.get_children_records(requested);
-        let child_paths: Vec<String> = records.iter().map(|(path, _)| path.clone()).collect();
-        // Sizes are read from the resident cache only: the scan hot path
-        // calls apply() once per directory, and a child that was measured
-        // long ago is already reflected in the parent's own measured total
-        // (or is healed by recompute_all_sizes at scan end). A DB round trip
-        // per listing would multiply into millions of queries on a full scan.
-        let sizes = self.sizes_lru_only(&child_paths);
+        if !vanished.is_empty() {
+            self.reconcile_vanished_children(requested, &vanished, &new_child_dirs);
+        }
+        let old = if self.spill.cold_edges.load(Ordering::Relaxed) {
+            self.get_size(requested)
+        } else {
+            self.tree.lock().unwrap().sizes.get(requested).cloned()
+        };
+        let relisted = old.is_some() || !vanished.is_empty();
+        let sizes = if relisted {
+            self.sizes_for(&new_child_dirs)
+        } else {
+            self.sizes_lru_only(&new_child_dirs)
+        };
         let known = sizes
             .iter()
-            .filter(|(child, _)| !is_special_volume(child))
-            .map(|(_, record)| record.size)
-            .sum::<u64>();
-        let has_known = sizes.iter().any(|(child, _)| !is_special_volume(child));
-        if has_known {
-            self.apply_derived_size_inner(requested, known);
+            .filter(|(p, _)| !is_special_volume(p))
+            .fold(direct_files, |sum, (_, r)| sum.saturating_add(r.size));
+        if (relisted || direct_files != 0 || !sizes.is_empty())
+            && !old.as_ref().is_some_and(|r| {
+                r.exact && r.direct_files == direct_files && new_set == old_children
+            })
+        {
+            let mut record = old.unwrap_or(SizeRecord {
+                size: 0,
+                exact: false,
+                verified: false,
+                at_ms: now_ms(),
+                direct_files: 0,
+            });
+            let changed = new_set != old_children || record.direct_files != direct_files;
+            if !record.exact || changed {
+                record.size = known;
+                record.exact = false;
+                record.verified = false;
+            }
+            record.direct_files = direct_files;
+            self.put_size(requested, record);
+            if relisted && changed {
+                let revision = self.next_revision();
+                self.recompute_size_ancestors(requested, revision, true);
+            }
         }
-        let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        self.snapshot_dirty.store(true, Ordering::Relaxed);
+        if streamed.is_some() {
+            self.listings.lock().unwrap().remove(requested);
+        } else {
+            self.renew_listing(requested, resolved, entries);
+        }
+        let revision = self.next_revision();
         let change = FolderChange {
             revision,
             path: requested.to_string(),
@@ -406,6 +710,49 @@ impl FolderIndex {
         let mut subscribers = self.subscribers.lock().unwrap();
         subscribers.retain(|sender| sender.send(change.clone()).is_ok());
         change
+    }
+
+    // Renew an evicted/expired listing without changing its measured size,
+    // revision, or the validity of an analysis of the same contents.
+    pub fn renew_listing(&self, requested: &str, resolved: &str, entries: Vec<FolderEntry>) {
+        self.cache_listing(requested, resolved, ListingRows::Full(entries), now_ms());
+    }
+    fn cache_listing(&self, requested: &str, resolved: &str, entries: ListingRows, at_ms: i64) {
+        let mut listings = self.listings.lock().unwrap();
+        let mut evict_heap = self.evict_heap.lock().unwrap();
+        if evict_heap.len() >= 2 * MAX_LISTINGS {
+            *evict_heap = listings
+                .iter()
+                .map(|(p, l)| Reverse((l.tick, p.clone())))
+                .collect();
+        }
+        if !listings.contains_key(requested) && listings.len() >= MAX_LISTINGS {
+            // Pop the oldest entry, skipping stale heap records (a path
+            // that was re-listed or dropped since). Amortized O(log n).
+            while let Some(Reverse((tick, path))) = evict_heap.peek() {
+                let (tick, path) = (*tick, path.clone());
+                evict_heap.pop();
+                if listings
+                    .get(&path)
+                    .map(|listing| listing.tick == tick)
+                    .unwrap_or(false)
+                {
+                    listings.remove(&path);
+                    break;
+                }
+            }
+        }
+        let tick = self.evict_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        listings.insert(
+            requested.to_string(),
+            FolderListing {
+                resolved: resolved.to_string(),
+                entries,
+                at_ms,
+                tick,
+            },
+        );
+        evict_heap.push(Reverse((tick, requested.to_string())));
     }
 
     fn register_listing(&self, requested: &str, entries: &[FolderEntry]) {
@@ -417,7 +764,7 @@ impl FolderIndex {
         // scan hot path calls apply() once per directory, so per-entry
         // lookups (and per-row messages) would otherwise multiply into
         // millions of SQLite round trips.
-        let mut rows: Vec<NodeRow> = Vec::with_capacity(entries.len() + 1);
+        let mut rows: Vec<NodeRow> = Vec::new();
         rows.push(NodeRow {
             path: requested.to_string(),
             parent,
@@ -428,7 +775,7 @@ impl FolderIndex {
         // cache alone, so a full-volume scan does not grow `nodes`/`children`
         // by millions of file records. File sizes are reported by their parent
         // directory's recursive measurement, not by the size index.
-        let mut set = HashSet::with_capacity(entries.len());
+        let mut set = HashSet::new();
         for entry in entries.iter().filter(|entry| entry.is_dir) {
             rows.push(NodeRow {
                 path: entry.path.clone(),
@@ -442,8 +789,32 @@ impl FolderIndex {
         self.put_children(requested, set);
     }
 
-    /// Apply directories discovered/sized by the scan engine. This is the
-    /// write path that makes the Store, not the scan tree, the shared result.
+    /// Remove only confirmed vanished subtrees. A spilled cache can hold
+    /// descendants without their parents, so invalidate by component prefix.
+    fn reconcile_vanished_children(&self, parent: &str, vanished: &[String], kept: &[String]) {
+        if self.is_spilled() {
+            self.flush_pending();
+            if let Some(db) = self.db() {
+                db.reconcile_children(parent, kept.to_vec());
+            }
+        }
+        let roots: HashSet<_> = vanished.iter().map(|s| std::path::Path::new(s)).collect();
+        let keep = |p: &String| {
+            !std::path::Path::new(p)
+                .ancestors()
+                .any(|a| roots.contains(a))
+        };
+        let mut tree = self.tree.lock().unwrap();
+        tree.nodes.retain(|p, _| keep(p));
+        tree.sizes.retain(|p, _| keep(p));
+        tree.children.retain(|p, _| keep(p));
+        tree.size_ticks.retain(|p, _| keep(p));
+        tree.node_ticks.retain(|p, _| keep(p));
+        tree.children_ticks.retain(|p, _| keep(p));
+        drop(tree);
+        self.listings.lock().unwrap().retain(|p, _| keep(p));
+    }
+
     pub fn apply_scan_nodes(&self, nodes: &[ScanNode]) {
         if nodes.is_empty() {
             return;
@@ -477,6 +848,7 @@ impl FolderIndex {
                     exact: node.exact,
                     verified: false,
                     at_ms: now_ms(),
+                    direct_files: 0,
                 })
             })
             .collect();
@@ -490,9 +862,13 @@ impl FolderIndex {
 
     /// One node from the Store tree, including its latest known size.
     pub fn node(&self, path: &str) -> Option<NodeView> {
+        let _view = self.visibility.read().unwrap();
         let node = self.get_node(path)?;
         let size = self.get_size(path);
         Some(NodeView {
+            quality: size
+                .as_ref()
+                .map_or_else(|| self.unknown(path), |r| SizeQuality::observed(r.exact)),
             path: path.to_string(),
             name: node_name(path),
             parent: node.parent.clone(),
@@ -520,20 +896,29 @@ impl FolderIndex {
 
     /// Direct children recorded for a folder, sorted by name.
     pub fn children(&self, path: &str) -> Vec<NodeView> {
+        let _view = self.visibility.read().unwrap();
         let records = self.get_children_records(path);
         let child_paths: Vec<String> = records.iter().map(|(path, _)| path.clone()).collect();
         let sizes = self.sizes_for(&child_paths);
-        let sizes: HashMap<&str, &SizeRecord> =
-            sizes.iter().map(|(path, record)| (path.as_str(), record)).collect();
+        let sizes: HashMap<&str, &SizeRecord> = sizes
+            .iter()
+            .map(|(path, record)| (path.as_str(), record))
+            .collect();
         let mut out: Vec<NodeView> = records
             .into_iter()
             .map(|(path, node)| NodeView {
+                quality: sizes
+                    .get(path.as_str())
+                    .map_or_else(|| self.unknown(&path), |r| SizeQuality::observed(r.exact)),
                 path: path.clone(),
                 name: node_name(&path),
                 parent: node.parent.clone(),
                 is_dir: node.is_dir,
                 size: sizes.get(path.as_str()).map(|record| record.size),
-                exact: sizes.get(path.as_str()).map(|record| record.exact).unwrap_or(false),
+                exact: sizes
+                    .get(path.as_str())
+                    .map(|record| record.exact)
+                    .unwrap_or(false),
                 purpose: node.purpose.clone(),
             })
             .collect();
@@ -541,11 +926,38 @@ impl FolderIndex {
         out
     }
 
-    /// Drop a listing so the next read is a miss. The revision is deliberately
-    /// unchanged: invalidation is not a content update.
+    pub fn evict_listings(&self) {
+        self.listings.lock().unwrap().clear();
+        self.evict_heap.lock().unwrap().clear();
+    }
+    /// Drop a listing so the next read is a miss, and drop the size record so
+    /// a stale total is never served as fresh afterwards. The revision is
+    /// deliberately unchanged: invalidation is not a content update; the next
+    /// read re-fetches and the next recompute/measurement publishes the new
+    /// value.
     pub fn invalidate(&self, requested: &str) {
+        let _gate = self.spill.gate.lock().unwrap();
         self.listings.lock().unwrap().remove(requested);
+        self.remove_size_row(requested);
         self.snapshot_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Drop one size row (memory cache + spilled store) without touching
+    /// node/listing state. Used by [`invalidate`] so a cleared directory
+    /// cannot keep showing an old total.
+    fn remove_size_row(&self, requested: &str) {
+        {
+            let mut tree = self.tree.lock().unwrap();
+            tree.sizes.remove(requested);
+            tree.size_ticks.remove(requested);
+        }
+        if self.is_spilled() {
+            self.flush_pending();
+            if let Some(db) = self.db() {
+                db.delete_sizes(vec![requested.to_string()]);
+                db.forget_live(Some(requested.to_string()));
+            }
+        }
     }
 
     /// A path disappeared: drop its listing and size, and publish the removal
@@ -612,8 +1024,11 @@ impl FolderIndex {
         self.snapshot_dirty.store(true, Ordering::Relaxed);
         self.listings.lock().unwrap().clear();
         self.evict_heap.lock().unwrap().clear();
+        self.has_live.store(false, Ordering::Release);
+        self.rejected.lock().unwrap().clear();
         self.pending.lock().unwrap().nodes.clear();
         self.pending.lock().unwrap().sizes.clear();
+        self.pending.lock().unwrap().slots.clear();
         let mut tree = self.tree.lock().unwrap();
         tree.nodes.clear();
         tree.sizes.clear();
@@ -631,16 +1046,19 @@ impl FolderIndex {
         // following scan writes through the bounded cache and never
         // re-materializes the full volume in memory.
         if let Some(db) = self.db() {
-            db.clear_async();
+            let _ = db.clear();
+            self.spill.cold_edges.store(false, Ordering::Relaxed);
         }
     }
 
     /// Read a folder total. Never performs I/O.
     pub fn size(&self, requested: &str) -> SizeView {
+        let _view = self.visibility.read().unwrap();
         let revision = self.size_revision.load(Ordering::Acquire);
         let record = self.get_size(requested);
         match record {
             None => SizeView {
+                quality: self.unknown(requested),
                 path: requested.to_string(),
                 size: None,
                 exact: false,
@@ -649,6 +1067,7 @@ impl FolderIndex {
                 revision,
             },
             Some(record) => SizeView {
+                quality: SizeQuality::observed(record.exact),
                 path: requested.to_string(),
                 size: Some(record.size),
                 exact: record.exact,
@@ -666,6 +1085,7 @@ impl FolderIndex {
     /// Size views for many paths, in input order. One SQLite IN-list query
     /// serves the misses instead of one SELECT per path.
     pub fn sizes_batch(&self, paths: &[String]) -> Vec<SizeView> {
+        let _view = self.visibility.read().unwrap();
         let revision = self.size_revision.load(Ordering::Acquire);
         let records = self.sizes_for(paths);
         let by_path: HashMap<&str, &SizeRecord> = records
@@ -676,6 +1096,7 @@ impl FolderIndex {
             .iter()
             .map(|path| match by_path.get(path.as_str()) {
                 Some(record) => SizeView {
+                    quality: SizeQuality::observed(record.exact),
                     path: path.clone(),
                     size: Some(record.size),
                     exact: record.exact,
@@ -688,6 +1109,7 @@ impl FolderIndex {
                     revision,
                 },
                 None => SizeView {
+                    quality: self.unknown(path),
                     path: path.clone(),
                     size: None,
                     exact: false,
@@ -704,17 +1126,32 @@ impl FolderIndex {
     /// arrive from the engine; this keeps the hot path O(1) per directory.
     pub fn apply_measured_size(&self, path: &str, size: u64, exact: bool) -> SizeChange {
         let _gate = self.spill.gate.lock().unwrap();
+        let direct_files = if self.spill.cold_edges.load(Ordering::Relaxed) {
+            self.get_size(path)
+                .map(|record| record.direct_files)
+                .unwrap_or(0)
+        } else {
+            self.tree
+                .lock()
+                .unwrap()
+                .sizes
+                .get(path)
+                .map(|record| record.direct_files)
+                .unwrap_or(0)
+        };
         self.put_size(
             path,
             SizeRecord {
                 size,
                 exact,
-                verified: false,
+                verified: exact,
                 at_ms: now_ms(),
+                direct_files,
             },
         );
-        let revision = self.size_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let revision = self.next_revision();
         let change = SizeChange {
+            quality: SizeQuality::observed(exact),
             revision,
             path: path.to_string(),
             size,
@@ -743,12 +1180,17 @@ impl FolderIndex {
         if already_measured {
             let revision = self.size_revision.load(Ordering::Acquire);
             return SizeChange {
+                quality: SizeQuality::Partial,
                 revision,
                 path: path.to_string(),
                 size,
                 exact: false,
             };
         }
+        let direct_files = self
+            .get_size(path)
+            .map(|record| record.direct_files)
+            .unwrap_or(0);
         self.put_size(
             path,
             SizeRecord {
@@ -756,17 +1198,19 @@ impl FolderIndex {
                 exact: false,
                 verified: false,
                 at_ms: now_ms(),
+                direct_files,
             },
         );
-        let revision = self.size_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let revision = self.next_revision();
         let change = SizeChange {
+            quality: SizeQuality::Partial,
             revision,
             path: path.to_string(),
             size,
             exact: false,
         };
         let mut changes = vec![change.clone()];
-        changes.extend(self.recompute_size_ancestors(path, revision));
+        changes.extend(self.recompute_size_ancestors(path, revision, false));
         let mut subscribers = self.size_subscribers.lock().unwrap();
         for change in changes {
             subscribers.retain(|sender| sender.send(change.clone()).is_ok());
@@ -780,24 +1224,38 @@ impl FolderIndex {
     /// `/Users/xiaocy` even when only the child was measured.
     pub fn apply_size(&self, path: &str, size: u64, exact: bool) -> SizeChange {
         let _gate = self.spill.gate.lock().unwrap();
+        self.apply_size_locked(path, size, exact)
+    }
+    fn apply_size_locked(&self, path: &str, size: u64, exact: bool) -> SizeChange {
+        let previous = self.get_size(path);
+        let direct_files = self
+            .get_size(path)
+            .map(|record| record.direct_files)
+            .unwrap_or(0);
         self.put_size(
             path,
             SizeRecord {
                 size,
                 exact,
-                verified: true,
+                verified: exact,
                 at_ms: now_ms(),
+                direct_files,
             },
         );
-        let revision = self.size_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let revision = self.next_revision();
         let change = SizeChange {
+            quality: SizeQuality::observed(exact),
             revision,
             path: path.to_string(),
             size,
             exact,
         };
         let mut changes = vec![change.clone()];
-        changes.extend(self.recompute_size_ancestors(path, revision));
+        changes.extend(self.recompute_size_ancestors(
+            path,
+            revision,
+            previous.is_some_and(|r| r.size != size),
+        ));
         let mut subscribers = self.size_subscribers.lock().unwrap();
         for change in changes {
             subscribers.retain(|sender| sender.send(change.clone()).is_ok());
@@ -814,6 +1272,11 @@ impl FolderIndex {
             return;
         }
         let _gate = self.spill.gate.lock().unwrap();
+        let file_parent = self
+            .get_node(path)
+            .is_none()
+            .then(|| parent_of(path))
+            .flatten();
         let mut affected: Vec<String> = vec![path.to_string()];
         let mut current = path.to_string();
         for _ in 0..64 {
@@ -833,12 +1296,16 @@ impl FolderIndex {
         for target in &affected {
             if let Some(mut record) = self.get_size(target) {
                 record.size = record.size.saturating_sub(bytes);
+                if file_parent.as_ref() == Some(target) {
+                    record.direct_files = record.direct_files.saturating_sub(bytes);
+                }
                 rows.push(SizeRow {
                     path: target.clone(),
                     size: record.size,
                     exact: record.exact,
                     verified: record.verified,
                     at_ms: record.at_ms,
+                    direct_files: record.direct_files,
                 });
             }
         }
@@ -849,12 +1316,7 @@ impl FolderIndex {
         {
             let mut tree = self.tree.lock().unwrap();
             for row in &rows {
-                let record = SizeRecord {
-                    size: row.size,
-                    exact: row.exact,
-                    verified: row.verified,
-                    at_ms: row.at_ms,
-                };
+                let record = record_from_row(row);
                 if spilled {
                     evict_if_full(&mut tree, MapKind::Sizes);
                     tree.sizes.insert(row.path.clone(), record);
@@ -866,16 +1328,23 @@ impl FolderIndex {
         }
         if spilled {
             if let Some(db) = self.db() {
+                self.flush_pending();
                 db.upsert_sizes(rows);
             }
         }
         self.snapshot_dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Walk upward from a changed child. An exact ancestor already includes
-    /// its children and is left untouched; a missing/derived ancestor becomes
-    /// the sum of all currently known direct children.
-    fn recompute_size_ancestors(&self, path: &str, revision: u64) -> Vec<SizeChange> {
+    /// A known child changed after measurement. Replace its ancestors only
+    /// with derived totals, marking incomplete contributions unverified.
+    /// The first observation of a child
+    /// alone is insufficient evidence to shrink an existing measurement.
+    fn recompute_size_ancestors(
+        &self,
+        path: &str,
+        revision: u64,
+        changed: bool,
+    ) -> Vec<SizeChange> {
         let mut out = Vec::new();
         let mut current = path.to_string();
         while let Some(parent) = std::path::Path::new(&current)
@@ -895,29 +1364,31 @@ impl FolderIndex {
                 .filter(|(child, _)| !is_special_volume(child))
                 .map(|(_, record)| record.size)
                 .sum();
-            // A measured ancestor already includes its direct files and is
-            // left untouched; only missing/derived ancestors become the sum
-            // of the currently known direct children. Written immediately so
-            // the next ancestor's sum sees this value (as the legacy
-            // in-place size map did).
-            let replace = self
-                .get_size(&parent)
-                .map(|record| !record.exact)
-                .unwrap_or(true);
+            let replace = changed
+                || self
+                    .get_size(&parent)
+                    .map(|record| !record.exact)
+                    .unwrap_or(true);
             if replace {
+                let direct_files = self
+                    .get_size(&parent)
+                    .map(|record| record.direct_files)
+                    .unwrap_or(0);
                 self.put_size(
                     &parent,
                     SizeRecord {
-                        size: total,
+                        size: total.saturating_add(direct_files),
                         exact: false,
                         verified: false,
                         at_ms: now_ms(),
+                        direct_files,
                     },
                 );
                 out.push(SizeChange {
+                    quality: SizeQuality::Partial,
                     revision,
                     path: parent.clone(),
-                    size: total,
+                    size: total.saturating_add(direct_files),
                     exact: false,
                 });
             }
@@ -942,15 +1413,23 @@ impl FolderIndex {
             let tree = self.tree.lock().unwrap();
             (tree.children.clone(), tree.sizes.clone())
         };
+        let mut sizes = sizes; // working copy: healed children feed their parents
         let mut parents: Vec<(usize, String)> = children
             .keys()
-            .map(|path| (path.matches('/').count(), path.clone()))
+            .map(|path| {
+                (
+                    std::path::Path::new(path).components().count(),
+                    path.clone(),
+                )
+            })
             .collect();
         parents.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         let mut changes: Vec<String> = Vec::new();
         let mut updates: HashMap<String, SizeRecord> = HashMap::new();
-        for (_, parent) in parents {
-            let Some(kids) = children.get(&parent) else {
+        // Each directory follows all of its descendants, including the
+        // root whose slash count is identical to a top-level directory.
+        for (_, parent) in &parents {
+            let Some(kids) = children.get(parent) else {
                 continue;
             };
             if !kids
@@ -959,27 +1438,41 @@ impl FolderIndex {
             {
                 continue;
             }
+            let direct_files = sizes
+                .get(parent)
+                .map(|record| record.direct_files)
+                .unwrap_or(0);
             let total: u64 = kids
                 .iter()
                 .filter(|child| !is_special_volume(child))
                 .filter_map(|child| sizes.get(child).map(|record| record.size))
-                .sum();
-            // Measured totals are authoritative (they include direct files);
-            // only missing or derived parents are rebuilt from children.
-            let replace = sizes
-                .get(&parent)
-                .map(|record| !record.exact)
-                .unwrap_or(true);
-            if !replace {
+                .sum::<u64>()
+                .saturating_add(direct_files);
+            let heal = match sizes.get(parent) {
+                // Missing parent: derive from children.
+                None => true,
+                // A measured total includes the directory's own files, so
+                // it is only repaired when it under-counts — including
+                // the 4096 == 4096 case, where the stored total merely
+                // equals the child sum because the direct files were
+                // never folded in.
+                Some(record) if record.exact => record.size < total,
+                // Derived totals always become the exact child + file sum.
+                Some(record) => record.size != total,
+            };
+            if !heal {
                 continue;
             }
-            let changed = sizes
-                .get(&parent)
-                .map(|record| record.size != total)
-                .unwrap_or(true);
-            if !changed {
-                continue;
-            }
+            sizes.insert(
+                parent.clone(),
+                SizeRecord {
+                    size: total,
+                    exact: false,
+                    verified: false,
+                    at_ms: now_ms(),
+                    direct_files,
+                },
+            );
             updates.insert(
                 parent.clone(),
                 SizeRecord {
@@ -987,9 +1480,10 @@ impl FolderIndex {
                     exact: false,
                     verified: false,
                     at_ms: now_ms(),
+                    direct_files,
                 },
             );
-            changes.push(parent);
+            changes.push(parent.clone());
         }
         if !updates.is_empty() {
             let mut tree = self.tree.lock().unwrap();
@@ -998,13 +1492,14 @@ impl FolderIndex {
             }
         }
         if !changes.is_empty() {
-            let revision = self.size_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            let revision = self.next_revision();
             let mut subscribers = self.size_subscribers.lock().unwrap();
             for path in &changes {
                 let size = updates.get(path).map(|record| record.size).unwrap_or(0);
                 subscribers.retain(|sender| {
                     sender
                         .send(SizeChange {
+                            quality: SizeQuality::Partial,
                             revision,
                             path: path.clone(),
                             size,
@@ -1018,7 +1513,7 @@ impl FolderIndex {
         changes.len()
     }
 
-    /// Spilled form of [`recompute_all_sizes`]: one SQL pass over the store
+    /// Spilled form of [`recompute_all_sizes`]: one transaction over the store
     /// (no per-parent round trips), then the changed totals are written back
     /// to the cache and published.
     fn recompute_all_sizes_spilled(&self) -> usize {
@@ -1027,31 +1522,31 @@ impl FolderIndex {
             return 0;
         };
         let changed = db.recompute_derived();
+        if db.failed_write_count() != self.ack_errors.load(Ordering::Acquire) {
+            self.evict_scan_cache();
+            return 0;
+        }
         if changed.is_empty() {
             return 0;
         }
         {
             let mut tree = self.tree.lock().unwrap();
             for (path, size) in &changed {
-                if tree.sizes.contains_key(path) {
-                    tree.sizes.insert(
-                        path.clone(),
-                        SizeRecord {
-                            size: *size,
-                            exact: false,
-                            verified: false,
-                            at_ms: now_ms(),
-                        },
-                    );
+                if let Some(record) = tree.sizes.get_mut(path) {
+                    record.size = *size;
+                    record.exact = false;
+                    record.verified = false;
+                    record.at_ms = now_ms();
                 }
             }
         }
-        let revision = self.size_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let revision = self.next_revision();
         let mut subscribers = self.size_subscribers.lock().unwrap();
         for (path, size) in &changed {
             subscribers.retain(|sender| {
                 sender
                     .send(SizeChange {
+                        quality: SizeQuality::Partial,
                         revision,
                         path: path.clone(),
                         size: *size,
@@ -1081,20 +1576,15 @@ impl FolderIndex {
             let mut children: HashMap<String, HashSet<String>> = HashMap::new();
             for (path, parent) in &edges {
                 if let Some(parent) = parent {
-                    children.entry(parent.clone()).or_default().insert(path.clone());
+                    children
+                        .entry(parent.clone())
+                        .or_default()
+                        .insert(path.clone());
                 }
             }
             let mut sizes_map: HashMap<String, SizeRecord> = HashMap::new();
             for (path, row) in sizes {
-                sizes_map.insert(
-                    path,
-                    SizeRecord {
-                        size: row.size,
-                        exact: row.exact,
-                        verified: row.verified,
-                        at_ms: row.at_ms,
-                    },
-                );
+                sizes_map.insert(path, record_from_row(&row));
             }
             let listings = self.listings.lock().unwrap().clone();
             return self.audit(&children, &listings, &sizes_map);
@@ -1126,8 +1616,8 @@ impl FolderIndex {
         for (parent, kids) in children {
             if let Some(listing) = listings.get(parent) {
                 // Files live in listings only, never in the tree edges.
-                let listed: HashSet<&str> = listing
-                    .entries
+                let rows = listing.entries.clone().expand(parent);
+                let listed: HashSet<&str> = rows
                     .iter()
                     .filter(|entry| entry.is_dir)
                     .map(|entry| entry.path.as_str())
@@ -1149,13 +1639,19 @@ impl FolderIndex {
                 }
             }
             let stored = sizes.get(parent).map(|record| record.size);
+            let direct_files = sizes
+                .get(parent)
+                .map(|record| record.direct_files)
+                .unwrap_or(0);
             // A measured total legitimately exceeds the child-directory sum
-            // (it includes direct files); only real anomalies are flagged: a
-            // child without a size, an under-count, or a parent with sized
-            // children but no total of its own.
+            // (it includes direct files, tracked separately); only real
+            // anomalies are flagged: a child without a size, an under-count
+            // versus files + children, or a parent with known children/files
+            // but no total of its own.
+            let expected = child_sum.saturating_add(direct_files);
             let anomaly = missing > 0
-                || stored.map(|value| value < child_sum).unwrap_or(false)
-                || (stored.is_none() && child_sum > 0);
+                || stored.map(|value| value < expected).unwrap_or(false)
+                || (stored.is_none() && expected > 0);
             if anomaly {
                 report.size_mismatches.push(SizeMismatch {
                     path: parent.clone(),
@@ -1175,8 +1671,18 @@ impl FolderIndex {
         receiver
     }
 
+    // Called with the writer gate held. Sizes, listings and their parents
+    // share the same sequence; the watcher cursor is independent.
+    fn next_revision(&self) -> u64 {
+        let rev = self.revision() + 1;
+        self.revision.store(rev, Ordering::Release);
+        self.size_revision.store(rev, Ordering::Release);
+        rev
+    }
     pub fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
+        self.revision
+            .load(Ordering::Acquire)
+            .max(self.size_revision.load(Ordering::Acquire))
     }
 
     pub fn subscribe(&self) -> Receiver<FolderChange> {
@@ -1215,7 +1721,9 @@ impl FolderIndex {
                     db
                 }
                 Err(err) => {
-                    self.spill.draining.store(false, Ordering::SeqCst);
+                    let _g = self.spill.gate.lock().unwrap();
+                    self.spill.draining.store(false, Ordering::Release);
+                    self.spill.drained.notify_all();
                     return Err(format!("folder index spill open: {err}"));
                 }
             },
@@ -1228,7 +1736,9 @@ impl FolderIndex {
         {
             Ok(_) => Ok(()),
             Err(err) => {
-                self.spill.draining.store(false, Ordering::SeqCst);
+                let _g = self.spill.gate.lock().unwrap();
+                self.spill.draining.store(false, Ordering::Release);
+                self.spill.drained.notify_all();
                 Err(format!("folder index spill thread: {err}"))
             }
         }
@@ -1240,6 +1750,15 @@ impl FolderIndex {
         if self.is_spilled() {
             return;
         }
+        let cold = db.has_rows();
+        let rev = db.revision();
+        if rev != 0 {
+            *self.rejected.lock().unwrap() = db.rejected();
+        }
+        self.has_live.store(rev != 0, Ordering::Release);
+        self.live.store(rev, Ordering::Release);
+        self.revision.fetch_max(rev, Ordering::Release);
+        self.size_revision.fetch_max(rev, Ordering::Release);
         *self.spill.db.lock().unwrap() = Some(db);
         let mut tree = self.tree.lock().unwrap();
         tree.nodes.clear();
@@ -1253,7 +1772,24 @@ impl FolderIndex {
         tree.children_heap.clear();
         tree.clock = 0;
         tree.cap = SPILL_CACHE_CAP;
+        self.spill.cold_edges.store(cold, Ordering::Relaxed);
         self.spill.spilled.store(true, Ordering::Relaxed);
+    }
+
+    fn evict_scan_cache(&self) {
+        self.spill.cold_edges.store(true, Ordering::Release);
+        self.listings.lock().unwrap().clear();
+        self.evict_heap.lock().unwrap().clear();
+        let mut t = self.tree.lock().unwrap();
+        t.nodes.clear();
+        t.children.clear();
+        t.sizes.clear();
+        t.node_ticks.clear();
+        t.size_ticks.clear();
+        t.children_ticks.clear();
+        t.node_heap.clear();
+        t.children_heap.clear();
+        t.size_heap.clear();
     }
 
     fn db(&self) -> Option<FolderDb> {
@@ -1322,14 +1858,19 @@ impl FolderIndex {
     /// store receives one batched write. Used by the scan hot path (a batch
     /// of scan nodes, or one directory listing) so a full-volume scan does
     /// not send a message per directory.
-    fn put_node_rows(&self, rows: Vec<NodeRow>) {
+    fn put_node_rows(&self, mut rows: Vec<NodeRow>) {
         if rows.is_empty() {
             return;
         }
         let spilled = self.is_spilled();
         {
             let mut tree = self.tree.lock().unwrap();
-            for row in &rows {
+            rows.retain(|row| {
+                if tree.nodes.get(&row.path).is_some_and(|r| {
+                    r.parent == row.parent && r.is_dir == row.is_dir && r.purpose == row.purpose
+                }) {
+                    return false;
+                }
                 let record = NodeRecord {
                     parent: row.parent.clone(),
                     is_dir: row.is_dir,
@@ -1342,7 +1883,8 @@ impl FolderIndex {
                 } else {
                     tree.nodes.insert(row.path.clone(), record);
                 }
-            }
+                true
+            });
         }
         if spilled {
             self.push_writes(rows, Vec::new());
@@ -1357,12 +1899,7 @@ impl FolderIndex {
         {
             let mut tree = self.tree.lock().unwrap();
             for row in &rows {
-                let record = SizeRecord {
-                    size: row.size,
-                    exact: row.exact,
-                    verified: row.verified,
-                    at_ms: row.at_ms,
-                };
+                let record = record_from_row(row);
                 if spilled {
                     evict_if_full(&mut tree, MapKind::Sizes);
                     tree.sizes.insert(row.path.clone(), record);
@@ -1383,9 +1920,19 @@ impl FolderIndex {
     /// the scan hot path pays one round trip per batch instead of per row.
     fn push_writes(&self, nodes: Vec<NodeRow>, sizes: Vec<SizeRow>) {
         let mut pending = self.pending.lock().unwrap();
-        let rows = pending.nodes.len() + pending.sizes.len() + nodes.len() + sizes.len();
         pending.nodes.extend(nodes);
-        pending.sizes.extend(sizes);
+        // A provisional contribution followed by a closed measurement
+        // needs only one UPSERT if neither has yet been observed.
+        for row in sizes {
+            let next = pending.sizes.len();
+            let slot = *pending.slots.entry(row.path.clone()).or_insert(next);
+            if slot == next {
+                pending.sizes.push(row);
+            } else {
+                pending.sizes[slot] = row;
+            }
+        }
+        let rows = pending.nodes.len() + pending.sizes.len();
         if rows >= PENDING_FLUSH_ROWS {
             self.flush_pending_locked(&mut pending);
         }
@@ -1398,12 +1945,40 @@ impl FolderIndex {
         }
         let nodes = std::mem::take(&mut pending.nodes);
         let sizes = std::mem::take(&mut pending.sizes);
+        pending.slots.clear();
         if let Some(db) = self.db() {
             let mut nodes = db.upsert_nodes(nodes);
             nodes.clear();
             let mut sizes = db.upsert_sizes(sizes);
             sizes.clear();
         }
+    }
+
+    /// Make a live revision visible to a separate connection before notifying
+    /// readers. A failed commit must leave the view marked stale.
+    pub fn finish_scan(&self) -> Result<(), String> {
+        self.recompute_all_sizes();
+        if self.commit_revision() {
+            Ok(())
+        } else {
+            Err("scan index write or commit failed".into())
+        }
+    }
+
+    pub fn commit_revision(&self) -> bool {
+        let _gate = self.spill.gate.lock().unwrap();
+        if !self.is_spilled() {
+            return true;
+        }
+        self.flush_pending();
+        let Some(db) = self.db() else { return false };
+        let ok = db.commit_pending();
+        if !ok {
+            self.evict_scan_cache();
+        }
+        self.ack_errors
+            .store(db.failed_write_count(), Ordering::Release);
+        ok
     }
 
     /// Flush any buffered writes before a read or a recompute touches the
@@ -1425,12 +2000,7 @@ impl FolderIndex {
         self.flush_pending();
         let db = self.db()?;
         let row = db.get_size(path)?;
-        let record = SizeRecord {
-            size: row.size,
-            exact: row.exact,
-            verified: row.verified,
-            at_ms: row.at_ms,
-        };
+        let record = record_from_row(&row);
         let mut tree = self.tree.lock().unwrap();
         if !self.spill.spilled.load(Ordering::Relaxed) {
             return None; // reverted to memory mode meanwhile
@@ -1462,12 +2032,16 @@ impl FolderIndex {
                     exact: record.exact,
                     verified: record.verified,
                     at_ms: record.at_ms,
+                    direct_files: record.direct_files,
                 }],
             );
         }
     }
 
     fn put_children(&self, path: &str, set: HashSet<String>) {
+        if self.is_spilled() && self.tree.lock().unwrap().children.len() >= SPILL_CACHE_CAP {
+            self.spill.cold_edges.store(true, Ordering::Relaxed);
+        }
         let mut tree = self.tree.lock().unwrap();
         if self.spill.spilled.load(Ordering::Relaxed) {
             evict_if_full(&mut tree, MapKind::Children);
@@ -1532,18 +2106,26 @@ impl FolderIndex {
         let db = self.db()?;
         // A parent-only path (e.g. the root "/") has child edges but no node
         // row of its own; the children query is the entry test itself.
-        let rows = db.get_children(path);
+        let rows = db.children_with_leaves(path);
         if rows.is_empty() {
             return None; // unknown, or a leaf that was never registered
         }
         let mut records = Vec::with_capacity(rows.len());
         {
             let mut tree = self.tree.lock().unwrap();
-            let set: HashSet<String> = rows.iter().map(|row| row.path.clone()).collect();
+            let set: HashSet<String> = rows.iter().map(|(row, _)| row.path.clone()).collect();
             evict_if_full(&mut tree, MapKind::Children);
             tree.children.insert(path.to_string(), set);
             mark_inserted(&mut tree, MapKind::Children, path);
-            for row in rows {
+            // One indexed sibling batch proves which parents have no old
+            // edges. Do not round-trip (and commit) once per leaf. A later
+            // registration replaces the negative cache under the write gate.
+            for (row, leaf) in rows {
+                if leaf && !tree.children.contains_key(&row.path) {
+                    evict_if_full(&mut tree, MapKind::Children);
+                    tree.children.insert(row.path.clone(), HashSet::new());
+                    mark_inserted(&mut tree, MapKind::Children, &row.path);
+                }
                 let record = NodeRecord {
                     parent: row.parent,
                     is_dir: row.is_dir,
@@ -1597,15 +2179,7 @@ impl FolderIndex {
         let rows = db.get_sizes(misses.clone());
         let mut found: HashMap<String, SizeRecord> = HashMap::new();
         for (path, row) in rows {
-            found.insert(
-                path,
-                SizeRecord {
-                    size: row.size,
-                    exact: row.exact,
-                    verified: row.verified,
-                    at_ms: row.at_ms,
-                },
-            );
+            found.insert(path, record_from_row(&row));
         }
         let mut tree = self.tree.lock().unwrap();
         for path in &misses {
@@ -1656,7 +2230,7 @@ impl FolderIndex {
             (tree.sizes.clone(), tree.nodes.clone())
         };
         let mut raw = Vec::with_capacity(1024 * 1024);
-        raw.extend_from_slice(b"SFTREE02");
+        raw.extend_from_slice(b"SFTREE04");
         write_u32(&mut raw, listings.len() as u32);
         let mut ordered: Vec<(&String, &FolderListing)> = listings.iter().collect();
         ordered.sort_by(|a, b| a.0.cmp(b.0));
@@ -1664,8 +2238,12 @@ impl FolderIndex {
             write_str(&mut raw, path)?;
             write_str(&mut raw, &listing.resolved)?;
             write_i64(&mut raw, listing.at_ms);
-            write_u32(&mut raw, listing.entries.len() as u32);
-            for entry in &listing.entries {
+            let ListingRows::Full(entries) = &listing.entries else {
+                return Err("unexpected spilled listing".into());
+            };
+            write_u32(&mut raw, entries.len() as u32);
+            for entry in entries {
+                write_u64(&mut raw, entry.inode);
                 write_str(&mut raw, &entry.name)?;
                 raw.push(entry.is_dir as u8);
                 write_u64(&mut raw, entry.size);
@@ -1687,6 +2265,7 @@ impl FolderIndex {
             raw.push(record.exact as u8);
             raw.push(record.verified as u8);
             write_i64(&mut raw, record.at_ms);
+            write_u64(&mut raw, record.direct_files);
         }
         let purposes: Vec<(&String, &String)> = nodes
             .iter()
@@ -1712,8 +2291,12 @@ impl FolderIndex {
     pub fn restore_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         let mut decoder = GzDecoder::new(bytes);
         let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw).map_err(|error| error.to_string())?;
-        if raw.len() < 8 || &raw[..8] != b"SFTREE02" {
+        decoder
+            .read_to_end(&mut raw)
+            .map_err(|error| error.to_string())?;
+        if raw.len() < 8
+            || (&raw[..8] != b"SFTREE02" && &raw[..8] != b"SFTREE03" && &raw[..8] != b"SFTREE04")
+        {
             return Err("tree snapshot: bad magic".into());
         }
         let mut cursor = 8usize;
@@ -1726,6 +2309,11 @@ impl FolderIndex {
             let entry_count = read_u32(&raw, &mut cursor)? as usize;
             let mut entries = Vec::with_capacity(entry_count);
             for _ in 0..entry_count {
+                let inode = if &raw[..8] == b"SFTREE04" {
+                    read_u64(&raw, &mut cursor)?
+                } else {
+                    0
+                };
                 let name = read_str(&raw, &mut cursor)?;
                 let is_dir = read_u8(&raw, &mut cursor)? != 0;
                 let size = read_u64(&raw, &mut cursor)?;
@@ -1736,6 +2324,7 @@ impl FolderIndex {
                 };
                 let child = child_path(&path, &name);
                 entries.push(FolderEntry {
+                    inode,
                     name,
                     path: child,
                     is_dir,
@@ -1747,7 +2336,7 @@ impl FolderIndex {
                 path.clone(),
                 FolderListing {
                     resolved,
-                    entries,
+                    entries: ListingRows::Full(entries),
                     at_ms,
                     // Restored listings are re-ranked lazily on their next
                     // apply; the eviction heap starts empty.
@@ -1757,25 +2346,38 @@ impl FolderIndex {
         }
         let size_count = read_u32(&raw, &mut cursor)? as usize;
         let mut sizes = HashMap::with_capacity(size_count);
+        // SFTREE03 snapshots carry a per-size direct-files value after at_ms;
+        // SFTREE02 (pre-direct-files) snapshots restore with direct_files = 0
+        // and rely on a recompute to fold listings back in.
+        let v03 = &raw[..8] != b"SFTREE02";
         for _ in 0..size_count {
             let path = read_str(&raw, &mut cursor)?;
-            sizes.insert(
-                path,
-                SizeRecord {
-                    size: read_u64(&raw, &mut cursor)?,
-                    exact: read_u8(&raw, &mut cursor)? != 0,
-                    verified: read_u8(&raw, &mut cursor)? != 0,
-                    at_ms: read_i64(&raw, &mut cursor)?,
-                },
-            );
+            let record = SizeRecord {
+                size: read_u64(&raw, &mut cursor)?,
+                exact: read_u8(&raw, &mut cursor)? != 0,
+                verified: read_u8(&raw, &mut cursor)? != 0,
+                at_ms: read_i64(&raw, &mut cursor)?,
+                direct_files: if v03 { read_u64(&raw, &mut cursor)? } else { 0 },
+            };
+            let mut record = record;
+            if !v03 {
+                if let Some(listing) = listings.get(&path) {
+                    let ListingRows::Full(entries) = &listing.entries else {
+                        unreachable!()
+                    };
+                    record.direct_files =
+                        entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+                } else {
+                    record.verified = false;
+                    record.at_ms = 0;
+                }
+            }
+            sizes.insert(path, record);
         }
         let purpose_count = read_u32(&raw, &mut cursor)? as usize;
         let mut purposes = HashMap::with_capacity(purpose_count);
         for _ in 0..purpose_count {
-            purposes.insert(
-                read_str(&raw, &mut cursor)?,
-                read_str(&raw, &mut cursor)?,
-            );
+            purposes.insert(read_str(&raw, &mut cursor)?, read_str(&raw, &mut cursor)?);
         }
         // Snapshots written by this build carry a trailing marker meaning
         // every `sizes` record is a directory. Older snapshots also indexed
@@ -1797,8 +2399,11 @@ impl FolderIndex {
                 is_dir: true,
                 purpose: purposes.get(path).cloned(),
             });
-            let mut set = HashSet::with_capacity(listing.entries.len());
-            for entry in listing.entries.iter().filter(|entry| entry.is_dir) {
+            let ListingRows::Full(entries) = &listing.entries else {
+                unreachable!()
+            };
+            let mut set = HashSet::with_capacity(entries.len());
+            for entry in entries.iter().filter(|entry| entry.is_dir) {
                 nodes.entry(entry.path.clone()).or_insert(NodeRecord {
                     parent: Some(path.clone()),
                     is_dir: entry.is_dir,
@@ -1871,7 +2476,8 @@ impl FolderIndex {
         // them from the restored children so the invariant is true after open.
         self.recompute_all_sizes();
         self.snapshot_dirty.store(false, Ordering::Relaxed);
-        self.last_snapshot_ms.store(now_ms() as u64, Ordering::Relaxed);
+        self.last_snapshot_ms
+            .store(now_ms() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1892,7 +2498,8 @@ impl FolderIndex {
         std::fs::write(&temp, bytes)?;
         std::fs::rename(&temp, path)?;
         self.snapshot_dirty.store(false, Ordering::Relaxed);
-        self.last_snapshot_ms.store(now_ms() as u64, Ordering::Relaxed);
+        self.last_snapshot_ms
+            .store(now_ms() as u64, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -1932,11 +2539,22 @@ impl FolderIndex {
 /// swap the memory side to bounded LRU caches. The write barrier (gate) is
 /// held for the whole dump so the chunked iteration sees a stable tree;
 /// reads keep working from memory throughout.
+fn record_from_row(row: &SizeRow) -> SizeRecord {
+    SizeRecord {
+        size: row.size,
+        exact: row.exact,
+        verified: row.verified,
+        at_ms: row.at_ms,
+        direct_files: row.direct_files,
+    }
+}
+
 fn drain_and_swap(tree: &Arc<Mutex<TreeState>>, spill: &Arc<Spill>, db: &FolderDb) {
     let _gate = spill.gate.lock().unwrap();
     if let Err(err) = db.clear() {
         eprintln!("sift folder index: spill clear failed: {err}");
-        spill.draining.store(false, Ordering::Relaxed);
+        spill.draining.store(false, Ordering::Release);
+        spill.drained.notify_all();
         return;
     }
     const CHUNK: usize = 4096;
@@ -1964,7 +2582,9 @@ fn drain_and_swap(tree: &Arc<Mutex<TreeState>>, spill: &Arc<Spill>, db: &FolderD
         }
         if let Err(err) = db.dump_chunk(rows, Vec::new()) {
             eprintln!("sift folder index: spill node chunk failed: {err}");
-            break;
+            spill.draining.store(false, Ordering::Release);
+            spill.drained.notify_all();
+            return;
         }
         offset += CHUNK;
     }
@@ -1985,6 +2605,7 @@ fn drain_and_swap(tree: &Arc<Mutex<TreeState>>, spill: &Arc<Spill>, db: &FolderD
                     exact: record.exact,
                     verified: record.verified,
                     at_ms: record.at_ms,
+                    direct_files: record.direct_files,
                 })
                 .collect()
         };
@@ -1993,17 +2614,28 @@ fn drain_and_swap(tree: &Arc<Mutex<TreeState>>, spill: &Arc<Spill>, db: &FolderD
         }
         if let Err(err) = db.dump_chunk(Vec::new(), rows) {
             eprintln!("sift folder index: spill size chunk failed: {err}");
-            break;
+            spill.draining.store(false, Ordering::Release);
+            spill.drained.notify_all();
+            return;
         }
         offset += CHUNK;
     }
 
     if let Err(err) = db.dump_done() {
         eprintln!("sift folder index: spill finish failed: {err}");
+        spill.draining.store(false, Ordering::Release);
+        spill.drained.notify_all();
+        return;
+    }
+    if !db.commit_pending() {
+        spill.draining.store(false, Ordering::Release);
+        spill.drained.notify_all();
+        return;
     }
     // Swap: reads now go to the (complete) store; the maps become caches.
     {
         let mut guard = tree.lock().unwrap();
+        spill.cold_edges.store(node_count > 0, Ordering::Relaxed);
         spill.spilled.store(true, Ordering::Relaxed);
         guard.nodes.clear();
         guard.sizes.clear();
@@ -2017,7 +2649,8 @@ fn drain_and_swap(tree: &Arc<Mutex<TreeState>>, spill: &Arc<Spill>, db: &FolderD
         guard.clock = 0;
         guard.cap = SPILL_CACHE_CAP;
     }
-    spill.draining.store(false, Ordering::Relaxed);
+    spill.draining.store(false, Ordering::Release);
+    spill.drained.notify_all();
     // The gate drops here: writes resume against the spilled index.
 }
 
@@ -2026,7 +2659,13 @@ fn drain_and_swap(tree: &Arc<Mutex<TreeState>>, spill: &Arc<Spill>, db: &FolderD
 /// first-out; that is enough because a full-volume scan inserts millions of
 /// entries and any cached entry is short-lived until the scan ends anyway.
 fn mark_inserted(tree: &mut TreeState, kind: MapKind, key: &str) {
-    if tree.cap == usize::MAX {
+    if tree.cap == usize::MAX
+        || match kind {
+            MapKind::Sizes => tree.size_ticks.contains_key(key),
+            MapKind::Nodes => tree.node_ticks.contains_key(key),
+            MapKind::Children => tree.children_ticks.contains_key(key),
+        }
+    {
         return;
     }
     tree.clock += 1;
@@ -2074,8 +2713,14 @@ fn evict_if_full(tree: &mut TreeState, kind: MapKind) {
             break;
         };
         let (fresh, tick_map) = match kind {
-            MapKind::Nodes => (tree.node_ticks.get(&key).copied() == Some(tick), &mut tree.node_ticks),
-            MapKind::Sizes => (tree.size_ticks.get(&key).copied() == Some(tick), &mut tree.size_ticks),
+            MapKind::Nodes => (
+                tree.node_ticks.get(&key).copied() == Some(tick),
+                &mut tree.node_ticks,
+            ),
+            MapKind::Sizes => (
+                tree.size_ticks.get(&key).copied() == Some(tick),
+                &mut tree.size_ticks,
+            ),
             MapKind::Children => (
                 tree.children_ticks.get(&key).copied() == Some(tick),
                 &mut tree.children_ticks,
@@ -2114,7 +2759,6 @@ fn now_ms() -> i64 {
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0)
 }
-
 
 fn child_path(parent: &str, name: &str) -> String {
     if parent == "/" {
@@ -2185,6 +2829,7 @@ mod tests {
 
     fn entry(name: &str) -> FolderEntry {
         FolderEntry {
+            inode: 0,
             name: name.to_string(),
             path: format!("/x/{name}"),
             is_dir: true,
@@ -2214,6 +2859,137 @@ mod tests {
         assert_eq!(view.entries, vec![entry("a")]);
     }
 
+    #[test]
+    fn rejected_and_confirmed_zero_remain_distinct_after_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("quality.db");
+        let make = || {
+            let idx = FolderIndex::default();
+            idx.enable_spilled(FolderDb::open(&path).unwrap());
+            idx
+        };
+        let first = make();
+        let rev = first
+            .reconcile_live(
+                0,
+                vec![(
+                    "/r".into(),
+                    vec![FolderEntry {
+                        inode: 0,
+                        path: "/r/k".into(),
+                        name: "k".into(),
+                        is_dir: true,
+                        size: 0,
+                        modified_ms: None,
+                    }],
+                )],
+                &["/r/k".into()],
+            )
+            .unwrap();
+        drop(first);
+        let idx = make();
+        assert_eq!(idx.size("/r").quality, SizeQuality::Partial);
+        assert_eq!(idx.size("/r/k").quality, SizeQuality::Rejected);
+        assert_eq!(idx.size("/r/k").size, None);
+        idx.reconcile_live(rev, vec![("/r/k".into(), vec![])], &[])
+            .unwrap();
+        assert_eq!(idx.size("/r/k").quality, SizeQuality::Exact);
+        assert_eq!(idx.size("/r/k").size, Some(0));
+        assert_eq!(idx.size("/r").quality, SizeQuality::Exact);
+    }
+
+    #[test]
+    fn streaming_never_deletes_before_last_page() {
+        let (idx, _tmp) = spilled_index();
+        idx.apply(
+            "/s",
+            "/s",
+            vec![FolderEntry {
+                inode: 0,
+                path: "/s/old".into(),
+                name: "old".into(),
+                is_dir: true,
+                size: 0,
+                modified_ms: None,
+            }],
+        );
+        idx.apply_size("/s/old", 42, true);
+        assert!(idx.stage_scan_page("/s", vec!["/s/interrupted".into()], true, None));
+        assert_eq!(idx.size("/s/old").size, Some(42));
+        assert!(idx.stage_scan_page("/s", vec!["/s/a".into()], true, None));
+        assert!(idx.stage_scan_page("/s", vec!["/s/b".into()], false, Some(24)));
+        let paths: Vec<_> = idx.children("/s").into_iter().map(|n| n.path).collect();
+        assert_eq!(paths, vec!["/s/a", "/s/b"]);
+        assert_eq!(idx.size("/s/old").size, None);
+        assert_eq!(idx.size("/s").size, Some(24));
+        assert_eq!(idx.list("/s").state, ListingState::Missing);
+    }
+
+    #[test]
+    fn live_batch_survives_reopen_and_rolls_back_all_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("live.db");
+        let idx = FolderIndex::default();
+        idx.enable_spilled(FolderDb::open(&path).unwrap());
+        let file = |p: &str, size: u64| FolderEntry {
+            inode: 0,
+            name: "f".into(),
+            path: format!("{p}/f"),
+            is_dir: false,
+            size,
+            modified_ms: None,
+        };
+        let dir = |p: &str| FolderEntry {
+            inode: 0,
+            name: p.into(),
+            path: format!("/r/{p}"),
+            is_dir: true,
+            size: 0,
+            modified_ms: None,
+        };
+        let rev = idx
+            .reconcile_live(
+                0,
+                vec![
+                    ("/r".into(), vec![dir("a"), dir("b"), file("/r", 5)]),
+                    ("/r/a".into(), vec![file("/r/a", 8)]),
+                    ("/r/b".into(), vec![]),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(idx.size("/r").size, Some(13));
+        let mover = || {
+            vec![
+                ("/r/a".into(), vec![]),
+                ("/r/b".into(), vec![file("/r/b", 12)]),
+            ]
+        };
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        sql.execute_batch("CREATE TRIGGER fail_live BEFORE UPDATE ON meta WHEN NEW.key='revision' BEGIN SELECT RAISE(ABORT,'rollback');END;").unwrap();
+        assert!(idx.reconcile_live(rev, mover(), &[]).is_none());
+        assert_eq!(idx.size("/r/a").size, Some(8));
+        assert!(idx.list("/r/b").entries.is_empty());
+        sql.execute_batch("DROP TRIGGER fail_live").unwrap();
+        let next = idx.reconcile_live(rev, mover(), &[]).unwrap();
+        assert!(idx.reconcile_live(rev, mover(), &[]).is_none());
+        drop(idx);
+        let reopened = FolderIndex::default();
+        reopened.enable_spilled(FolderDb::open(&path).unwrap());
+        assert_eq!(reopened.live_revision(), next);
+        for (p, n) in [("/r", 17), ("/r/a", 0), ("/r/b", 12)] {
+            assert_eq!(reopened.list(p).revision, next);
+            assert_eq!(reopened.size(p).revision, next);
+            assert_eq!(reopened.size(p).size, Some(n));
+        }
+        assert_eq!(reopened.list("/r/b").entries, vec![file("/r/b", 12)]);
+        assert_eq!(
+            reopened.reconcile_live(next, vec![("/r".into(), vec![])], &[]),
+            Some(next + 1)
+        );
+        assert_eq!(reopened.list("/r/b").state, ListingState::Missing);
+        assert_eq!(reopened.size("/r").size, Some(0));
+    }
     #[test]
     fn invalidate_turns_the_next_read_into_a_miss() {
         let index = FolderIndex::default();
@@ -2251,8 +3027,122 @@ mod tests {
         restored.restore_bytes(&bytes).unwrap();
         assert_eq!(restored.list("/x").entries[0].name, "a");
         assert_eq!(restored.size("/x/a").size, Some(4096));
-        assert_eq!(restored.node("/x/a").unwrap().purpose.as_deref(), Some("cache"));
+        assert_eq!(
+            restored.node("/x/a").unwrap().purpose.as_deref(),
+            Some("cache")
+        );
         assert!(!restored.snapshot_dirty());
+    }
+
+    #[test]
+    fn recompute_heals_the_4096_equals_child_sum_case() {
+        // Item 187: a parent whose stored total merely equals its child sum
+        // (4096 == 4096) used to be unfixable — the old heal rule only fired
+        // on stored < child_sum. With the direct-file contribution tracked,
+        // the recompute sees direct (4096) + child (4096) and repairs the
+        // under-count even though stored == child sum.
+        let index = FolderIndex::default();
+        index.apply(
+            "/p",
+            "/p",
+            vec![
+                FolderEntry {
+                    inode: 0,
+                    name: "direct.bin".into(),
+                    path: "/p/direct.bin".into(),
+                    is_dir: false,
+                    size: 4096,
+                    modified_ms: None,
+                },
+                FolderEntry {
+                    inode: 0,
+                    name: "a".into(),
+                    path: "/p/a".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_ms: None,
+                },
+            ],
+        );
+        index.apply_size("/p/a", 4096, true);
+        index.apply_size("/p", 4096, true);
+        assert_eq!(index.size("/p").size, Some(4096));
+        let healed = index.recompute_all_sizes();
+        assert!(healed > 0, "the 4096 == 4096 under-count must be repaired");
+        assert_eq!(index.size("/p").size, Some(8192));
+        assert!(!index.size("/p").exact);
+    }
+
+    #[test]
+    fn an_emptied_directory_reconciles_to_zero() {
+        // A directory emptied on disk must display 0, not keep an old total:
+        // the complete empty listing drops the vanished child edges and the
+        // parent's size is debited by the removed subtree bytes.
+        let index = FolderIndex::default();
+        index.apply(
+            "/p",
+            "/p",
+            vec![FolderEntry {
+                inode: 0,
+                name: "a".into(),
+                path: "/p/a".into(),
+                is_dir: true,
+                size: 0,
+                modified_ms: None,
+            }],
+        );
+        index.apply_size("/p/a", 8192, true);
+        index.apply_size("/p", 8192, true);
+        assert_eq!(index.size("/p").size, Some(8192));
+        index.apply("/p", "/p", vec![]);
+        assert_eq!(index.size("/p").size, Some(0));
+        index.recompute_all_sizes();
+        assert_eq!(index.size("/p").size, Some(0));
+        assert_eq!(index.list("/p").entries.len(), 0);
+    }
+
+    #[test]
+    fn invalidate_drops_the_stale_size_record() {
+        // Item 187 probe: invalidating a path must not leave its size served
+        // as Fresh; the next read re-fetches instead of trusting a stale total.
+        let index = FolderIndex::default();
+        index.apply("/x", "/x", vec![entry("a")]);
+        index.apply_size("/x/a", 4096, true);
+        assert_eq!(index.size("/x/a").state, ListingState::Fresh);
+        index.invalidate("/x/a");
+        assert_eq!(index.size("/x/a").state, ListingState::Missing);
+        assert_eq!(index.list("/x/a").state, ListingState::Missing);
+    }
+
+    #[test]
+    fn a_spilled_relist_drops_stale_children_and_keeps_the_cleared_total() {
+        // Probe scenario: a spilled index re-listed empty must not let the
+        // stale child row resurrect the parent during recompute.
+        let (index, _scratch) = spilled_index();
+        index.apply(
+            "/p",
+            "/p",
+            vec![FolderEntry {
+                inode: 0,
+                name: "a".into(),
+                path: "/p/a".into(),
+                is_dir: true,
+                size: 0,
+                modified_ms: None,
+            }],
+        );
+        index.apply_size("/p/a", 8192, true);
+        index.apply_size("/p", 4096, true);
+        index.apply("/p", "/p", vec![]);
+        index.apply_measured_size("/p", 0, true);
+        index.recompute_all_sizes();
+        // The stale child edge was reconciled away: the parent stays at 0 and
+        // its listing is empty, matching the cleared directory (it must NOT
+        // resurrect to the child's 8192, as it did before the fix). The only
+        // healed row is the synthetic root "/" gaining a derived 0 total.
+        assert_eq!(index.size("/p").size, Some(0));
+        assert_eq!(index.list("/p").entries.len(), 0);
+        assert!(index.validate().is_consistent());
     }
 
     #[test]
@@ -2263,6 +3153,7 @@ mod tests {
             "/sum",
             vec![
                 FolderEntry {
+                    inode: 0,
                     name: "file".into(),
                     path: "/sum/file".into(),
                     is_dir: false,
@@ -2270,6 +3161,7 @@ mod tests {
                     modified_ms: None,
                 },
                 FolderEntry {
+                    inode: 0,
                     name: "dir".into(),
                     path: "/sum/dir".into(),
                     is_dir: true,
@@ -2294,6 +3186,7 @@ mod tests {
             "/sum",
             vec![
                 FolderEntry {
+                    inode: 0,
                     name: "file".into(),
                     path: "/sum/file".into(),
                     is_dir: false,
@@ -2301,6 +3194,7 @@ mod tests {
                     modified_ms: None,
                 },
                 FolderEntry {
+                    inode: 0,
                     name: "dir".into(),
                     path: "/sum/dir".into(),
                     is_dir: true,
@@ -2378,6 +3272,7 @@ mod tests {
             "/Users",
             vec![
                 FolderEntry {
+                    inode: 0,
                     name: "xiaocy".into(),
                     path: "/Users/xiaocy".into(),
                     is_dir: true,
@@ -2385,6 +3280,7 @@ mod tests {
                     modified_ms: None,
                 },
                 FolderEntry {
+                    inode: 0,
                     name: "Shared".into(),
                     path: "/Users/Shared".into(),
                     is_dir: true,
@@ -2410,6 +3306,7 @@ mod tests {
             "/System/Volumes",
             vec![
                 FolderEntry {
+                    inode: 0,
                     name: "Data".into(),
                     path: "/System/Volumes/Data".into(),
                     is_dir: true,
@@ -2417,6 +3314,7 @@ mod tests {
                     modified_ms: None,
                 },
                 FolderEntry {
+                    inode: 0,
                     name: "Preboot".into(),
                     path: "/System/Volumes/Preboot".into(),
                     is_dir: true,
@@ -2429,6 +3327,7 @@ mod tests {
             "/System/Volumes/Data",
             "/System/Volumes/Data",
             vec![FolderEntry {
+                inode: 0,
                 name: "file.bin".into(),
                 path: "/System/Volumes/Data/file.bin".into(),
                 is_dir: false,
@@ -2450,6 +3349,7 @@ mod tests {
             "/check",
             "/check",
             vec![FolderEntry {
+                inode: 0,
                 name: "sub".into(),
                 path: "/check/sub".into(),
                 is_dir: true,
@@ -2476,6 +3376,7 @@ mod tests {
             "/x",
             vec![
                 FolderEntry {
+                    inode: 0,
                     name: "file.bin".into(),
                     path: "/x/file.bin".into(),
                     is_dir: false,
@@ -2499,8 +3400,9 @@ mod tests {
         assert!(index.node("/x/file.bin").is_none());
         assert_eq!(index.size("/x/file.bin").state, ListingState::Missing);
         assert_eq!(index.children("/x").len(), 1);
-        // The derived parent total is the sum of directory children only.
-        assert_eq!(index.size("/x").size, Some(50));
+        // The derived parent total is direct files + directory children, so
+        // the listing's file bytes are never lost to a child-only sum.
+        assert_eq!(index.size("/x").size, Some(150));
         assert!(!index.size("/x").exact);
     }
 
@@ -2512,6 +3414,7 @@ mod tests {
             "/Users",
             vec![
                 FolderEntry {
+                    inode: 0,
                     name: "xiaocy".into(),
                     path: "/Users/xiaocy".into(),
                     is_dir: true,
@@ -2519,6 +3422,7 @@ mod tests {
                     modified_ms: None,
                 },
                 FolderEntry {
+                    inode: 0,
                     name: "notes.txt".into(),
                     path: "/Users/notes.txt".into(),
                     is_dir: false,
@@ -2532,6 +3436,7 @@ mod tests {
             "/Users/xiaocy",
             vec![
                 FolderEntry {
+                    inode: 0,
                     name: "Library".into(),
                     path: "/Users/xiaocy/Library".into(),
                     is_dir: true,
@@ -2539,6 +3444,7 @@ mod tests {
                     modified_ms: None,
                 },
                 FolderEntry {
+                    inode: 0,
                     name: "report.pdf".into(),
                     path: "/Users/xiaocy/report.pdf".into(),
                     is_dir: false,
@@ -2547,9 +3453,12 @@ mod tests {
                 },
             ],
         );
-        // The scan reports every directory's measured total.
-        index.apply_measured_size("/Users", 4096, true);
-        index.apply_measured_size("/Users/xiaocy", 4096, true);
+        // The scan reports every directory's measured total. Measured totals
+        // include the directory's direct files, so they are consistent with
+        // the listing-derived numbers: xiaocy = report.pdf (2048) + Library
+        // (4096); Users = notes.txt (12) + xiaocy (6144).
+        index.apply_measured_size("/Users", 6156, true);
+        index.apply_measured_size("/Users/xiaocy", 6144, true);
         index.apply_measured_size("/Users/xiaocy/Library", 4096, true);
         // Only the directories are indexed: two files in the listings must not
         // inflate nodes/sizes.
@@ -2558,7 +3467,7 @@ mod tests {
         assert!(index.node("/Users/notes.txt").is_none());
         assert!(index.node("/Users/xiaocy/report.pdf").is_none());
         assert_eq!(index.size("/Users/notes.txt").state, ListingState::Missing);
-        assert_eq!(index.size("/Users/xiaocy").size, Some(4096));
+        assert_eq!(index.size("/Users/xiaocy").size, Some(6144));
         assert!(index.validate().is_consistent());
     }
 
@@ -2612,6 +3521,7 @@ mod tests {
             "/Users",
             "/Users",
             vec![FolderEntry {
+                inode: 0,
                 name: "xiaocy".into(),
                 path: "/Users/xiaocy".into(),
                 is_dir: true,
@@ -2769,9 +3679,7 @@ mod tests {
     fn spilled_index() -> (FolderIndex, tempfile::TempDir) {
         let scratch = tempfile::tempdir().unwrap();
         let index = FolderIndex::default();
-        index
-            .spill(&scratch.path().join("index.sqlite"))
-            .unwrap();
+        index.spill(&scratch.path().join("index.sqlite")).unwrap();
         spill_wait(&index);
         (index, scratch)
     }
@@ -2932,10 +3840,51 @@ mod tests {
         assert!(reopened.is_spilled());
         assert_eq!(reopened.size("/x/a").size, Some(7));
         assert_eq!(reopened.children("/x").len(), 1);
-        assert_eq!(reopened.node("/x/a").unwrap().purpose.as_deref(), Some("cache"));
+        assert_eq!(
+            reopened.node("/x/a").unwrap().purpose.as_deref(),
+            Some("cache")
+        );
         // Listings were not spilled; a miss falls back to the fetch queue.
         assert_eq!(reopened.list("/x").state, ListingState::Missing);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn cold_edges_are_reconciled_and_direct_bytes_propagate_after_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("nested.sqlite");
+        let idx = FolderIndex::default();
+        let row = |p: &str, is_dir| FolderEntry {
+            inode: 0,
+            name: node_name(p),
+            path: p.to_owned(),
+            is_dir,
+            size: if is_dir { 0 } else { 4096 },
+            modified_ms: None,
+        };
+        idx.apply("/x", "/x", vec![row("/x/a", true), row("/x/f", false)]);
+        idx.apply(
+            "/x/a",
+            "/x/a",
+            vec![row("/x/a/b", true), row("/x/a/f", false)],
+        );
+        for p in ["/x", "/x/a", "/x/a/b"] {
+            idx.apply_measured_size(p, 4096, true);
+        }
+        idx.spill(&db_path).unwrap();
+        spill_wait(&idx);
+        idx.recompute_all_sizes();
+        assert_eq!(idx.size("/x").size, Some(12288));
+        drop(idx);
+        let cold = FolderIndex::default();
+        cold.enable_spilled(FolderDb::open(&db_path).unwrap());
+        cold.apply("/x/a", "/x/a", vec![]);
+        assert!(cold.commit_revision());
+        let reopened = FolderIndex::default();
+        reopened.enable_spilled(FolderDb::open(&db_path).unwrap());
+        assert!(reopened.node("/x/a/b").is_none());
+        assert_eq!(reopened.size("/x/a").size, Some(0));
+        assert_eq!(reopened.size("/x").size, Some(4096));
     }
 
     #[test]
@@ -2973,7 +3922,9 @@ mod tests {
     fn snapshot_bytes_are_refused_after_a_spill() {
         let (index, _scratch) = spilled_index();
         assert!(index.snapshot_bytes().is_err());
-        assert!(!index.snapshot_to(std::path::Path::new("/nonexistent/x.gz")).unwrap());
+        assert!(!index
+            .snapshot_to(std::path::Path::new("/nonexistent/x.gz"))
+            .unwrap());
     }
 
     #[test]
@@ -2997,7 +3948,14 @@ mod tests {
         assert!(!index.is_spilled());
         assert_eq!(index.size("/x/a").size, Some(7));
         let db = crate::folder_db::FolderDb::open(&db_path).unwrap();
-        assert!(!db.is_complete(), "the stale index must not shadow a restore");
+        assert!(
+            !db.is_complete(),
+            "the stale index must not shadow a restore"
+        );
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }
+
+#[path = "scan_write.rs"]
+mod scan_write;
+pub use scan_write::{ScanMetrics, ScanWrite};

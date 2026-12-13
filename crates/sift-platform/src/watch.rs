@@ -5,7 +5,10 @@
 //! backend; the seam here keeps the rest of the code independent of it.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
 
 use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -21,6 +24,8 @@ pub enum FsEvent {
     Created(PathBuf),
     /// Something changed that does not map to create/delete cleanly.
     Changed(PathBuf),
+    /// Lost or ambiguous notifications require reconciliation.
+    Rescan,
 }
 
 /// Ownership handle for a running watcher; dropping it stops notifications.
@@ -29,9 +34,15 @@ pub enum FsEvent {
 #[derive(Debug)]
 pub struct FsWatcherHandle {
     _watcher: notify::RecommendedWatcher,
+    overflow: Arc<AtomicBool>,
 }
 
 impl FsWatcherHandle {
+    /// Remains observable even when a full queue dropped the last event.
+    pub fn take_overflow(&self) -> bool {
+        self.overflow.swap(false, Ordering::AcqRel)
+    }
+
     /// Start watching `root` recursively and return a handle plus a receiver
     /// of classified events.
     pub fn watch(root: PathBuf) -> std::io::Result<(Self, mpsc::Receiver<FsEvent>)> {
@@ -47,38 +58,66 @@ impl FsWatcherHandle {
         root: PathBuf,
         recursive: bool,
     ) -> std::io::Result<(Self, mpsc::Receiver<FsEvent>)> {
-        let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<notify::Event>>();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = raw_tx.send(event);
-        })
-        .map_err(to_io_err)?;
+        Self::watch_bounded(root, recursive, 4096)
+    }
+    fn watch_bounded(
+        root: PathBuf,
+        recursive: bool,
+        capacity: usize,
+    ) -> std::io::Result<(Self, mpsc::Receiver<FsEvent>)> {
+        let (event_tx, event_rx) = mpsc::sync_channel::<FsEvent>(capacity);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let lost = overflow.clone();
+        // FSEvents reports absolute, physical prefixes (e.g. /private/tmp).
+        // Keep the caller's spelling for the Store, including deleted paths.
+        // Never canonicalize an event itself: that could follow a child link.
+        #[cfg(target_os = "macos")]
+        let watched = root.canonicalize()?;
+        #[cfg(target_os = "macos")]
+        let mapped = (watched != root).then(|| (watched.clone(), root.clone()));
+        #[cfg(not(target_os = "macos"))]
+        let watched = root;
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+                Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
+                    for path in e.paths {
+                        #[cfg(target_os = "macos")]
+                        let path = mapped
+                            .as_ref()
+                            .and_then(|(physical, original)| {
+                                path.strip_prefix(physical).ok().map(|p| original.join(p))
+                            })
+                            .unwrap_or(path);
+                        if let Some(item) = classify_event(&e.kind, &path) {
+                            if event_tx.try_send(item).is_err() {
+                                lost.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if event_tx.try_send(FsEvent::Rescan).is_err() {
+                        lost.store(true, Ordering::Release);
+                    }
+                }
+            })
+            .map_err(to_io_err)?;
 
         let mode = if recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
-        watcher.watch(&root, mode).map_err(to_io_err)?;
+        watcher.watch(&watched, mode).map_err(to_io_err)?;
 
-        let (event_tx, event_rx) = mpsc::channel::<FsEvent>();
-
-        // Pump the raw stream into classified events in a detached thread; the
-        // channel closes when the watcher is dropped (its sender is freed).
-        std::thread::spawn(move || {
-            while let Ok(event) = raw_rx.recv() {
-                let Ok(event) = event else { continue };
-                for path in &event.paths {
-                    let Some(classified) = classify_event(&event.kind, path) else {
-                        continue;
-                    };
-                    if event_tx.send(classified).is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-
-        Ok((Self { _watcher: watcher }, event_rx))
+        Ok((
+            Self {
+                _watcher: watcher,
+                overflow,
+            },
+            event_rx,
+        ))
     }
 }
 
@@ -87,6 +126,7 @@ fn classify_event(kind: &notify::EventKind, path: &Path) -> Option<FsEvent> {
     use notify::EventKind;
     let owned = || path.to_path_buf();
     match kind {
+        EventKind::Access(_) => None,
         EventKind::Create(_) => Some(FsEvent::Created(owned())),
         EventKind::Remove(_) => Some(FsEvent::Deleted(owned())),
         _ => Some(FsEvent::Changed(owned())),
@@ -139,6 +179,27 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "requires a real platform notification stream"]
+    fn real_events_overflow_is_observable_without_a_subsequent_event() {
+        let p = std::env::temp_dir().join(format!("sift-overflow-{}", std::process::id()));
+        std::fs::create_dir(&p).unwrap();
+        // Shrink just the transport to make overflow deterministic, retaining
+        // the actual OS watcher, classification and nonblocking callback.
+        let (h, _rx) = FsWatcherHandle::watch_bounded(p.clone(), true, 1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        for n in 0..128 {
+            std::fs::write(p.join(n.to_string()), b"data").unwrap();
+        }
+        let t = std::time::Instant::now();
+        while !h.take_overflow() {
+            assert!(t.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        drop(h);
+        std::fs::remove_dir_all(p).unwrap();
+    }
+
     /// End-to-end watcher check. FSEvents only fires for approved scopes, so
     /// this is ignored by default and enabled in a normal macOS session.
     #[test]
@@ -158,6 +219,7 @@ mod tests {
         while std::time::Instant::now() < deadline {
             let _ = std::fs::write(&file, b"x");
             match receiver.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(FsEvent::Rescan) => continue,
                 Ok(FsEvent::Deleted(p)) | Ok(FsEvent::Created(p)) | Ok(FsEvent::Changed(p)) => {
                     if p == file {
                         saw_our_path = true;

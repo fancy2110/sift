@@ -9,6 +9,10 @@ import { listDirEntries, clearDirListings } from './ipc';
 import type { DirEntry } from './ipc';
 
 export interface DirListingSnapshot {
+  selected?: DirEntry | null;
+  rejected?: boolean;
+  cursor?:import("./ipc").PageCursor|null;
+  summary?:import("./ipc").PageSummary;
   path: string;
   entries: DirEntry[];
   pending: boolean;
@@ -19,17 +23,19 @@ const inflight = new Map<string, Promise<DirListingSnapshot>>();
 
 export async function listingFor(
   path: string,
-  force = false
+  force = false,
+  selectedPath?: string
 ): Promise<DirListingSnapshot> {
-  const key = `${force ? 'f' : 'c'}:${path}`;
+  const key = JSON.stringify([force, path, selectedPath]);
   const pending = inflight.get(key);
   if (pending) return pending;
   const request = (async () => {
     // No timeout here: a slow response still carries useful data. The view
     // stops its spinner on its own without discarding the result.
-    const listing = await listDirEntries(path, force);
+    const listing = await listDirEntries(path, force, undefined, selectedPath);
     return {
-      path: listing.path || path,
+      selected:listing.selected, rejected:listing.rejected,
+      cursor:listing.cursor,summary:listing.summary,path: listing.path || path,
       entries: listing.entries,
       pending: Boolean(listing.pending),
       at: Date.now()
@@ -39,7 +45,7 @@ export async function listingFor(
   try {
     return await request;
   } finally {
-    inflight.delete(key);
+    if (inflight.get(key) === request) inflight.delete(key);
   }
 }
 
@@ -55,6 +61,8 @@ export function peekListing(_path: string): null {
 }
 
 /** Drop the backend's listing cache (manual rescan). */
-export function clearDirCache(): void {
-  void clearDirListings();
+export function resetListings() { inflight.clear(); }
+export async function clearDirCache() {
+  resetListings();
+  await clearDirListings();
 }

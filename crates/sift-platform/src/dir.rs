@@ -38,9 +38,7 @@ pub mod fd {
         let c_path = CString::new(path.as_os_str().as_bytes())?;
         #[cfg(target_os = "macos")]
         super::fd_budget::acquire();
-        let fd = unsafe {
-            libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY)
-        };
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if fd < 0 {
             #[cfg(target_os = "macos")]
             super::fd_budget::release();
@@ -53,13 +51,8 @@ pub mod fd {
     /// Open a child directory named `name` relative to `parent`.
     pub fn open_at(parent: RawFd, name: &[u8]) -> io::Result<RawFd> {
         let c_name = CString::new(name)?;
-        let fd = unsafe {
-            libc::openat(
-                parent,
-                c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY,
-            )
-        };
+        let fd =
+            unsafe { libc::openat(parent, c_name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if fd < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -128,11 +121,8 @@ fn classify_denial(path: &Path) -> ReadErrorKind {
                 mode & 0o500 == 0o500
             } else {
                 let mut groups = [0u32; 64];
-                let count = unsafe {
-                    libc::getgroups(groups.len() as i32, groups.as_mut_ptr())
-                };
-                let in_group = count > 0
-                    && groups[..count as usize].contains(&meta.gid());
+                let count = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
+                let in_group = count > 0 && groups[..count as usize].contains(&meta.gid());
                 if in_group {
                     mode & 0o050 == 0o050
                 } else {
@@ -446,7 +436,9 @@ pub struct ChildFdMap {
 }
 impl core::fmt::Debug for ChildFdMap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ChildFdMap").field("len", &self.pairs.len()).finish()
+        f.debug_struct("ChildFdMap")
+            .field("len", &self.pairs.len())
+            .finish()
     }
 }
 
@@ -456,10 +448,7 @@ const LINEAR_CHILD_LOOKUP: usize = 24;
 
 impl ChildFdMap {
     pub fn from_pairs(pairs: Vec<(Vec<u8>, i32)>) -> Self {
-        Self {
-            pairs,
-            built: None,
-        }
+        Self { pairs, built: None }
     }
 
     /// Take the preopened descriptor for `name`, if present.
@@ -597,11 +586,7 @@ pub fn open_child_dirs(
 ) -> Vec<(Vec<u8>, std::os::unix::io::RawFd)> {
     let mut pairs = Vec::new();
     for entry in entries {
-        if entry.is_dir
-            && !entry.is_symlink
-            && entry.name != b"."
-            && entry.name != b".."
-        {
+        if entry.is_dir && !entry.is_symlink && entry.name != b"." && entry.name != b".." {
             // Claim a queued slot before opening; when the budget (or the
             // smaller queue cap) is exhausted skip the preopen — the child
             // job opens by path later.
@@ -610,11 +595,7 @@ pub fn open_child_dirs(
             }
             if let Ok(name) = std::ffi::CString::new(entry.name.as_slice()) {
                 let fd = unsafe {
-                    libc::openat(
-                        parent,
-                        name.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY,
-                    )
+                    libc::openat(parent, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY)
                 };
                 if fd >= 0 {
                     pairs.push((entry.name.clone(), fd));
@@ -632,10 +613,7 @@ pub fn open_child_dirs(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn open_child_dirs(
-    _parent: i32,
-    _entries: &[RawEntry],
-) -> Vec<(Vec<u8>, i32)> {
+pub fn open_child_dirs(_parent: i32, _entries: &[RawEntry]) -> Vec<(Vec<u8>, i32)> {
     Vec::new()
 }
 
@@ -664,6 +642,19 @@ pub fn read_with_children(
     want_physical: bool,
     buffer: &mut BulkBuffer,
 ) -> ReadOutcome {
+    read_chunked(preopened, path, want_physical, buffer, usize::MAX, |_| true)
+}
+
+/// Stream full chunks to the coordinator. Only a successful return of the
+/// tail proves the listing complete. A dropped receiver stops kernel reads.
+pub fn read_chunked(
+    preopened: Option<i32>,
+    path: &Path,
+    want_physical: bool,
+    buffer: &mut BulkBuffer,
+    limit: usize,
+    mut emit: impl FnMut(Vec<RawEntry>) -> bool,
+) -> ReadOutcome {
     #[cfg(target_os = "macos")]
     {
         let opened = match preopened {
@@ -679,11 +670,12 @@ pub fn read_with_children(
                 };
             }
         };
-        let entries = DirReader::read_fd_reusing(dir_fd, want_physical, buffer);
+        let entries =
+            macos::read_chunks(dir_fd, want_physical, &mut buffer.inner, limit, &mut emit)
+                .map_err(|err| err.into_io());
         // Preopen children even if the bulk read failed; the entries list is
         // simply empty in that case.
-        let pairs =
-            open_child_dirs(dir_fd, entries.as_ref().map(Vec::as_slice).unwrap_or(&[]));
+        let pairs = open_child_dirs(dir_fd, entries.as_ref().map(Vec::as_slice).unwrap_or(&[]));
         close_raw_fd(dir_fd);
         ReadOutcome {
             entries: entries.map_err(|err| classify_io_error_at(&err, path)),
@@ -694,7 +686,7 @@ pub fn read_with_children(
     {
         debug_assert!(preopened.is_none(), "fd support exists only on macOS");
         let _ = buffer;
-        let entries = DirReader::read_portable(path, want_physical)
+        let entries = DirReader::portable_chunks(path, want_physical, limit, &mut emit)
             .map(|reader| reader.into_parts().1)
             .map_err(|err| classify_io_error_at(&err, path));
         ReadOutcome {
@@ -711,7 +703,10 @@ static BULK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 
 pub fn probe_timings() -> (u64, u64) {
     use std::sync::atomic::Ordering;
-    (OPEN_NS.load(Ordering::Relaxed), BULK_NS.load(Ordering::Relaxed))
+    (
+        OPEN_NS.load(Ordering::Relaxed),
+        BULK_NS.load(Ordering::Relaxed),
+    )
 }
 
 /// The result of reading one directory.
@@ -854,15 +849,29 @@ impl DirReader {
     /// The portable implementation, exposed so tests and benchmarks can compare
     /// it against the fast path on identical input.
     pub fn read_portable(dir: &Path, want_physical: bool) -> io::Result<Self> {
+        Self::portable_chunks(dir, want_physical, usize::MAX, &mut |_| true)
+    }
+    fn portable_chunks(
+        dir: &Path,
+        want_physical: bool,
+        limit: usize,
+        emit: &mut dyn FnMut(Vec<RawEntry>) -> bool,
+    ) -> io::Result<Self> {
+        let mut page_names = 0;
         let mut entries = Vec::new();
         let dir_stream = fs::read_dir(dir)?;
         let writable = writable_of_path(dir);
         for entry in dir_stream {
+            if entries.len() >= limit || (limit != usize::MAX && page_names >= 1024 * 1024) {
+                if !emit(std::mem::take(&mut entries)) {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                page_names = 0;
+            }
             let entry = entry?;
-            let meta = match fs::symlink_metadata(entry.path()) {
-                Ok(meta) => meta,
-                Err(_) => continue, // vanished between readdir and stat
-            };
+            page_names += entry.file_name().as_encoded_bytes().len();
+            // A partial read cannot safely replace a complete listing.
+            let meta = fs::symlink_metadata(entry.path())?;
             let file_type = meta.file_type();
             #[cfg(unix)]
             {
@@ -967,11 +976,7 @@ fn writable_of_raw_fd(fd: std::os::unix::io::RawFd) -> bool {
     }
     let stat = unsafe { stat.assume_init() };
     // macOS declares st_mode as u16; the probe speaks u32 mode bits.
-    sift_core::deletable::unix_mode_is_writable_for(
-        stat.st_mode as u32,
-        stat.st_uid,
-        stat.st_gid,
-    )
+    sift_core::deletable::unix_mode_is_writable_for(stat.st_mode as u32, stat.st_uid, stat.st_gid)
 }
 
 // ---- per-platform metadata extraction (portable path) ----------------------
@@ -1074,10 +1079,10 @@ mod macos {
 
     // --- attribute bits (from <sys/attr.h>; libc exposes these as constants) ---
     use libc::{
-        attrlist, ATTR_BIT_MAP_COUNT, ATTR_CMN_DEVID, ATTR_CMN_FILEID, ATTR_CMN_MODTIME,
-        ATTR_CMN_ACCESSMASK, ATTR_CMN_GRPID, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
-        ATTR_CMN_OWNERID, ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATAALLOCSIZE,
-        ATTR_FILE_DATALENGTH, ATTR_FILE_LINKCOUNT,
+        attrlist, ATTR_BIT_MAP_COUNT, ATTR_CMN_ACCESSMASK, ATTR_CMN_DEVID, ATTR_CMN_FILEID,
+        ATTR_CMN_GRPID, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_OWNERID,
+        ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATAALLOCSIZE, ATTR_FILE_DATALENGTH,
+        ATTR_FILE_LINKCOUNT,
     };
 
     /// Values of `enum vtype` from `<sys/vnode.h>`:
@@ -1199,10 +1204,7 @@ mod macos {
         result
     }
 
-    pub(super) fn read_bulk_fd(
-        fd: i32,
-        want_physical: bool,
-    ) -> Result<Vec<RawEntry>, BulkError> {
+    pub(super) fn read_bulk_fd(fd: i32, want_physical: bool) -> Result<Vec<RawEntry>, BulkError> {
         let mut backing = vec![0u64; INITIAL_BYTES / 8];
         read_bulk_fd_reusing(fd, want_physical, &mut backing)
     }
@@ -1212,6 +1214,15 @@ mod macos {
         fd: i32,
         want_physical: bool,
         backing: &mut Vec<u64>,
+    ) -> Result<Vec<RawEntry>, BulkError> {
+        read_chunks(fd, want_physical, backing, usize::MAX, &mut |_| true)
+    }
+    pub(super) fn read_chunks(
+        fd: i32,
+        want_physical: bool,
+        backing: &mut Vec<u64>,
+        limit: usize,
+        emit: &mut dyn FnMut(Vec<RawEntry>) -> bool,
     ) -> Result<Vec<RawEntry>, BulkError> {
         let (initial_bytes, extra_opts) = tuning();
         let initial_words = initial_bytes / 8;
@@ -1250,7 +1261,7 @@ mod macos {
         };
 
         let mut out = Vec::new();
-
+        let mut page_names = 0;
         loop {
             let ret = unsafe {
                 libc::getattrlistbulk(
@@ -1272,14 +1283,9 @@ mod macos {
                         // stop at MAX_BACKING_BYTES so one pathological entry
                         // cannot make a worker's buffer grow without bound.
                         if backing.len() * 8 >= MAX_BACKING_BYTES {
-                            return Err(BulkError::Fallback(
-                                "entry exceeds bulk buffer cap",
-                            ));
+                            return Err(BulkError::Fallback("entry exceeds bulk buffer cap"));
                         }
-                        backing.resize(
-                            backing.len().saturating_mul(2).max(CHUNK_BYTES / 8),
-                            0,
-                        );
+                        backing.resize(backing.len().saturating_mul(2).max(CHUNK_BYTES / 8), 0);
                         continue;
                     }
                     Some(libc::ENOTSUP | libc::EOPNOTSUPP) => {
@@ -1297,7 +1303,14 @@ mod macos {
 
             let mut cursor = 0usize;
             for _ in 0..count {
+                if out.len() >= limit || (limit != usize::MAX && page_names >= 1024 * 1024) {
+                    if !emit(std::mem::take(&mut out)) {
+                        return Err(BulkError::Io(io::Error::from(io::ErrorKind::Interrupted)));
+                    }
+                    page_names = 0;
+                }
                 let (entry, next) = parse_group(buf, cursor)?;
+                page_names += entry.name.capacity();
                 out.push(entry);
                 cursor = next;
             }
@@ -1380,11 +1393,10 @@ mod macos {
 
         // Read in bit-value order regardless of request order.
         let mut remaining = returned_common & !ATTR_CMN_RETURNED_ATTRS;
-        let mut bit: u32 = 0;
         while remaining != 0 {
-            if remaining & (1 << bit) != 0 {
-                remaining &= !(1 << bit);
-                let attr = 1u32 << bit;
+            {
+                let attr = remaining & remaining.wrapping_neg();
+                remaining &= remaining - 1;
                 match attr {
                     ATTR_CMN_NAME => {
                         // attrreference_t { i32 offset; u32 length }
@@ -1425,9 +1437,7 @@ mod macos {
                     ATTR_CMN_OWNERID => {
                         uid = cursor.u32().ok_or(BulkError::Fallback("owner id"))?
                     }
-                    ATTR_CMN_GRPID => {
-                        gid = cursor.u32().ok_or(BulkError::Fallback("group id"))?
-                    }
+                    ATTR_CMN_GRPID => gid = cursor.u32().ok_or(BulkError::Fallback("group id"))?,
                     ATTR_CMN_ACCESSMASK => {
                         mode = cursor.u32().ok_or(BulkError::Fallback("access mask"))?
                     }
@@ -1437,18 +1447,16 @@ mod macos {
                     }
                 }
             }
-            bit += 1;
         }
         // File attributes (fixed-size, in bit order).
         let mut logical_size = 0u64;
         let mut physical_size = 0u64;
         let mut nlink = 0u32;
-        let mut file_bit: u32 = 0;
         let mut file_remaining = returned_file;
         while file_remaining != 0 {
-            if file_remaining & (1 << file_bit) != 0 {
-                file_remaining &= !(1 << file_bit);
-                let attr = 1u32 << file_bit;
+            {
+                let attr = file_remaining & file_remaining.wrapping_neg();
+                file_remaining &= file_remaining - 1;
                 match attr {
                     ATTR_FILE_DATALENGTH => {
                         logical_size = cursor.u64().ok_or(BulkError::Fallback("datalength"))?
@@ -1466,7 +1474,6 @@ mod macos {
                     }
                 }
             }
-            file_bit += 1;
         }
 
         let next = group_end;
@@ -1671,8 +1678,7 @@ mod tests {
     #[test]
     fn denial_is_classified_tcc_vs_posix() {
         use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir()
-            .join(format!("sift-deny-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sift-deny-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let tcc_like = base.join("openbits");
         let posix_like = base.join("nobits");
@@ -1690,10 +1696,7 @@ mod tests {
 
         // Through the OS-error mapper both errnos take the same path-based call.
         assert_eq!(
-            classify_io_error_at(
-                &io::Error::from_raw_os_error(libc::EACCES),
-                &posix_like
-            ),
+            classify_io_error_at(&io::Error::from_raw_os_error(libc::EACCES), &posix_like),
             ReadErrorKind::PermissionPosix
         );
 
@@ -1728,10 +1731,7 @@ mod tests {
             assert!(fd_budget::held() <= fd_budget::limit());
         }
         assert_eq!(fd_budget::held(), fd_budget::limit(), "budget fully held");
-        assert!(
-            !fd_budget::try_acquire(),
-            "no descriptor slot past the cap"
-        );
+        assert!(!fd_budget::try_acquire(), "no descriptor slot past the cap");
         for _ in 0..taken {
             fd_budget::release();
         }

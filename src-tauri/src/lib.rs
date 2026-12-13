@@ -9,6 +9,7 @@ mod ai_explain;
 mod ai_routine;
 mod apps;
 mod explorer;
+mod pages;
 mod fetch_queue;
 mod preview;
 mod size_tree;
@@ -98,6 +99,7 @@ pub fn run() {
             Some(vec!["--autostart"]),
         ))
         .plugin(tauri_plugin_dialog::init())
+        .manage(pages::DirectoryPages::default())
         .manage(ScanManager::new())
         .manage(FetchQueue::default())
         .manage(services)
@@ -115,6 +117,8 @@ pub fn run() {
             resume_scan,
             set_scan_focus,
             scan_running,
+            scanner::scan_subscription,
+            scanner::scan_completion,
             resolve_permission,
             list_dir_files,
             scan_children,
@@ -131,7 +135,6 @@ pub fn run() {
             size_tree::dir_sizes_tree,
             size_tree::dir_sizes_clear,
             size_tree::dir_size_debit,
-            size_tree::scan_index_ingest,
             // deletion and filesystem awareness
             watch_fs,
             unwatch_fs,

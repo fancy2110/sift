@@ -31,7 +31,8 @@ pub use watch::{watch_root, FsEvent, FsWatcherHandle};
 /// Directory walking is syscall-bound. On asymmetric CPUs scheduling the pool
 /// across the efficiency cluster both slows the scan and steals the cores the
 /// rest of the system needs, so this reports the *performance* core count on
-/// macOS and the available parallelism elsewhere. Callers that pin a worker
+/// macOS (capped at six concurrent bulk readers to limit metadata contention)
+/// and the available parallelism elsewhere. Callers that pin a worker
 /// count via [`sift_core::ScanPolicy`] override it.
 pub fn recommended_scan_workers() -> usize {
     let cores = performance_core_count().unwrap_or_else(|| {
@@ -39,7 +40,7 @@ pub fn recommended_scan_workers() -> usize {
             .map(|value| value.get())
             .unwrap_or(4)
     });
-    cores.clamp(2, 16)
+    cores.clamp(2, if cfg!(target_os = "macos") { 6 } else { 16 })
 }
 
 /// Physical performance-core count on Apple silicon (`P` cluster). `None` on

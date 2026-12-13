@@ -320,7 +320,10 @@ impl ScanRequest {
 pub enum ScanEvent {
     /// Restored directories from an interrupted scan, published before normal
     /// discovery so already-walked subtrees render immediately.
-    NodesAdopted { scan: ScanId, nodes: Vec<AdoptedNode> },
+    NodesAdopted {
+        scan: ScanId,
+        nodes: Vec<AdoptedNode>,
+    },
     /// A directory's contents are known and its own total is final. It may
     /// still gain bytes from unvisited subdirectories, so `pending` stays true
     /// for the UI until `DirectoryClosed` or the scan ends.
@@ -428,7 +431,16 @@ impl AdoptedNode {
         deletable: bool,
         closed: bool,
     ) -> Self {
-        Self { key, parent_key, name, path, size, mtime_ms, deletable, closed }
+        Self {
+            key,
+            parent_key,
+            name,
+            path,
+            size,
+            mtime_ms,
+            deletable,
+            closed,
+        }
     }
 }
 
@@ -454,6 +466,7 @@ impl ScanEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DirectoryEntry {
+    pub inode: u64,
     pub key: crate::id::NodeKey,
     pub name: String,
     pub is_dir: bool,
@@ -475,6 +488,7 @@ impl DirectoryEntry {
         deletable: bool,
     ) -> Self {
         Self {
+            inode: 0,
             key,
             name: name.into(),
             is_dir,
@@ -486,16 +500,48 @@ impl DirectoryEntry {
     }
 }
 
+/// XOR per entry, after deduplication. None denotes a non-owner, distinct
+/// from a charged sparse or empty file. Versioned by the folder DB schema.
+pub fn entry_signature(
+    name: &[u8],
+    dir: bool,
+    ino: u64,
+    mtime: i64,
+    len: u64,
+    charge: Option<u64>,
+    linked: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        name,
+        dir,
+        ino,
+        mtime,
+        if dir { 0 } else { len },
+        charge,
+        linked,
+    )
+        .hash(&mut h);
+    h.finish()
+}
+
 /// A directory and its direct children, published as one unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DirectorySummary {
+    pub signature: u64,
+    /// Additional pages follow. Never reconcile missing entries before EOF.
+    pub more: bool,
     pub key: crate::id::NodeKey,
     pub path: String,
     pub size: ByteSize,
     pub file_count: u32,
     pub dir_count: u32,
     pub entries: Vec<DirectoryEntry>,
+    /// Multi-link identities charged to this directory, indexed into entries.
+    /// Kept separately so single-link rows pay no extra storage.
+    pub link_owners: Vec<(usize, crate::FileId)>,
 }
 
 impl DirectorySummary {
@@ -517,6 +563,9 @@ impl DirectorySummary {
             file_count,
             dir_count,
             entries,
+            signature: 0,
+            more: false,
+            link_owners: Vec::new(),
         }
     }
 }

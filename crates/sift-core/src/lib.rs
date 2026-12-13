@@ -30,5 +30,5 @@ pub use scan::{
     DirCloseStatus, DirectoryEntry, DirectorySummary, Progress, ScanEvent, ScanId, ScanOutcome,
     ScanPolicy, ScanRequest, Volume,
 };
-pub use size::{format_bytes, ByteSize};
+pub use size::{format_bytes, ByteSize, SizeQuality};
 pub use tree::{NodeKind, NodeView, ScanTree, TreeConfig, TreeStats, NONE};

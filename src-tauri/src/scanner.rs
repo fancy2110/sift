@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 use sift_core::id::NodeKey;
+use sift_core::SizeQuality;
 use sift_core::{
     DirCloseStatus, ScanEvent, ScanId, ScanOutcome, ScanPolicy, ScanRequest, ScanTree,
 };
@@ -47,6 +48,7 @@ pub enum NodeStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeInfo {
+    pub quality: SizeQuality,
     pub id: String,
     pub parent_id: Option<String>,
     pub name: String,
@@ -79,6 +81,7 @@ pub struct ProgressInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SizedInfo {
+    pub quality: SizeQuality,
     pub id: String,
     /// Path of the sized directory, when the pump still knows it. Lets the
     /// front end update a node by path without maintaining a path→id map.
@@ -135,6 +138,13 @@ pub struct ScanManager {
     /// events for the current scan so a replaced scan's stragglers cannot
     /// pollute a new scan's accounting.
     current_epoch: AtomicU64,
+    analysis_stale: AtomicBool,
+    links: Mutex<Arc<LinkOwners>>,
+    statuses: Mutex<std::collections::HashMap<String, NodeStatus>>,
+    pub(crate) visible: Mutex<PathBuf>,
+    completed: Mutex<Option<(u64, bool)>>,
+    failed: AtomicBool,
+    snapshot_error: Mutex<Option<String>>,
     /// Directories of the current scan parked pending an authorization
     /// decision (PermissionRequested, not yet resolved). A non-zero value
     /// keeps the scan tree resident so the post-completion grant → refresh →
@@ -149,10 +159,102 @@ pub struct ScanManager {
     /// running on the main thread; now that they run on blocking-task threads,
     /// two concurrent starts (a UI click racing a tray-menu click) could
     /// otherwise both pass the `is_running` check and replace each other.
-    start_gate: Mutex<()>,
+    pub(crate) start_gate: Mutex<()>,
+}
+
+/// Track independent permission debts, including explicitly denied branches.
+/// A successful grant can release only that branch's share of its ancestors.
+#[derive(Default)]
+struct PermissionBranches {
+    by_branch: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    counts: std::collections::HashMap<String, usize>,
+}
+impl PermissionBranches {
+    fn add(&mut self, branch: String, ancestor: String) {
+        if self
+            .by_branch
+            .entry(branch)
+            .or_default()
+            .insert(ancestor.clone())
+        {
+            *self.counts.entry(ancestor).or_default() += 1;
+        }
+    }
+    fn granted(&mut self, branch: &str) {
+        if let Some(keys) = self.by_branch.remove(branch) {
+            for k in keys {
+                let n = self.counts.get_mut(&k).unwrap();
+                *n -= 1;
+                if *n == 0 {
+                    self.counts.remove(&k);
+                }
+            }
+        }
+    }
+    fn contains(&self, key: &str) -> bool {
+        self.counts.contains_key(key)
+    }
+}
+
+/// First counted directory entry owns the allocated bytes for this scan.
+/// A replaced scan gets a separate ledger, even if an old job is still running.
+#[derive(Default)]
+pub(crate) struct LinkOwners(Mutex<std::collections::HashMap<sift_core::FileId, PathBuf>>);
+
+impl LinkOwners {
+    /// A survivor can be outside the notifying parent. Schedule an audit so
+    /// the remaining link gets charged even if its own path received no event.
+    pub(crate) fn lost_owner(&self, parents: &std::collections::HashSet<PathBuf>) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut links = self.0.lock().unwrap();
+            let old = links.len();
+            links.retain(|id, p| {
+                !p.parent().is_some_and(|d| parents.contains(d))
+                    || std::fs::symlink_metadata(p)
+                        .is_ok_and(|m| m.dev() == id.device && m.ino() == id.inode)
+            });
+            old != links.len()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = parents;
+            false
+        }
+    }
+
+    pub fn counts(&self, id: sift_core::FileId, path: &Path) -> bool {
+        if !id.is_usable() {
+            return true;
+        }
+        let mut links = self.0.lock().unwrap();
+        let owner = links.entry(id).or_insert_with(|| path.to_owned());
+        if owner != path {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if std::fs::symlink_metadata(&*owner)
+                    .map_or(true, |m| m.dev() != id.device || m.ino() != id.inode)
+                {
+                    *owner = path.to_owned();
+                }
+            }
+        }
+        owner == path
+    }
 }
 
 impl ScanManager {
+    #[cfg(test)]
+    pub(crate) fn simulate_scan(&self, epoch: u64, running: bool) {
+        let _gate = self.start_gate.lock().unwrap();
+        self.current_epoch.store(epoch, Ordering::Release);
+        self.running.store(running, Ordering::Release);
+    }
+    pub(crate) fn links(&self) -> Arc<LinkOwners> {
+        self.links.lock().unwrap().clone()
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -214,7 +316,21 @@ impl ScanManager {
 
     /// The tree produced by the most recent scan, if any.
     pub fn last_tree(&self) -> Option<Arc<Mutex<ScanTree>>> {
-        self.last_tree.lock().unwrap().clone()
+        if self.analysis_stale() {
+            None
+        } else {
+            self.last_tree.lock().unwrap().clone()
+        }
+    }
+    pub(crate) fn analysis_stale(&self) -> bool {
+        self.analysis_stale.load(Ordering::Acquire)
+    }
+    pub(crate) fn invalidate_analysis(&self) {
+        self.analysis_stale.store(true, Ordering::Release);
+        let tree = self.last_tree.lock().unwrap().clone();
+        if let Some(tree) = tree {
+            self.release_scan_tree(&tree);
+        }
     }
 
     /// Directories of the current scan still parked pending an authorization
@@ -227,6 +343,9 @@ impl ScanManager {
 
     /// Whether `epoch` describes the currently installed scan. The pump uses
     /// this to ignore stragglers from a replaced scan.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.current_epoch.load(Ordering::Acquire)
+    }
     pub(crate) fn is_current_epoch(&self, epoch: u64) -> bool {
         self.current_epoch.load(Ordering::SeqCst) == epoch
     }
@@ -239,11 +358,11 @@ impl ScanManager {
     /// Forget a directory whose authorization decision was resolved.
     #[allow(deprecated)] // fetch_update is the MSRV-1.85 form of try_update
     pub(crate) fn note_permission_resolved(&self) {
-        let _ = self.pending_permissions.fetch_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |value| Some(value.saturating_sub(1)),
-        );
+        let _ =
+            self.pending_permissions
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                    Some(value.saturating_sub(1))
+                });
     }
 
     /// End the lingering scan coordinator and release the last scan tree.
@@ -319,11 +438,7 @@ impl ScanManager {
 /// synchronous command on the platform main thread, so starting inline froze
 /// the whole app while that work ran.
 #[tauri::command]
-pub async fn start_scan(
-    app: AppHandle,
-    root: String,
-    focus: String,
-) -> Result<u64, String> {
+pub async fn start_scan(app: AppHandle, root: String, focus: String) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // Resolve state inside the task: the injected `State` guard borrows from
         // the command and cannot move into a 'static closure, while an owned
@@ -375,8 +490,22 @@ pub fn start_scan_with(
     let epoch = request.id.0;
     // A fresh scan owns the permission accounting; a replaced scan's lingering
     // events are ignored by the epoch guard.
-    manager.current_epoch.store(epoch, Ordering::SeqCst);
+    app.state::<crate::fetch_queue::FetchQueue>().advance(|| {
+        manager.current_epoch.store(epoch, Ordering::SeqCst);
+        manager.analysis_stale.store(false, Ordering::Release);
+        *manager.links.lock().unwrap() = Arc::default();
+    });
     manager.pending_permissions.store(0, Ordering::SeqCst);
+    manager.statuses.lock().unwrap().clear();
+    *manager.visible.lock().unwrap() = if Path::new(&focus).starts_with(&root_path) {
+        PathBuf::from(&focus)
+    } else {
+        root_path.clone()
+    };
+    *manager.completed.lock().unwrap() = None;
+    manager.failed.store(false, Ordering::Release);
+    *manager.snapshot_error.lock().unwrap() = None;
+    crate::watcher::subscribe(app.clone(), root_path.clone(), epoch);
     if volume_used > 0 {
         request = request.with_volume_used_bytes(volume_used);
     }
@@ -402,6 +531,7 @@ pub fn start_scan_with(
         *slot = Some(root_path.clone());
     }
     manager.running.store(true, Ordering::SeqCst);
+    let _ = app.emit("scan://started", epoch);
 
     let app_for_pump = AppHandle::clone(app);
     std::thread::Builder::new()
@@ -421,6 +551,7 @@ pub fn start_scan_with(
 /// Re-prioritize the running scan toward `focus`.
 #[tauri::command]
 pub fn set_scan_focus(manager: State<'_, ScanManager>, focus: String) {
+    *manager.visible.lock().unwrap() = PathBuf::from(&focus);
     if let Some(control) = manager.control.lock().unwrap().as_ref() {
         control.set_focus(PathBuf::from(focus));
     }
@@ -466,6 +597,31 @@ pub fn scan_running(manager: State<'_, ScanManager>) -> Option<u64> {
         .map(|control| control.scan_id().0)
 }
 
+/// The pump and watcher publish under start_gate. Queue writers use the
+/// queue fence, in that same lock order, so the cursor belongs to this root.
+#[tauri::command]
+pub fn scan_subscription(
+    manager: State<'_, ScanManager>,
+    services: State<'_, AppServices>,
+    watch: State<'_, crate::watcher::FsWatcherState>,
+    queue: State<'_, crate::fetch_queue::FetchQueue>,
+) -> serde_json::Value {
+    let _gate = manager.start_gate.lock().unwrap();
+    queue.read_fenced(||serde_json::json!({
+        "root":manager.last_root(),"epoch":manager.epoch(),"running":manager.is_running(),
+        "storeRevision":services.store.folders().revision(),"revision":watch.revision.load(Ordering::Acquire),
+        "stale":watch.stale.load(Ordering::Acquire),"analysisStale":manager.analysis_stale(),
+        "failed":manager.failed.load(Ordering::Acquire),
+        "snapshotError":manager.snapshot_error.lock().unwrap().clone(),
+        "cancelled":manager.completed.lock().unwrap().as_ref().is_some_and(|(_,c)|*c)
+    }))
+}
+
+#[tauri::command]
+pub fn scan_completion(manager: State<'_, ScanManager>) -> Option<(u64, bool)> {
+    *manager.completed.lock().unwrap()
+}
+
 /// Feed the user's decision back to a directory parked pending authorization.
 /// `granted = true` re-walks it; `false` closes it as denied/unknown. When the
 /// user selected an ancestor folder in the panel, `granted_path` carries it.
@@ -475,7 +631,12 @@ pub fn resolve_permission(
     id: String,
     granted: bool,
     granted_path: Option<String>,
+    epoch: Option<u64>,
 ) -> Result<(), String> {
+    let _guard = manager.start_gate.lock().unwrap();
+    if epoch.is_some_and(|v| !manager.is_current_epoch(v)) {
+        return Err("err.noActiveScan".into());
+    }
     let control = manager.control.lock().unwrap();
     let Some(control) = control.as_ref() else {
         return Err("err.noActiveScan".into());
@@ -497,18 +658,14 @@ fn store_scan_nodes(app: &AppHandle, nodes: &[ScanNode]) {
     }
 }
 
-fn pump_events(
-    app: AppHandle,
-    handle: ScanHandle,
-    root: PathBuf,
-    volume_used: u64,
-) {
+fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u64) {
     let root_text = root.to_string_lossy().to_string();
     let root_key = NodeKey::from_path(&root);
 
     // The front end treats the first node with no parent as the tree root. It
     // goes out in the first batch, before any engine events.
     let root_info = NodeInfo {
+        quality: SizeQuality::Partial,
         id: root_key.to_string(),
         parent_id: None,
         name: root
@@ -525,7 +682,6 @@ fn pump_events(
     };
 
     let mut last_progress = Instant::now();
-    let mut outcome = ScanOutcome::Failed;
     let mut latest = sift_core::Progress::default();
 
     // Live index: the engine reports sizes by node key, so keep the path for
@@ -533,12 +689,27 @@ fn pump_events(
     // Entries are removed as soon as a directory is sized (and not parked
     // awaiting a permission decision), so the map holds the scan frontier
     // instead of every directory ever announced.
+    let mut pages: std::collections::HashMap<String, (u64, Vec<sift_store::FolderEntry>, bool)> =
+        Default::default();
+    let index = app.state::<AppServices>().store.folders();
+    let mut stream_failed = false;
+    let mut writer = match index.begin_scan() {
+        Ok(writer) => writer,
+        Err(e) => {
+            eprintln!("scan writer: {e}");
+            stream_failed = true;
+            None
+        }
+    };
     let mut dir_paths: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Directories parked pending a permission decision. They are settled at
     // zero during the walk but may be re-measured by a refresh walk later, so
     // their dir_paths entry must survive until the decision resolves.
     let mut awaiting: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    let mut retained = PermissionBranches::default();
+    dir_paths.insert(root_key.to_string(), root_text.clone());
+    let manager = app.state::<ScanManager>();
     let mut discovered: Vec<NodeInfo> = vec![root_info];
     let mut sized: Vec<SizedInfo> = Vec::new();
     let mut permissions: Vec<PermissionInfo> = Vec::new();
@@ -550,10 +721,23 @@ fn pump_events(
                  permissions: &mut Vec<PermissionInfo>,
                  progress: Option<ProgressInfo>,
                  last_flush: &mut Instant| {
-        if discovered.is_empty()
-            && sized.is_empty()
-            && permissions.is_empty()
-            && progress.is_none()
+        if discovered.is_empty() && sized.is_empty() && permissions.is_empty() && progress.is_none()
+        {
+            return;
+        }
+        let visible = manager.visible.lock().unwrap().clone();
+        let visible_id = node_id(&visible.to_string_lossy());
+        discovered.retain(|n| {
+            n.parent_id.is_none()
+                || n.parent_id.as_deref() == Some(&visible_id)
+                || visible.starts_with(&n.path)
+        });
+        sized.retain(|n| {
+            n.path
+                .as_ref()
+                .is_some_and(|p| visible.starts_with(p) || Path::new(p).parent() == Some(&visible))
+        });
+        if discovered.is_empty() && sized.is_empty() && permissions.is_empty() && progress.is_none()
         {
             return;
         }
@@ -609,11 +793,31 @@ fn pump_events(
             }
             Err(RecvTimeoutError::Disconnected) => break 'pump,
         };
+        let _guard = manager.start_gate.lock().unwrap();
+        if !manager.is_current_epoch(epoch) {
+            return;
+        }
+        // Once an external delta supersedes the scan tree, grant refresh
+        // measurements are also stale. Reconcile them from disk on completion.
+        if done_emitted && manager.analysis_stale() {
+            match &event {
+                ScanEvent::DirectoryListed { .. }
+                | ScanEvent::DirectorySized { .. }
+                | ScanEvent::Calibrated { .. } => continue,
+                ScanEvent::RefreshFinished { .. } => {
+                    app.state::<crate::watcher::FsWatcherState>()
+                        .request_audit();
+                    manager.invalidate_analysis();
+                }
+                _ => {}
+            }
+        }
         match event {
             ScanEvent::NodesAdopted { nodes, .. } => {
                 for node in &nodes {
                     dir_paths.insert(node.key.clone(), node.path.clone());
                     discovered.push(NodeInfo {
+                        quality: SizeQuality::observed(node.closed),
                         id: node.key.clone(),
                         parent_id: if node.parent_key.is_empty() {
                             None
@@ -656,12 +860,31 @@ fn pump_events(
                 store_scan_nodes(&app, &nodes);
             }
             ScanEvent::DirectoryListed { dir, .. } => {
+                if let Some(w) = writer.as_mut() {
+                    if manager.visible.lock().unwrap().as_path() == Path::new(&dir.path) {
+                        w.set_focus(Path::new(&dir.path));
+                    }
+                    if let Err(e) = w.listed(&dir) {
+                        if !stream_failed {
+                            eprintln!("scan listing: {e}");
+                        }
+                        stream_failed = true;
+                    }
+                }
                 dir_paths.insert(dir.key.to_string(), dir.path.clone());
+                if !dir.link_owners.is_empty() {
+                    let ledger = manager.links();
+                    let mut links = ledger.0.lock().unwrap();
+                    for (i, id) in dir.link_owners {
+                        links.insert(id, Path::new(&dir.path).join(&dir.entries[i].name));
+                    }
+                }
                 // The directory itself is known and still filling in.
                 sized.push(SizedInfo {
+                    quality: SizeQuality::Partial,
                     id: dir.key.to_string(),
                     path: Some(dir.path.clone()),
-                    size: Some(dir.size.dominant()),
+                    size: Some(dir.size.contribution(cfg!(unix))),
                     pending: true,
                     status: NodeStatus::Ok,
                 });
@@ -674,12 +897,13 @@ fn pump_events(
                     dir_paths.insert(entry.key.to_string(), join_path(&dir.path, &entry.name));
                     let path = join_path(&dir.path, &entry.name);
                     discovered.push(NodeInfo {
+                        quality: SizeQuality::observed(!entry.pending),
                         id: entry.key.to_string(),
                         parent_id: Some(dir.key.to_string()),
                         name: entry.name.clone(),
                         path,
                         is_dir: entry.is_dir,
-                        size: entry.size.dominant(),
+                        size: entry.size.contribution(cfg!(unix)),
                         modified_ms: Some(entry.mtime_ms).filter(|value| *value != 0),
                         deletable: entry.deletable,
                         pending: entry.pending,
@@ -695,17 +919,60 @@ fn pump_events(
                         );
                     }
                 }
+                if writer.is_some() || stream_failed {
+                    continue;
+                }
+                if dir.more || pages.contains_key(&dir.path) {
+                    let first = !pages.contains_key(&dir.path);
+                    let folders = app.state::<AppServices>().store.folders();
+                    let (direct, dirs, failed) = pages.entry(dir.path.clone()).or_default();
+                    for e in dir.entries {
+                        if e.is_dir {
+                            dirs.push(sift_store::FolderEntry {
+                                inode: 0,
+                                path: join_path(&dir.path, &e.name),
+                                name: e.name,
+                                is_dir: true,
+                                size: 0,
+                                modified_ms: Some(e.mtime_ms),
+                            });
+                        } else {
+                            *direct = direct.saturating_add(e.size.contribution(cfg!(unix)));
+                        }
+                    }
+                    if folders.is_spilled() {
+                        let paths = std::mem::take(dirs).into_iter().map(|e| e.path).collect();
+                        if !*failed
+                            && !folders.stage_scan_page(
+                                &dir.path,
+                                paths,
+                                first,
+                                (!dir.more).then_some(*direct),
+                            )
+                        {
+                            *failed = true;
+                            stream_failed = true;
+                        }
+                    } else if !dir.more {
+                        folders.apply_streamed(&dir.path, std::mem::take(dirs), *direct);
+                    }
+                    if !dir.more {
+                        pages.remove(&dir.path);
+                    }
+                    continue;
+                }
                 // Persist the complete directory listing, including files.
                 // After a scan every directory can be served from Store without
                 // another read_dir; the compact snapshot keeps the names cheap.
                 let entries: Vec<sift_store::FolderEntry> = dir
                     .entries
-                    .iter()
+                    .into_iter()
                     .map(|entry| sift_store::FolderEntry {
-                        name: entry.name.clone(),
+                        inode: entry.inode,
                         path: join_path(&dir.path, &entry.name),
+                        name: entry.name,
                         is_dir: entry.is_dir,
-                        size: entry.size.dominant(),
+                        size: entry.size.contribution(cfg!(unix)),
                         modified_ms: Some(entry.mtime_ms).filter(|value| *value != 0),
                     })
                     .collect();
@@ -725,38 +992,96 @@ fn pump_events(
             } => {
                 let key_text = key.to_string();
                 let path = dir_paths.get(&key_text).cloned();
+                let status = manager
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .get(&key_text)
+                    .copied()
+                    .unwrap_or(if estimated {
+                        NodeStatus::Estimated
+                    } else {
+                        NodeStatus::Ok
+                    });
                 if !pending {
                     if let Some(path) = path.as_deref() {
                         if let Some(services) = app.try_state::<AppServices>() {
-                            services
-                                .store
-                                .folders()
-                                .apply_measured_size(path, new_size.dominant(), true);
+                            let folders = services.store.folders();
+                            let rejected =
+                                matches!(status, NodeStatus::Denied | NodeStatus::Awaiting);
+                            if let Some(w) = writer.as_mut() {
+                                let result = if rejected {
+                                    w.reject(path)
+                                } else {
+                                    w.sized(
+                                        path,
+                                        new_size.contribution(cfg!(unix)),
+                                        status == NodeStatus::Ok && !retained.contains(&key_text),
+                                    )
+                                };
+                                if let Err(e) = result {
+                                    if !stream_failed {
+                                        eprintln!("scan size: {e}");
+                                    }
+                                    stream_failed = true;
+                                }
+                            } else if stream_failed {
+                                continue;
+                            } else if rejected {
+                                folders.reject(path);
+                            } else {
+                                folders.apply_measured_size(
+                                    path,
+                                    new_size.contribution(cfg!(unix)),
+                                    status == NodeStatus::Ok && !retained.contains(&key_text),
+                                );
+                            }
                         }
                     }
                     // A closed directory is done unless it is still parked
                     // awaiting a permission decision; release its path early
                     // so the scan does not retain every directory forever.
-                    if !awaiting.contains(&key_text) {
+                    if !awaiting.contains(&key_text) && !retained.contains(&key_text) {
                         dir_paths.remove(&key_text);
                     }
                 }
                 sized.push(SizedInfo {
+                    quality: match status {
+                        NodeStatus::Denied | NodeStatus::Awaiting => SizeQuality::Rejected,
+                        NodeStatus::Estimated => SizeQuality::Estimated,
+                        NodeStatus::Ok => {
+                            SizeQuality::observed(!pending && !retained.contains(&key_text))
+                        }
+                    },
                     id: key_text,
                     path,
-                    size: Some(new_size.dominant()),
+                    size: (!matches!(status, NodeStatus::Denied | NodeStatus::Awaiting))
+                        .then_some(new_size.contribution(cfg!(unix))),
                     pending,
-                    status: if estimated {
-                        NodeStatus::Estimated
-                    } else {
-                        NodeStatus::Ok
-                    },
+                    status,
                 });
             }
             ScanEvent::DirectoryClosed { key, status, .. } => {
                 // The final size arrives through the `DirectorySized` flush;
                 // publish only the terminal status.
                 let key_text = key.to_string();
+                {
+                    let mut statuses = manager.statuses.lock().unwrap();
+                    match status {
+                        DirCloseStatus::Denied => {
+                            statuses.insert(key_text.clone(), NodeStatus::Denied);
+                        }
+                        DirCloseStatus::Awaiting => {
+                            statuses.insert(key_text.clone(), NodeStatus::Awaiting);
+                        }
+                        DirCloseStatus::Ok => {
+                            statuses.remove(&key_text);
+                        }
+                    }
+                }
+                if status == DirCloseStatus::Ok {
+                    retained.granted(&key_text);
+                }
                 if status != DirCloseStatus::Awaiting {
                     // Only a directory that actually had a pending card is a
                     // resolution; a plain close (e.g. the root) must not
@@ -770,6 +1095,11 @@ fn pump_events(
                     }
                 }
                 sized.push(SizedInfo {
+                    quality: if status == DirCloseStatus::Ok {
+                        SizeQuality::Partial
+                    } else {
+                        SizeQuality::Rejected
+                    },
                     id: key_text.clone(),
                     path: dir_paths.get(&key_text).cloned(),
                     size: None,
@@ -800,23 +1130,54 @@ fn pump_events(
                 let path = dir_paths.get(&key_text).cloned();
                 if let Some(path) = path.as_deref() {
                     if let Some(services) = app.try_state::<AppServices>() {
-                        services
-                            .store
-                            .folders()
-                            .apply_measured_size(path, size.dominant(), true);
+                        if let Some(w) = writer.as_mut() {
+                            stream_failed |= w
+                                .sized(
+                                    path,
+                                    size.contribution(cfg!(unix)),
+                                    !retained.contains(&key_text),
+                                )
+                                .is_err();
+                        } else if !stream_failed {
+                            services.store.folders().apply_measured_size(
+                                path,
+                                size.contribution(cfg!(unix)),
+                                !retained.contains(&key_text),
+                            );
+                        }
                     }
                 }
                 sized.push(SizedInfo {
+                    quality: SizeQuality::Exact,
                     id: key_text,
                     path,
-                    size: Some(size.dominant()),
+                    size: Some(size.contribution(cfg!(unix))),
                     pending: false,
                     status: NodeStatus::Ok,
                 });
             }
-            ScanEvent::PermissionRequested { key, path, name, tcc, .. } => {
+            ScanEvent::PermissionRequested {
+                key,
+                path,
+                name,
+                tcc,
+                ..
+            } => {
                 // Ask the front end to drive an NSOpenPanel grant or a skip;
                 // mark the parked node without touching its last known size.
+                for ancestor in Path::new(&path)
+                    .ancestors()
+                    .take_while(|a| a.starts_with(&root))
+                {
+                    let id = NodeKey::from_path(ancestor).to_string();
+                    retained.add(key.to_string(), id.clone());
+                    dir_paths.insert(id, ancestor.to_string_lossy().into_owned());
+                }
+                manager
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), NodeStatus::Awaiting);
                 if awaiting.insert(key.to_string()) {
                     if let Some(manager) = app.try_state::<ScanManager>() {
                         if manager.is_current_epoch(epoch) {
@@ -831,8 +1192,9 @@ fn pump_events(
                     tcc,
                 });
                 sized.push(SizedInfo {
+                    quality: SizeQuality::Rejected,
                     id: key.to_string(),
-                    path: None,
+                    path: dir_paths.get(&key.to_string()).cloned(),
                     size: None,
                     pending: false,
                     status: NodeStatus::Awaiting,
@@ -851,7 +1213,11 @@ fn pump_events(
                 // done so the UI presents results; the coordinator stays alive
                 // for post-completion grants, so the loop keeps pumping the
                 // refresh events that follow.
-                outcome = finished;
+                let mut outcome = if stream_failed || !pages.is_empty() {
+                    ScanOutcome::Failed
+                } else {
+                    finished
+                };
                 latest = final_progress;
                 progress_due = false;
                 // A completed scan is 100% by definition: coverage counts
@@ -868,11 +1234,46 @@ fn pump_events(
                     Some(final_info),
                     &mut last_flush,
                 );
+                let mut snapshot_error = None;
+                if outcome == ScanOutcome::Completed {
+                    let services = app.state::<AppServices>();
+                    let committed = app.state::<crate::fetch_queue::FetchQueue>().advance(|| {
+                        if let Some(w) = writer.take() {
+                            w.finish().map(|_| ()).map_err(|e| e.to_string())
+                        } else {
+                            index.finish_scan()
+                        }
+                    });
+                    if let Err(e) = committed {
+                        eprintln!("scan commit failed: {e}");
+                        outcome = ScanOutcome::Failed;
+                    } else if let Err(e) = services.store.snapshot_tree(true) {
+                        snapshot_error = Some(e.to_string());
+                        outcome = ScanOutcome::Failed;
+                    }
+                }
+                drop(writer.take());
+                if outcome == ScanOutcome::Failed {
+                    manager.failed.store(true, Ordering::Release);
+                    *manager.snapshot_error.lock().unwrap() = snapshot_error.clone();
+                    app.state::<crate::watcher::FsWatcherState>()
+                        .stale
+                        .store(true, Ordering::Release);
+                    manager.invalidate_analysis();
+                    let _ = app.emit("fs://stale", epoch);
+                }
+                if outcome != ScanOutcome::Completed {
+                    crate::watcher::unwatch_fs(app.state());
+                }
+                *manager.completed.lock().unwrap() =
+                    Some((epoch, outcome != ScanOutcome::Completed));
+                manager.running.store(false, Ordering::SeqCst);
                 let _ = app.emit(
                     "scan://done",
                     serde_json::json!({
                         "epoch": epoch,
-                        "cancelled": matches!(outcome, ScanOutcome::Cancelled),
+                        "failed":outcome==ScanOutcome::Failed,"snapshotError":snapshot_error,
+                        "cancelled": outcome != ScanOutcome::Completed,
                         "root": root_text,
                     }),
                 );
@@ -884,6 +1285,17 @@ fn pump_events(
                 }
             }
             ScanEvent::RefreshFinished { path, .. } => {
+                let folders = app.state::<AppServices>().store.folders();
+                if !folders.commit_revision() {
+                    let _ = app.emit("fs://stale", epoch);
+                }
+                flush(
+                    &mut discovered,
+                    &mut sized,
+                    &mut permissions,
+                    None,
+                    &mut last_flush,
+                );
                 // A post-completion grant finished patching totals; tell the
                 // front end to refresh analysis without a new full scan.
                 let _ = app.emit(
@@ -929,11 +1341,24 @@ fn pump_events(
     // Normal path: `Finished` already emitted done. Defensive fallback for an
     // unexpected early disconnect.
     if !done_emitted {
+        let _gate = manager.start_gate.lock().unwrap();
+        if !manager.is_current_epoch(epoch) {
+            return;
+        }
+        manager.running.store(false, Ordering::SeqCst);
+        manager.failed.store(true, Ordering::Release);
+        app.state::<crate::watcher::FsWatcherState>()
+            .stale
+            .store(true, Ordering::Release);
+        manager.invalidate_analysis();
+        crate::watcher::unwatch_fs(app.state());
+        *manager.completed.lock().unwrap() = Some((epoch, true));
         let _ = app.emit(
             "scan://done",
             serde_json::json!({
                 "epoch": epoch,
-                "cancelled": matches!(outcome, ScanOutcome::Cancelled),
+                "failed":true,
+                "cancelled":true,
                 "root": root_text,
             }),
         );
@@ -953,7 +1378,7 @@ fn build_progress(
     ProgressInfo {
         files: progress.files,
         dirs: progress.dirs,
-        bytes: progress.bytes.dominant(),
+        bytes: progress.bytes.contribution(cfg!(unix)),
         total_bytes: volume_used,
         percent: progress.coverage * 100.0,
         rate_bytes_per_sec: progress.bytes_per_sec(),
@@ -980,6 +1405,7 @@ pub fn node_id(path: &str) -> String {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanChildrenDto {
+    pub cursor: Option<crate::pages::Cursor>,
     pub path: String,
     pub children: Vec<NodeInfo>,
     /// True when the folder is not yet recorded in the Store tree (the scan
@@ -998,12 +1424,25 @@ pub struct ScanChildrenDto {
 /// scan stream used, so the front end reuses its pending UI unchanged.
 #[tauri::command]
 pub async fn scan_children(
+    manager: State<'_, ScanManager>,
     services: State<'_, AppServices>,
     path: String,
+    pages: State<'_, crate::pages::DirectoryPages>,
+    cursor: Option<crate::pages::Cursor>,
 ) -> Result<ScanChildrenDto, String> {
+    if let Some(cursor) = cursor {
+        let (children, cursor, _) = pages.drill.next(&path, cursor)?;
+        return Ok(ScanChildrenDto {
+            path,
+            cursor,
+            children,
+            pending: false,
+        });
+    }
     let folders = services.store.folders();
     let Some(parent) = folders.node(&path) else {
         return Ok(ScanChildrenDto {
+            cursor: None,
             path,
             children: Vec::new(),
             pending: true,
@@ -1011,6 +1450,7 @@ pub async fn scan_children(
     };
     if !parent.is_dir {
         return Ok(ScanChildrenDto {
+            cursor: None,
             path,
             children: Vec::new(),
             pending: false,
@@ -1026,7 +1466,18 @@ pub async fn scan_children(
             continue;
         }
         let key = NodeKey::from_path(Path::new(&child.path));
+        let status = manager
+            .statuses
+            .lock()
+            .unwrap()
+            .get(&key.to_string())
+            .copied();
         children.push(NodeInfo {
+            quality: if matches!(status, Some(NodeStatus::Denied | NodeStatus::Awaiting)) {
+                SizeQuality::Rejected
+            } else {
+                child.quality
+            },
             id: key.to_string(),
             parent_id: Some(parent_key.to_string()),
             name: child.name.clone(),
@@ -1035,11 +1486,24 @@ pub async fn scan_children(
             size: child.size.unwrap_or(0),
             modified_ms: None,
             deletable: true,
-            pending: child.size.is_none(),
-            status: NodeStatus::Ok,
+            pending: child.size.is_none()
+                && status.is_none()
+                && child.quality != SizeQuality::Rejected,
+            status: status.unwrap_or(if child.quality == SizeQuality::Rejected {
+                NodeStatus::Denied
+            } else if !child.exact && child.size.is_some() {
+                NodeStatus::Estimated
+            } else {
+                NodeStatus::Ok
+            }),
         });
     }
+    let (children, cursor, _) =
+        pages
+            .drill
+            .first(&path, folders.revision(), children, Default::default());
     Ok(ScanChildrenDto {
+        cursor,
         path,
         children,
         pending: false,
@@ -1053,12 +1517,26 @@ pub async fn scan_children(
 /// explorer reads the folder live when it is opened. Returns every immediate
 /// entry; the front end already holds the directory children.
 #[tauri::command]
-pub(crate) fn list_dir_files(path: String) -> Result<Vec<NodeInfo>, String> {
+pub(crate) async fn list_dir_files(
+    manager: State<'_, ScanManager>,
+    path: String,
+    pages: State<'_, crate::pages::DirectoryPages>,
+    cursor: Option<crate::pages::Cursor>,
+) -> Result<ScanChildrenDto, String> {
+    if let Some(cursor) = cursor {
+        let (children, cursor, _) = pages.files.next(&path, cursor)?;
+        return Ok(ScanChildrenDto {
+            path,
+            cursor,
+            children,
+            pending: false,
+        });
+    }
     let dir = PathBuf::from(&path);
-    let reader = sift_platform::dir::DirReader::read(&dir, true)
-        .map_err(|err| err.to_string())?;
+    let reader = sift_platform::dir::DirReader::read(&dir, true).map_err(|err| err.to_string())?;
     let parent_key = NodeKey::from_path(&dir);
     let mut entries = Vec::new();
+    let links = manager.links();
     for raw in reader.entries() {
         if raw.name == b"." || raw.name == b".." {
             continue;
@@ -1066,20 +1544,39 @@ pub(crate) fn list_dir_files(path: String) -> Result<Vec<NodeInfo>, String> {
         let name = String::from_utf8_lossy(&raw.name).into_owned();
         let child_path = join_path(&path, &name);
         let key = NodeKey::from_path(Path::new(&child_path));
+        let duplicate = !raw.is_dir
+            && raw.nlink > 1
+            && raw
+                .file_id()
+                .is_some_and(|id| !links.counts(id, Path::new(&child_path)));
         entries.push(NodeInfo {
+            quality: SizeQuality::observed(!raw.is_dir),
             id: key.to_string(),
             parent_id: Some(parent_key.to_string()),
             name,
             path: child_path,
             is_dir: raw.is_dir,
-            size: raw.size().dominant(),
+            size: if duplicate {
+                0
+            } else {
+                raw.size().contribution(cfg!(unix))
+            },
             modified_ms: Some(raw.mtime_ms).filter(|value| *value != 0),
             deletable: raw.writable_by_us(),
             pending: false,
             status: NodeStatus::Ok,
         });
     }
-    Ok(entries)
+    let (children, cursor, _) =
+        pages
+            .files
+            .first(&path, manager.epoch(), entries, Default::default());
+    Ok(ScanChildrenDto {
+        children,
+        path,
+        pending: false,
+        cursor,
+    })
 }
 
 #[cfg(test)]
@@ -1130,6 +1627,37 @@ mod tests {
         )))
     }
 
+    #[test]
+    fn granting_one_sibling_keeps_unresolved_or_denied_parent_partial() {
+        let mut retained = PermissionBranches::default();
+        for sibling in ["a", "b"] {
+            for path in ["root", "parent", sibling] {
+                retained.add(sibling.into(), path.into());
+            }
+        }
+        retained.granted("a");
+        retained.granted("a");
+        assert!(!retained.contains("a"));
+        for p in ["root", "parent", "b"] {
+            assert!(retained.contains(p));
+        }
+        retained.granted("b");
+        assert!(!retained.contains("root"));
+    }
+
+    #[test]
+    fn live_changes_reject_stale_analysis_even_during_a_grant() {
+        let m = ScanManager::default();
+        *m.last_tree.lock().unwrap() = Some(sample_tree());
+        m.note_permission_pending();
+        m.invalidate_analysis();
+        assert!(m.last_tree().is_none());
+        assert!(m.analysis_stale());
+        assert!(m.last_tree.lock().unwrap().is_some());
+        m.note_permission_resolved();
+        m.invalidate_analysis();
+        assert!(m.last_tree.lock().unwrap().is_none());
+    }
     #[test]
     fn releasing_the_scan_tree_drops_tree_and_control() {
         let manager = ScanManager::new();
@@ -1195,10 +1723,7 @@ mod tests {
         // replacement scan's tree.
         manager.release_scan_tree(&old_tree);
         assert!(manager.last_tree().is_some());
-        assert!(Arc::ptr_eq(
-            &manager.last_tree().unwrap(),
-            &new_tree,
-        ));
+        assert!(Arc::ptr_eq(&manager.last_tree().unwrap(), &new_tree,));
     }
 
     #[test]
@@ -1238,8 +1763,7 @@ mod tests {
             return;
         }
 
-        let base =
-            std::env::temp_dir().join(format!("sift-grant-hold-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sift-grant-hold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("keep.bin"), vec![0u8; 200]).unwrap();
@@ -1269,7 +1793,10 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "scan did not finish in time"
             );
-            match handle.events.recv_timeout(std::time::Duration::from_millis(100)) {
+            match handle
+                .events
+                .recv_timeout(std::time::Duration::from_millis(100))
+            {
                 Ok(ScanEvent::PermissionRequested { key, .. }) => {
                     awaiting.insert(key.to_string());
                     manager.note_permission_pending();
@@ -1309,11 +1836,17 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&locked, perms).unwrap();
         let key = requested_key.expect("a permission request must have arrived");
-        handle.control().resolve_permission(key, true, None).unwrap();
+        handle
+            .control()
+            .resolve_permission(key, true, None)
+            .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut refreshed = false;
         while std::time::Instant::now() < deadline {
-            match handle.events.recv_timeout(std::time::Duration::from_millis(100)) {
+            match handle
+                .events
+                .recv_timeout(std::time::Duration::from_millis(100))
+            {
                 Ok(ScanEvent::DirectoryClosed { key, status, .. }) => {
                     let key_text = key.to_string();
                     if status != DirCloseStatus::Awaiting

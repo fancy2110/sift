@@ -185,7 +185,7 @@
 
     <span class="sp-total">
       <span class="sp-total-label">{t('sub.pending')}</span>
-      <span class="num sp-total-big">{formatSize(store.selectedBytes)}</span>
+      <span class="num sp-total-big">{store.analysisStale ? t('env.status.stale') : formatSize(store.selectedBytes)}</span>
     </span>
 
     <button
@@ -469,6 +469,8 @@
       {t('sub.statusOrder')}<span class="status-dot"></span>{t('sub.statusConfidence')}
       {#if store.scanning}
         <span class="status-progress">· {t('sub.statusScanning', [String(store.progress.percent)])}</span>
+      {:else if store.analysisStale}
+        <span class="status-progress">· {t('env.status.stale')}</span>
       {:else}
         <span class="status-progress">· {t('sub.statusAnalysed', [String(store.findings.length)])}</span>
       {/if}

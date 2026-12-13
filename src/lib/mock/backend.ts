@@ -564,6 +564,9 @@ export function createMockBackend(bus: EventBus): MockBackend {
         case 'set_scan_focus':
           resolve(undefined as T);
           break;
+        case 'scan_completion':
+          resolve(null as T);
+          break;
         case 'scan_running':
           resolve((state.scanning ? state.epoch : null) as unknown as T);
           break;
@@ -634,11 +637,6 @@ export function createMockBackend(bus: EventBus): MockBackend {
               verified: true
             })) as unknown as T
           );
-          break;
-        }
-        case 'scan_index_ingest': {
-          // Post-scan self-heal: the mock has no persistent index to repair.
-          resolve(undefined as T);
           break;
         }
         case 'dir_sizes': {

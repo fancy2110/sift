@@ -71,9 +71,12 @@
     )
   );
   const visibleEntries = $derived(sortedEntries.slice(0, visibleCount));
-  const totalBytes = $derived(
-    store.explorerRight.reduce((sum: number, entry) => sum + entry.size, 0)
-  );
+  function quantity(size:number|null,quality?:string){
+    if(quality==='rejected')return t('ctx.noPermission');
+    if(size===null)return '…';
+    const value=formatSize(size);
+    return quality==='partial'? '≥ '+value : quality==='estimated'? '≈ '+value : value;
+  }
 
   function openDisk(id: string) {
     const volume = store.volumes.find((item) => item.id === id);
@@ -122,13 +125,10 @@
       <div class="fx-main-title">
         <p class="fx-folder-name">{currentName}</p>
         <p class="fx-folder-meta">
+          {#if store.stale}<span role="status">{t('explorer.loading')}</span>{/if}
           {t('explorer.filesSummary', [
-            String(store.explorerRight.length),
-            store.explorerTotal === null
-              ? store.dirSize(store.explorerPath) !== null
-                ? formatSize(store.dirSize(store.explorerPath) ?? 0)
-                : t('explorer.loading')
-              : formatSize(store.explorerTotal)
+            String(store.explorerCount),
+            quantity(store.explorerTotal,store.explorerQuality)
           ])}
         </p>
         {#if store.explorerAi.summary}
@@ -165,8 +165,7 @@
           {@const finding = store.findingForPath(entry.path)}
           {@const isQueued = finding ? store.isSelected(finding.id) : false}
           {@const verdict = store.explorerAi.items[entry.name]}
-          {@const size =
-            (entry.isDir ? entry.size || store.dirSize(entry.path) || 0 : entry.size) ?? 0}
+          {@const size = entry.known===false ? store.dirSize(entry.path) : entry.size}
           <div
             class="fx-file"
             class:fx-file-on={store.explorerSelected?.path === entry.path}
@@ -219,7 +218,7 @@
                     : t('explorer.verdictCaution')}
               </span>
             {/if}
-            <span class="fx-size">{size ? formatSize(size) : '…'}</span>
+            <span class="fx-size">{quantity(size,entry.quality)}</span>
             <button
               type="button"
               class="fx-act"
@@ -237,14 +236,14 @@
         {:else}
           <p class="fx-hint">{t('list.folderEmpty')}</p>
         {/each}
-        {#if sortedEntries.length > visibleCount}
+        {#if sortedEntries.length > visibleCount || store.explorerCursor}
           <button
             type="button"
             class="fx-more"
-            onclick={() => (visibleCount += 300)}
+            onclick={async () => {if(visibleCount>=sortedEntries.length)await store.moreExplorer();visibleCount+=300;}}
           >
             {t('explorer.showMore', [
-              String(sortedEntries.length - visibleCount)
+              String(Math.max(0,store.explorerCount - visibleCount))
             ])}
           </button>
         {/if}

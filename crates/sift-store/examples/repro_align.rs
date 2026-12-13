@@ -210,6 +210,7 @@ fn pump_live(handle: &ScanHandle, folders: &FolderIndex) {
                     .entries
                     .iter()
                     .map(|e| sift_store::FolderEntry {
+                        inode: e.inode,
                         name: e.name.clone(),
                         path: join_path(&dir.path, &e.name),
                         is_dir: e.is_dir,
@@ -888,6 +889,7 @@ fn run_frontend_sim(root: &Path, scratch: &Path) {
                     .entries
                     .iter()
                     .map(|e| sift_store::FolderEntry {
+                        inode: e.inode,
                         name: e.name.clone(),
                         path: join_path(&dir.path, &e.name),
                         is_dir: e.is_dir,

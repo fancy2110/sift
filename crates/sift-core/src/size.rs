@@ -16,6 +16,27 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{AddAssign, SubAssign};
 
+/// Quality of a size observation. Permission workflow (awaiting a decision
+/// versus skipped) remains separate from whether a count can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SizeQuality {
+    Exact,
+    #[default]
+    Partial,
+    Estimated,
+    Rejected,
+}
+impl SizeQuality {
+    pub fn observed(exact: bool) -> Self {
+        if exact {
+            Self::Exact
+        } else {
+            Self::Partial
+        }
+    }
+}
+
 /// An exact byte count split into logical and physical totals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +81,28 @@ impl ByteSize {
             self.physical
         } else {
             self.logical
+        }
+    }
+
+    /// Display contribution when the caller knows whether the volume
+    /// reported allocation. A sparse file may have zero allocated blocks.
+    pub const fn contribution(self, allocated_known: bool) -> u64 {
+        if allocated_known {
+            self.physical
+        } else {
+            self.dominant()
+        }
+    }
+
+    /// Conservative unlink estimate. A link does not release its inode
+    /// while another directory entry refers to it.
+    pub const fn unlink_estimate(self, links: u32, allocated_known: bool) -> Option<u64> {
+        if links > 1 {
+            Some(0)
+        } else if allocated_known {
+            Some(self.physical)
+        } else {
+            None
         }
     }
 
@@ -138,6 +181,15 @@ pub fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_allocation_is_distinct_from_unknown() {
+        let s = ByteSize::new(4096, 0);
+        assert_eq!(s.contribution(true), 0);
+        assert_eq!(s.contribution(false), 4096);
+        assert_eq!(s.unlink_estimate(1, false), None);
+        assert_eq!(ByteSize::new(1, 4096).unlink_estimate(2, true), Some(0));
+    }
 
     #[test]
     fn dominant_prefers_physical_allocation() {

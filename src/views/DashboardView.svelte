@@ -63,6 +63,12 @@
 
   <div class="d-scroll">
     <section class="kpis">
+      {#if store.analysisStale}
+        <div class="kpi" role="status">
+          <span class="kpi-label">{t('dash.kpi.reclaimable')}</span>
+          <span class="kpi-big">{t('env.status.stale')}</span>
+        </div>
+      {:else}
       <div class="kpi" in:fly={{ y: 14, duration: 440, easing: cubicOut }}>
         <span class="kpi-label">{t('dash.kpi.reclaimable')}</span>
         <span class="kpi-big num">{formatSize(store.totalReclaimable)}</span>
@@ -82,6 +88,7 @@
         <span class="kpi-big num">{formatSize(store.keepBytes)}</span>
         <span class="kpi-foot">{t('dash.kpi.inUse')}</span>
       </div>
+      {/if}
       <div class="kpi" in:fly={{ y: 14, duration: 440, delay: 150, easing: cubicOut }}>
         <span class="kpi-label">{t('dash.kpi.totalFreed')}</span>
         <span class="kpi-big num">{formatSize(store.allTimeReclaimed)}</span>
@@ -122,6 +129,7 @@
           {/each}
         </div>
 
+        {#if !store.analysisStale}
         <div class="comp">
           <h3 class="comp-title">{t('dash.composition')}</h3>
           <div class="comp-bar">
@@ -141,6 +149,7 @@
             <span><i style="background: var(--color-surface-3)"></i>{t('dash.comp.protected')} {formatSize(store.keepBytes)}</span>
           </div>
         </div>
+        {/if}
       </section>
 
       <section class="panel" in:fly={{ y: 18, duration: 480, delay: 180, easing: cubicOut }}>
