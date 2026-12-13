@@ -32,6 +32,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed a data misalignment after a scan-interrupt recovery (journal resume): some parent directories reported a total size below the sum of their children. The fix adds a storage-side self-heal — once a scan completes, abnormal parent directories whose stored size is smaller than the sum of their children are recomputed to the children's sum, and previously polluted indexes are repaired on the next scan.
 
+## [0.6.4] - 2026-12-13
+
+### Added
+
+- Live directory-size updates: file-system changes during and after a scan (creates, writes, truncations, atomic replacements, deletes and cross-parent moves) are watched and reflected in directory totals and listings without a full rescan. Ancestor sizes are updated bottom-up, an exactly-zero directory is shown as 0, and unreadable entries stay distinct from confirmed-empty ones.
+
+### Fixed
+
+- A conservative scan-resume guard: an interrupted scan whose journal can no longer prove parent continuity now falls back to a clean rescan instead of attaching recovered directories under the wrong parent, so directory totals can no longer silently under-count after an interrupt.
+- Reconciliation runs in a single SQLite transaction: a complete listing deletes vanished edges and subtrees atomically (partial listings never guess-delete), direct-file contributions are persisted, and stale exact totals that could not be healed before are recomputed.
+- Directory names with trailing spaces no longer let one directory's entries bleed into a neighbor's totals; system paths are kept verbatim and verified against the returned listing identity.
+- A failed database write no longer leaves the UI showing an exact size the disk never received: write failures surface as stale/failed instead of a confirmed value.
+- An idle page reload no longer loses the scan epoch or accepts an older size for the same path over a newer one.
+- An audit that found no content change no longer discards the existing analysis.
+- Wide directories (2,000+ entries) now render every row instead of the first 255.
+
+### Performance
+
+- Scan indexing is faster and lighter at every tested scale (same-machine, before/after): 511 directories 32.94→22.18 ms (empty index), 9,385 directories with an existing index 138.78→112.42 ms, 50,083 directories 911.38→676.10 ms; peak memory at 50,083 directories dropped from 110.94 MiB to 84.16 MiB.
+- Scan and browse transfers are bounded: directory listings stream in pages and the engine event channel is capped by a byte budget, so slow consumers no longer let memory grow without limit.
+
 ## [Unreleased]
 
 ## [0.6.1] - 2026-11-26
