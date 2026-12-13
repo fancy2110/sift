@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isTauri } from './runtime';
 import type {
+  SizeQuality,
   AiConfig,
   AiRoutineDraft,
   AnalysisSummary,
@@ -129,6 +130,9 @@ export function scanRunning(): Promise<number | null> {
  * explorer opens a folder.
  */
 export interface DirEntry {
+  inode?: string | null;
+  known?:boolean;
+  quality?: SizeQuality;
   name: string;
   path: string;
   isDir: boolean;
@@ -143,6 +147,7 @@ export interface DirEntry {
 }
 
 export interface DirSize {
+  quality?: SizeQuality;
   path: string;
   size: number;
   partial: boolean;
@@ -151,6 +156,7 @@ export interface DirSize {
 }
 
 export interface FileEntry {
+  quality?: SizeQuality;
   /** Path relative to the listed directory. */
   relative: string;
   name: string;
@@ -196,7 +202,13 @@ export function setProtectedPaths(paths: string[]): Promise<MonitorStatus> {
 }
 
 /** One directory listing plus the resolved absolute path. */
+export type PageCursor={snapshot:number;revision:number;offset:number};
+export type PageSummary={count:number;bytes:number;unknown:number;estimated:number;rejected:number};
 export interface DirListing {
+  selected?: DirEntry | null;
+  rejected?: boolean;
+  cursor?:PageCursor|null;
+  summary?:PageSummary;
   path: string;
   entries: DirEntry[];
   /** Store has no fresh listing yet; the fetch queue is filling it. */
@@ -204,11 +216,12 @@ export interface DirListing {
 }
 
 /** List one directory (works without any scan). */
-export function listDirEntries(path: string, force = false): Promise<DirListing> {
-  return call<DirListing>('list_dir_entries', { path, force });
+export function listDirEntries(path: string, force = false,cursor?:PageCursor, selectedPath?:string): Promise<DirListing> {
+  return call<DirListing>('list_dir_entries', { path, force, cursor, selectedPath });
 }
 
 export interface FolderChange {
+  epoch: number;
   revision: number;
   path: string;
   resolved: string;
@@ -219,6 +232,8 @@ export function onFoldersChanged(cb: (change: FolderChange) => void): Promise<Un
 }
 
 export interface SizeChange {
+  quality?: SizeQuality;
+  epoch: number;
   revision: number;
   path: string;
   size: number;
@@ -230,9 +245,9 @@ export function onSizesChanged(cb: (change: SizeChange) => void): Promise<Unlist
 }
 
 export function onFoldersFailed(
-  cb: (event: { path: string; error: string }) => void
+  cb: (event: { path: string; error: string; epoch?:number; revision?:number; quality?:SizeQuality }) => void
 ): Promise<UnlistenFn> {
-  return subscribe<{ path: string; error: string }>('store://folders-failed', cb);
+  return subscribe<{ path: string; error: string; epoch?:number; revision?:number; quality?:SizeQuality }>('store://folders-failed', cb);
 }
 
 export function clearDirListings(): Promise<void> {
@@ -267,16 +282,6 @@ export function dirSizePeek(paths: string[]): Promise<DirSize[]> {
   return call<DirSize[]>('dir_size_peek', { paths });
 }
 
-/** One directory total handed to the Rust size index (matches ScanEntryDto). */
-export interface ScanIndexEntry {
-  path: string;
-  size: number;
-  isDir: boolean;
-}
-
-export function scanIndexIngest(entries: ScanIndexEntry[]): Promise<void> {
-  return call<void>('scan_index_ingest', { entries });
-}
 
 export function dirSizeDebit(items: { path: string; bytes: number }[]): Promise<void> {
   return call<void>('dir_size_debit', { items });
@@ -291,11 +296,12 @@ export function dirSizes(paths: string[]): Promise<DirSize[]> {
 }
 
 export function listDirFiles(path: string): Promise<WireNode[]> {
-  return call<WireNode[]>('list_dir_files', { path });
+  return allNodes("list_dir_files",path).then(p=>p.children);
 }
 
 /** One directory's direct subdirectories, read on demand from the scan index. */
 export interface ScanChildren {
+  cursor?:PageCursor|null;
   path: string;
   children: WireNode[];
   /** The folder is not yet recorded in the scan index (still scanning, or
@@ -306,7 +312,18 @@ export interface ScanChildren {
 
 /** Fetch a folder's direct subdirectories on demand (drill navigation). */
 export function scanChildren(path: string): Promise<ScanChildren> {
-  return call<ScanChildren>('scan_children', { path });
+  return allNodes('scan_children',path);
+}
+
+async function allNodes(command:string,path:string):Promise<ScanChildren>{
+  const first=await call<ScanChildren|WireNode[]>(command,{path});
+  if(Array.isArray(first))return {path,children:first,pending:false};
+  while(first.cursor){
+    const page=await call<ScanChildren>(command,{path,cursor:first.cursor});
+    first.children.push(...page.children);
+    first.cursor=page.cursor;
+  }
+  return first;
 }
 
 /**
@@ -318,8 +335,9 @@ export function resolvePermission(
   id: string,
   granted: boolean,
   grantedPath?: string,
+  epoch?: number,
 ): Promise<void> {
-  return call('resolve_permission', { id, granted, grantedPath: grantedPath ?? null });
+  return call('resolve_permission', { epoch, id, granted, grantedPath: grantedPath ?? null });
 }
 
 // ---- commands: deletion & filesystem awareness -----------------------------
@@ -638,12 +656,14 @@ export interface BatchUpdate {
     size: number | null;
     pending: boolean;
     status: Node['status'];
+    quality?: SizeQuality;
   }[];
   permissions: PermissionRequest[];
   progress?: ProgressInfo;
 }
 
 export interface ScanDoneEvent {
+  failed?:boolean; snapshotError?:string|null;
   epoch: number;
   cancelled: boolean;
   root: string;
@@ -671,6 +691,29 @@ export function onScanRefreshed(cb: (e: RefreshedEvent) => void): Promise<Unlist
   return subscribe<RefreshedEvent>('scan://refreshed', cb);
 }
 
+export function scanCompletion() {
+  return call<[number, boolean] | null>('scan_completion');
+}
+
+export interface FsRevision {
+  listingChanged?: string[];
+  storeRevision: number;
+  analysisStale: boolean;
+  epoch: number;
+  revision: number;
+  stale: boolean;
+  rejected: string[];
+  sizes: { path: string; size: number | null; quality: SizeQuality; exact: boolean }[];
+}
+
+export function onFsRevision(cb: (event: FsRevision) => void) {
+  return subscribe<FsRevision>('fs://revision', cb);
+}
+
+export function onFsStale(cb: (epoch: number) => void) {
+  return subscribe<number>('fs://stale', cb);
+}
+
 export function onFsDeleted(cb: (e: DeletedEvent) => void): Promise<UnlistenFn> {
   return subscribe<DeletedEvent>('fs://deleted', cb);
 }
@@ -684,4 +727,22 @@ export function onScheduledReady(
 
 export function onMonitorEvent(cb: (e: unknown) => void): Promise<UnlistenFn> {
   return subscribe<unknown>('monitor://event', cb);
+}
+
+export interface ScanSubscription {
+  epoch:number; root:string|null; running:boolean; revision:number; storeRevision:number;
+  stale:boolean; analysisStale:boolean; cancelled:boolean; failed?:boolean; snapshotError?:string|null;
+}
+export async function scanSubscription():Promise<ScanSubscription> {
+  if (isTauri()) {
+    const snap = await call<ScanSubscription>('scan_subscription').catch(()=>null);
+    if (snap && typeof snap.epoch === 'number') return snap;
+  }
+  const running=await scanRunning();
+  const completion=await scanCompletion().catch(()=>null);
+  return {epoch: running ?? completion?.[0] ?? 0,root:null,running:running!=null,
+    revision:0,storeRevision:0,stale:false,analysisStale:false,cancelled:!!completion?.[1]};
+}
+export function onScanStarted(cb:(epoch:number)=>void) {
+  return subscribe<number>('scan://started',cb);
 }

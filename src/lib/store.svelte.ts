@@ -54,8 +54,8 @@ import {
   routineSuggestions,
   runRoutine,
   saveRoutine,
-  scanRunning,
-  scanIndexIngest,
+  scanSubscription, onScanStarted, type ScanSubscription,
+  scanCompletion, onFsRevision, onFsStale, type FsRevision,
   setAutoCleanMode,
   setScheduledCleanup,
   setScanFocus,
@@ -95,7 +95,7 @@ import { t, tr, renderStoreWarning, i18n } from './i18n.svelte';
 import { startupMark } from './startup';
 import {
   sizesFor as cachedSizes,
-  clearSizeCache,
+  clearSizeCache, resetSizes, invalidateSizeScope,
   peekSize,
   debitSizes,
   seedSize,
@@ -104,7 +104,7 @@ import {
 import {
   listingFor,
   updateListing,
-  clearDirCache,
+  resetListings,
   applyDeletion,
   peekListing
 } from './dirCache';
@@ -194,6 +194,12 @@ class AppStore {
   explorerSelected = $state<DirEntry | null>(null);
   /** Recursive total of the current directory; null while it is computed. */
   explorerTotal = $state<number | null>(null);
+  explorerQuality = $state<DirEntry['quality']>();
+  explorerCount=$state(0);
+  explorerCursor=$state<import('./ipc').PageCursor|null>(null);
+  private explorerSummary:import('./ipc').PageSummary={count:0,bytes:0,unknown:0,estimated:0,rejected:0};
+  private paging=false;
+  private explorerIndex=new Map<string,number>();
   /** True once every folder total for the current listing has arrived. */
   explorerSizesSettled = $state(true);
 
@@ -287,6 +293,22 @@ class AppStore {
    * new scan is starting, so late events from the previous scan are dropped.
    */
   private scanEpoch = 0;
+  private generation = 0;
+  private revision = 0;
+  private storeRevision = 0;
+  private seenPaths = new Map<string,number>();
+  private snapshotSeq=0;
+  private buffered: Array<()=>void>|null=null;
+  private subscriptionRoot:string|null=null;
+  private observedRevision=0;
+  analysisStale = $state(false);
+  private explorerSeq = 0;
+  private previewSeq = 0;
+  private childSeq = 0;
+  private filesSeq = 0;
+  private early: BatchUpdate[] | null = null;
+  private earlyDone: ScanDoneEvent | null = null;
+  stale = $state(false);
   /**
    * Set when the current scope's scan was cancelled (or never completed).
    * Selecting the same disk then starts a fresh scan instead of being treated
@@ -304,7 +326,7 @@ class AppStore {
 
   /** Root path of the active scan. */
   get scopePath(): string | null {
-    return this.currentVolume?.mountPoint ?? null;
+    return this.subscriptionRoot ?? this.currentVolume?.mountPoint ?? null;
   }
 
   /** Display name of the active scope. */
@@ -349,7 +371,7 @@ class AppStore {
   get currentFolderPending(): boolean {
     this.drillRevision;
     const path = this.currentNodePath;
-    return path ? !this.settledChildren.has(path) : false;
+    return this.stale || (path ? !this.settledChildren.has(path) : false);
   }
 
   /**
@@ -384,12 +406,13 @@ class AppStore {
       existing.size = node.size;
       existing.pending = node.pending;
       existing.status = node.status;
+      existing.quality = node.quality;
       this.touch(node.path);
       return existing;
     }
     this.nodeByPath.set(node.path, node);
     this.touch(node.path);
-    this.evictCache();
+    // Evict only once the batch has registered every visible child.
     return node;
   }
 
@@ -414,37 +437,23 @@ class AppStore {
    *  drill chain and the open folder's children are the synchronous working
    *  set and are never evicted. */
   private evictCache() {
-    while (this.nodeByPath.size > AppStore.MAX_CACHED_TREE_NODES) {
-      let victim: string | null = null;
-      for (const path of this.cacheOrder) {
-        if (!this.isWorkingSet(path)) {
-          victim = path;
-          break;
-        }
-      }
-      if (victim === null) break; // everything cached is part of the view
-      this.dropNode(victim);
+    if (this.nodeByPath.size <= AppStore.MAX_CACHED_TREE_NODES) return;
+    const pinned = new Set<string>();
+    let node = this.currentNode;
+    if (!node) return;
+    for (const path of this.childIds.get(node.id) ?? []) pinned.add(path);
+    while (node && !pinned.has(node.path)) {
+      pinned.add(node.path);
+      node = this.parentNodeOf(node);
     }
-  }
-
-  /** Whether `path` must stay cached: the current folder, one of its
-   *  ancestors (the breadcrumb chain), or one of its direct children. */
-  private isWorkingSet(path: string): boolean {
-    const current = this.currentNode;
-    if (!current) return path === this.rootId;
-    const chain = new Set<string>();
-    let cur: Node | null = current;
-    const guard = new Set<string>();
-    while (cur && !guard.has(cur.id)) {
-      guard.add(cur.id);
-      chain.add(cur.path);
-      cur = this.parentNodeOf(cur);
-    }
-    if (chain.has(path)) return true;
-    for (const childPath of this.childIds.get(current.id) ?? []) {
-      if (childPath === path) return true;
-    }
-    return false;
+    this.cacheOrder = this.cacheOrder.filter(path => {
+      if (pinned.has(path) || this.nodeByPath.size <= AppStore.MAX_CACHED_TREE_NODES) return true;
+      const victim = this.nodeByPath.get(path);
+      if (victim) this.childIds.delete(victim.id);
+      this.nodeByPath.delete(path);
+      this.settledChildren.delete(path);
+      return false;
+    });
   }
 
   /**
@@ -455,7 +464,7 @@ class AppStore {
   private rememberChildren(path: string, children: WireNode[]) {
     const folder = this.nodeByPath.get(path);
     if (!folder) return;
-    const list = this.childIds.get(folder.id) ?? [];
+    const list: string[] = [];
     for (const child of children) {
       const node = this.cacheNode({
         id: child.id,
@@ -466,9 +475,10 @@ class AppStore {
         pending: child.pending,
         status: child.status
       });
-      if (!list.includes(node.path)) list.push(node.path);
+      list.push(node.path);
     }
     this.childIds.set(folder.id, list);
+    this.evictCache();
   }
 
   /**
@@ -488,14 +498,6 @@ class AppStore {
       if (node) dirs.push(node);
     }
     this.listEntries = [...dirs, ...this.currentFiles]
-      .filter(
-        (c) =>
-          c.size > 0 ||
-          c.isDir ||
-          c.pending ||
-          c.status === 'denied' ||
-          c.status === 'awaiting'
-      )
       .sort((a, b) => {
         if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
         return b.size - a.size;
@@ -576,6 +578,71 @@ class AppStore {
 
   // ---- lifecycle ----
 
+  private acceptVersion(path:string,revision:number) {
+    if (revision < this.storeRevision || revision < (this.seenPaths.get(path) ?? 0)) return false;
+    this.seenPaths.set(path,revision);
+    this.observedRevision=Math.max(this.observedRevision,revision);
+    return true;
+  }
+
+  private adoptSnapshot(s:ScanSubscription) {
+    if (s.epoch < this.scanEpoch || this.early) return;
+    const switched = this.scanEpoch !== s.epoch;
+    if (switched) {
+      this.generation++;
+      this.resetScanState();
+      this.scanEpoch=s.epoch;
+      this.subscriptionRoot=s.root;
+      const volume=this.volumes.find(v=>v.mountPoint===s.root);
+      if(volume)this.scopeId=volume.id;
+      this.scanning=s.running;
+    }
+    const gap=s.revision>this.revision || s.storeRevision>this.observedRevision;
+    if (s.analysisStale) {
+      this.analysisStale=true; this.findings=[];this.selectedIds=new Set();this.routineSuggestions=[];
+    }
+    if (switched || gap) {
+      this.stale=s.stale;
+      this.revision=Math.max(this.revision,s.revision);
+      this.storeRevision=Math.max(this.storeRevision,s.storeRevision);
+      this.observedRevision=Math.max(this.observedRevision,s.storeRevision);
+      resetListings(); resetSizes(); this.settledChildren.clear();
+      if(this.currentNodePath){void this.loadChildren(this.currentNodePath,true);void this.refreshCurrentFiles();}
+      if(this.explorerPath)void this.openExplorer(this.explorerPath,true);
+    }
+    if (s.stale) this.stale = true;
+    if (!s.running && (this.scanning || (switched && s.cancelled))) {
+      void this.handleScanDone({
+        epoch: s.epoch, root: s.root ?? '', cancelled: s.cancelled,
+        failed: s.failed, snapshotError: s.snapshotError
+      });
+    }
+  }
+
+  private async syncSubscription(handoff = false) {
+    if(this.early || this.buffered) return;
+    const seq = ++this.snapshotSeq, gen = this.generation;
+    if (handoff) this.buffered = [];
+    try {
+      const s = await scanSubscription().catch(() => null);
+      if (s && seq === this.snapshotSeq && gen === this.generation) this.adoptSnapshot(s);
+    } finally {
+      if (handoff) this.replayEvents();
+    }
+  }
+
+  private replayEvents() {
+    const replay = this.buffered ?? [];
+    this.buffered = null;
+    // A queued start can open another snapshot while replaying.
+    for (const fn of replay) this.receiveEvent(fn);
+  }
+
+  private receiveEvent(fn: () => void) {
+    if (this.buffered) this.buffered.push(fn);
+    else fn();
+  }
+
   async init() {
     if (this.started) return;
     this.started = true;
@@ -583,18 +650,27 @@ class AppStore {
     this.browserMode = !isTauri();
     if (this.browserMode) this.toast(t('toast.browserMode'), 'info');
 
+    window.addEventListener('focus', () => {
+      const path = this.explorerPath || this.currentNodePath || this.scopePath;
+      if (path) void watchFs(path, true);
+    });
     startupMark('init:parallel-start');
     // Listeners first, and awaited: they are a few cheap registrations, and
     // a scan already running on the backend must not emit its first batches
     // into an unsubscribed webview.
+    this.buffered=[];
+    const receive = (fn: () => void) => this.receiveEvent(fn);
     await Promise.all([
-      onScanBatch((batch) => this.handleBatch(batch)),
-      onScanDone((event) => this.handleScanDone(event)),
-      onScanRefreshed((event) => this.handleRefreshed(event)),
-      onFsDeleted((event) => this.pruneIds(new Set([event.path]))),
-      onFoldersChanged((change) => this.handleFoldersChanged(change)),
-      onFoldersFailed((event) => this.handleFoldersFailed(event)),
-      onSizesChanged((change) => this.handleSizeChanged(change)),
+      onScanStarted(()=>receive(()=>void this.syncSubscription(true))),
+      onScanBatch(batch=>receive(()=>{if(this.early)this.early.push(batch);else this.handleBatch(batch)})),
+      onFsRevision(event=>receive(()=>this.applyRevision(event))),
+      onFsStale(epoch=>receive(()=>{if(epoch===this.scanEpoch)this.stale=true})),
+      onScanDone(event=>receive(()=>{if(this.early)this.earlyDone=event;else void this.handleScanDone(event)})),
+      onScanRefreshed(event=>receive(()=>void this.handleRefreshed(event))),
+      onFsDeleted(event=>receive(()=>this.pruneIds(new Set([event.path])))),
+      onFoldersChanged(change=>receive(()=>this.handleFoldersChanged(change))),
+      onFoldersFailed(event=>receive(()=>this.handleFoldersFailed(event))),
+      onSizesChanged(change=>receive(()=>this.handleSizeChanged(change))),
       onMonitorEvent((event) => this.handleMonitorEvent(event)),
       onScheduledReady((event) => this.handleScheduledReady(event))
     ]);
@@ -606,8 +682,7 @@ class AppStore {
     // waiting overlaps.
     // Show the latest persisted analysis immediately (no scan is started);
     // later flows call runAnalysis again when they produce new results.
-    void this.runAnalysis(true);
-    const activeEpochPromise = scanRunning();
+    const activeEpochPromise = scanSubscription();
     const warningsPromise = takeStoreWarnings();
     const volumesPromise = listVolumes();
     const historyPromise = this.loadHistory();
@@ -630,10 +705,12 @@ class AppStore {
     ]);
     startupMark('init:parallel-done');
 
-    if (activeEpoch !== null) {
-      this.scanning = true;
-      this.scanEpoch = activeEpoch;
-    }
+    this.volumes=volumes;
+    this.adoptSnapshot(activeEpoch);
+    this.replayEvents();
+    if(!this.scanning)void this.runAnalysis(true);
+    // A missing tail event cannot be detected by sequence gaps alone.
+    if(isTauri())window.setInterval(()=>void this.syncSubscription(),1000);
     for (const warning of warnings) {
       this.toast(renderStoreWarning(warning), 'info');
     }
@@ -650,7 +727,7 @@ class AppStore {
     // Pre-select the system disk without scanning; the user starts the first
     // scan explicitly from the home screen CTA.
     const preferred = this.volumes.find((v) => !v.isRemovable) ?? this.volumes[0];
-    if (preferred) this.scopeId = preferred.id;
+    if (preferred && !this.scopeId) this.scopeId = preferred.id;
   }
 
   // ---- scope selection ----
@@ -673,8 +750,14 @@ class AppStore {
     // concurrent start with "scan already running", and late batches from the
     // old scan could otherwise repopulate the reset tree (the first
     // parentId===null entry wins the root slot).
-    if (this.scanning) await this.cancelForSwitch();
+    const generation = ++this.generation;
+    if (this.scanning) {
+      this.early = null;
+      await this.cancelForSwitch();
+    }
+    if (generation !== this.generation) return;
 
+    this.subscriptionRoot=null;
     this.scopeId = id;
 
     const root = this.scopePath;
@@ -684,16 +767,30 @@ class AppStore {
     // every straggler event from the previous scan is rejected until the new
     // scan reports its id below.
     this.resetScanState();
+    this.early = [];
+    this.earlyDone = null;
     let epoch: number;
     try {
       epoch = await startScan(root, root);
+      if (generation !== this.generation) return;
     } catch (error) {
+      if (generation !== this.generation) return;
+      this.early = null;
       this.scanning = false;
       this.toastError(t('toast.scanStartFailed', [String(error)]));
       return;
     }
     this.scanEpoch = epoch;
+    const buffered = this.early;
+    this.early = null;
+    for (const batch of buffered) this.handleBatch(batch);
     this.watchCurrentDir();
+    if (this.earlyDone) void this.handleScanDone(this.earlyDone);
+    if (this.started) void this.syncSubscription();
+    const done = await scanCompletion().catch(() => null);
+    if (generation === this.generation && this.scanning && done?.[0] === epoch) {
+      void this.handleScanDone({ epoch, root, cancelled: done[1] });
+    }
   }
 
   /**
@@ -733,11 +830,23 @@ class AppStore {
       this.toastError(t('toast.scanCancelFailed', [String(error)]));
       return;
     }
-    this.scanning = false;
     this.toast(t('toast.scanCancelled'), 'info');
   }
 
   private resetScanState() {
+    this.revision = 0;
+    this.seenPaths.clear();this.observedRevision=0;
+    this.storeRevision = 0;
+    this.analysisStale = false;
+    this.stale = false;
+    this.childSeq++;
+    this.filesSeq++;
+    this.explorerSeq++;
+    this.explorerSelected = null;
+    this.closeFilePreview();
+    this.analysisRun = null;
+    resetSizes();
+    resetListings();
     this.nodeByPath = new Map();
     this.childIds = new Map();
     this.cacheOrder = [];
@@ -820,7 +929,7 @@ class AppStore {
     setScanFocus(path);
     this.watchCurrentDir();
     await this.loadChildren(path);
-    this.refreshCurrentFiles();
+    if (this.currentNodePath === path) this.refreshCurrentFiles();
   }
 
   /**
@@ -830,6 +939,7 @@ class AppStore {
    */
   async loadChildren(path: string, force = false) {
     if (this.currentNodePath !== path) return;
+    const seq = ++this.childSeq;
     const folder = this.nodeByPath.get(path);
     const cached = folder ? (this.childIds.get(folder.id) ?? null) : null;
     if (!force && cached && this.settledChildren.has(path)) {
@@ -838,8 +948,8 @@ class AppStore {
     }
     try {
       const reply = await scanChildren(path);
-      if (this.currentNodePath !== path) return; // navigated away meanwhile
-      this.rememberChildren(path, reply.children);
+      if (seq !== this.childSeq || this.currentNodePath !== path) return; // navigated away meanwhile
+      if (!reply.pending) this.rememberChildren(path, reply.children);
       if (reply.pending) this.settledChildren.delete(path);
       else this.settledChildren.add(path);
       this.drillRevision += 1;
@@ -923,7 +1033,58 @@ class AppStore {
     }
   }
 
-  private handleFoldersChanged(change: { path: string; resolved: string }) {
+  private applyRevision(event: FsRevision) {
+    if (event.epoch !== this.scanEpoch || event.revision <= this.revision || event.storeRevision < this.storeRevision) return;
+    this.storeRevision = event.storeRevision;
+    this.observedRevision=Math.max(this.observedRevision,event.storeRevision);
+    if (event.analysisStale) {
+      this.analysisStale = true;
+      this.findings = [];
+      this.selectedIds = new Set();
+      this.routineSuggestions = [];
+    }
+    const gap = event.revision !== this.revision + 1;
+    this.revision = event.revision;
+    this.stale = event.stale;
+    if (!event.sizes.length && !event.listingChanged?.length && !event.rejected.length && !gap) return;
+    resetListings();
+    resetSizes();
+    this.settledChildren.clear();
+    for (const row of event.sizes) {
+      if(!this.acceptVersion(row.path,event.storeRevision))continue;
+      const node = this.nodeByPath.get(row.path);
+      if (node) {
+        if (row.size !== null) node.size = row.size;
+        node.pending = row.size === null;
+        node.quality = row.quality;
+        node.status = row.quality === 'rejected' || event.rejected.includes(row.path) ? 'denied' : row.exact ? 'ok' : 'estimated';
+      }
+      if (row.size !== null && row.exact) seedSize(row.path, row.size);
+    }
+    this.sizeRevision++;
+    this.drillRevision++;
+    if (gap) {
+      const epoch = this.scanEpoch;
+      const revision = this.revision;
+      void dirSizePeek(this.breadcrumbs.map(n => n.path)).then(rows => {
+        if (epoch !== this.scanEpoch || revision !== this.revision) return;
+        for (const row of rows) {
+          const node = this.nodeByPath.get(row.path);
+          if (node && !row.partial && this.acceptVersion(row.path,event.storeRevision)) node.size = row.size;
+        }
+        this.drillRevision++;
+      }).catch(() => undefined);
+    }
+    if (this.currentNodePath) {
+      void this.loadChildren(this.currentNodePath, true);
+      void this.refreshCurrentFiles();
+    }
+    if (this.explorerPath) void this.openExplorer(this.explorerPath, true);
+  }
+
+  private handleFoldersChanged(change: { path: string; resolved: string; epoch: number;revision:number }) {
+    if (change.epoch !== undefined && this.scanEpoch !== change.epoch) return;
+    if(!this.acceptVersion(change.path,change.revision))return;
     // The drill cursor may be parked on this folder waiting for the scan to
     // list it; reload its children so the pending affordance resolves.
     if (
@@ -936,7 +1097,7 @@ class AppStore {
       // The first open used the implicit home path; the Store resolved it.
       this.explorerPath = change.resolved || change.path;
       this.explorerRightPath = this.explorerPath;
-      void this.openExplorer(this.explorerPath);
+      void this.openExplorer(this.explorerPath, true);
       return;
     }
     if (change.path !== this.explorerPath && change.resolved !== this.explorerPath) return;
@@ -948,34 +1109,106 @@ class AppStore {
       setTimeout(() => {
         if (!this.folderChangedDuringLoad || !this.explorerPath) return;
         this.folderChangedDuringLoad = false;
-        void this.openExplorer(this.explorerPath);
+        void this.openExplorer(this.explorerPath, true);
       }, 60);
       return;
     }
-    void this.openExplorer(this.explorerPath);
+    void this.openExplorer(this.explorerPath, true);
   }
 
-  private handleSizeChanged(change: { path: string; size: number }) {
-    seedSize(change.path, change.size);
+  private handleSizeChanged(change: { path: string; size: number; epoch: number; exact: boolean; revision: number; quality?: Node['quality'] }) {
+    if (change.revision < this.storeRevision) return;
+    if (change.epoch !== undefined && this.scanEpoch !== change.epoch) return;
+    if(!this.acceptVersion(change.path,change.revision))return;
+    if (change.exact) seedSize(change.path, change.size);
+    const node = this.nodeByPath.get(change.path);
+    if (node && node.status !== 'denied' && node.status !== 'awaiting') {
+      node.size = change.size;
+      node.quality = change.quality;
+      node.status = change.quality === 'rejected' ? 'denied' : change.exact ? 'ok' : 'estimated';
+      node.pending = false;
+      this.rebuildCurrentEntries();
+    }
     if (!this.explorerPath) return;
     if (change.path === this.explorerPath) {
+      this.explorerQuality=change.quality ?? (change.exact?'exact':'partial');
       this.explorerTotal = change.size;
       return;
     }
     const parent = change.path.replace(/\/[^/]+\/?$/, '') || '/';
     if (parent !== this.explorerPath) return;
-    const entry = this.explorerRight.find((item) => item.path === change.path);
-    if (!entry) return;
-    entry.size = change.size;
-    this.sizeRevision += 1;
-    const total = this.explorerRight
-      .filter((item) => !item.special)
-      .reduce((sum, item) => sum + item.size, 0);
-    if (total > 0) this.explorerTotal = total;
+    const idx=this.explorerIndex.get(change.path);
+    if(idx===undefined)return;
+    this.patchEntry(this.explorerRight[idx],change.size,change.quality ?? (change.exact?'exact':'partial'));
+    this.sizeRevision++;
   }
 
-  private handleFoldersFailed(event: { path: string; error: string }) {
+  private patchEntry(entry:DirEntry,size:number,quality:DirEntry['quality']){
+    this.includeRow(entry,-1);
+    entry.size=size;
+    entry.known=true;
+    entry.quality=quality;
+    entry.sizeVerified=quality==='exact';
+    this.includeRow(entry,1);
+    this.showSummary();
+  }
+
+  private includeRow(entry:DirEntry,sign:number){
+    if(entry.special)return;
+    const summary=this.explorerSummary;
+    if(entry.quality==='rejected'){summary.rejected+=sign;return;}
+    if(entry.quality==='estimated')summary.estimated+=sign;
+    else if(entry.quality==='partial'||(entry.isDir&&!entry.sizeVerified&&entry.quality!=='exact'))summary.unknown+=sign;
+    summary.bytes+=sign*entry.size;
+  }
+
+  private showSummary(){
+    const s=this.explorerSummary;
+    this.explorerQuality=s.unknown||s.rejected?'partial':s.estimated?'estimated':'exact';
+    this.explorerTotal=s.bytes;
+  }
+
+  async moreExplorer(){
+    if(this.paging||!this.explorerCursor)return;
+    this.paging=true;
+    const seq=this.explorerSeq,path=this.explorerPath,cursor=this.explorerCursor;
+    try{
+      const page=await listDirEntries(path,false,cursor);
+      if(seq!==this.explorerSeq||path!==this.explorerPath||cursor!==this.explorerCursor)return;
+      for(const entry of page.entries){
+        this.explorerIndex.set(entry.path,this.explorerRight.length);
+        this.explorerRight.push(entry);
+      }
+      this.explorerCursor=page.cursor??null;
+      this.fillExplorerSizes(path,page.entries,()=>{});
+    }catch{
+      if(seq===this.explorerSeq)void this.openExplorer(path,true);
+    }finally{this.paging=false;}
+  }
+
+  private handleFoldersFailed(event: { path: string; error: string; epoch?:number; revision?:number; quality?:DirEntry['quality'] }) {
+    if(event.epoch!==undefined && event.epoch!==this.scanEpoch)return;
+    if(event.revision!==undefined && !this.acceptVersion(event.path,event.revision))return;
+    if (event.quality === 'rejected') {
+      const node = this.nodeByPath.get(event.path);
+      if (node) {
+        node.quality = 'rejected';
+        node.status = 'denied';
+        node.pending = false;
+        this.rebuildCurrentEntries();
+      }
+      const index = this.explorerIndex.get(event.path);
+      if (index !== undefined) this.patchEntry(this.explorerRight[index], 0, 'rejected');
+      if (event.path === this.explorerPath) {
+        this.explorerQuality = 'rejected';
+        this.explorerTotal = null;
+      }
+      this.sizeRevision++;
+    }
     if (event.path !== this.explorerPath) return;
+    this.explorerSeq++;
+    this.explorerSelected = null;
+    this.closeFilePreview();
     this.explorerRightLoading = false;
     this.toastError(tr(event.error));
   }
@@ -984,6 +1217,7 @@ class AppStore {
     // Late batch from a cancelled/replaced scan: the new tree must not see it.
     if (batch.epoch !== this.scanEpoch) return;
 
+    let visiblePaths: Set<string> | undefined;
     for (const incoming of batch.discovered) {
       // The pump only forwards directory entries; keep the guard anyway.
       if (!incoming.isDir) continue;
@@ -998,6 +1232,7 @@ class AppStore {
           path: incoming.path,
           isDir: true,
           size: incoming.size,
+          quality: incoming.quality,
           deletable: incoming.deletable,
           pending: incoming.pending,
           status: incoming.status
@@ -1015,22 +1250,25 @@ class AppStore {
       const cached = this.nodeByPath.get(incoming.path);
       if (cached) {
         cached.size = incoming.size;
+        cached.quality = incoming.quality;
         cached.pending = incoming.pending;
         cached.status = incoming.status;
         this.touch(incoming.path);
       } else if (this.currentNode && incoming.parentId === this.currentNode.id) {
-        const node = this.cacheNode({
+        this.cacheNode({
           id: incoming.id,
           path: incoming.path,
           isDir: incoming.isDir,
           size: incoming.size,
+          quality: incoming.quality,
           deletable: incoming.deletable,
           pending: incoming.pending,
           status: incoming.status
         });
-        const list = this.childIds.get(this.currentNode.id) ?? [];
-        if (!list.includes(node.path)) list.push(node.path);
-        this.childIds.set(this.currentNode.id, list);
+      }
+      if (this.currentNode && incoming.parentId === this.currentNode.id) {
+        visiblePaths ??= new Set(this.childIds.get(this.currentNode.id));
+        visiblePaths.add(incoming.path);
       }
       // The folder itself being discovered confirms its listing (its
       // children arrive in the same batch).
@@ -1040,6 +1278,8 @@ class AppStore {
       }
     }
 
+    if (visiblePaths && this.currentNode) this.childIds.set(this.currentNode.id, [...visiblePaths]);
+    this.evictCache();
     for (const sized of batch.sized) {
       // SizedInfo.path lets the pump update a node by path; a missing path
       // (pre-#182 backend, or a directory the pump no longer knows) cannot be
@@ -1051,6 +1291,7 @@ class AppStore {
         if (sized.size !== null) node.size = sized.size;
         node.pending = sized.pending;
         node.status = sized.status;
+        node.quality = sized.quality;
       }
     }
 
@@ -1085,31 +1326,32 @@ class AppStore {
   private treeSize(path: string): number | undefined {
     const node = this.nodeByPath.get(path);
     if (!node || !node.isDir || node.pending) return undefined;
-    if (node.status !== 'ok' && node.status !== 'estimated') return undefined;
+    if (node.status !== 'ok') return undefined;
     return node.size;
   }
 
-  /**
-   * Best known total for a directory, combining the scan tree and the shared
-   * size cache. A scan node with size 0 can mean "not measured yet", so it is
-   * not trusted unless the cache confirms 0 from an actual walk.
-   */
+  /** A settled zero is a known value. */
   private knownSize(path: string): number | undefined {
     const tree = this.treeSize(path);
     const cached = this.dirSize(path);
-    if (tree !== undefined && tree > 0) return tree;
+    if (tree !== undefined) return tree;
     if (cached !== null) return cached;
     return undefined;
   }
 
   /** Open a directory without requiring a scan (home when no path is given). */
-  async openExplorer(path?: string) {
+  async openExplorer(path?: string, live = false, force=false) {
+    const seq = ++this.explorerSeq;
+    this.previewSeq++;
     const startPath = path ?? this.currentNode?.path ?? '';
-    this.explorerSelected = null;
-    this.explorerPreview = null;
-    this.explorerAi = { loading: false, error: '', summary: '', items: {} };
-    this.explorerRightLoading = true;
-    this.explorerRight = [];
+    if (startPath) void watchFs(startPath, false).catch(() => undefined);
+    if (!live) {
+      this.explorerSelected = null;
+      this.explorerPreview = null;
+      this.explorerAi = { loading: false, error: '', summary: '', items: {} };
+      this.explorerRightLoading = true;
+      this.explorerRight = [];
+    }
     // The Store fetch may finish before the pending listing response returns;
     // publish the provisional path so the change listener can match it.
     this.explorerPath = startPath;
@@ -1117,41 +1359,71 @@ class AppStore {
     // Stop the spinner after a while even if the backend is slow, but let the
     // request finish and fill the list when it does.
     const spinnerWatchdog = setTimeout(() => {
-      if (this.explorerRightLoading) this.explorerRightLoading = false;
+      if (seq === this.explorerSeq && this.explorerRightLoading) this.explorerRightLoading = false;
     }, 6000);
     let resolved = startPath;
     let entries: DirEntry[] = [];
     let pending = false;
+    let selected: DirEntry | null | undefined;
+    let rejected = false;
+    let summary:import('./ipc').PageSummary|undefined;
+    let cursor:import('./ipc').PageCursor|null=null;
     try {
-      const listing = await listingFor(startPath);
+      const listing = await listingFor(startPath, force, this.explorerSelected?.path);
+      selected = listing.selected;
+      rejected = !!listing.rejected;
+      summary=listing.summary;cursor=listing.cursor??null;
       resolved = listing.path || startPath;
       entries = listing.entries;
       pending = listing.pending;
     } catch (error) {
-      entries = [];
+      if (seq !== this.explorerSeq) return;
+      this.explorerRightLoading = false;
+      this.explorerTotal = null;
+      this.explorerQuality = "partial";
+      this.explorerSelected = null;
+      this.closeFilePreview();
       const message = error instanceof Error ? error.message : String(error);
       this.toastError(tr(message));
+      return;
     } finally {
       clearTimeout(spinnerWatchdog);
     }
+    if (seq !== this.explorerSeq) return;
     // Apply scan-tree totals before the first paint. This is the common case:
     // the folder is already in the scanned tree, so the numbers are instant and
     // no recursive walk is needed.
     for (const entry of entries) {
       if (!entry.isDir) continue;
       const size = this.knownSize(entry.path);
-      // Never replace a larger Store/listing total with a smaller local
-      // projection; the Store may already include a verified recursive size.
-      if (size !== undefined && size > entry.size) {
+      if (size !== undefined && entry.known===false && entry.quality!=='rejected') {
         entry.size = size;
         // Mirror the scan value into the shared cache so a later navigation
         // does not depend on the scan node still being present.
         seedSize(entry.path, size);
       }
     }
+    if (!startPath && resolved) void watchFs(resolved, false).catch(() => undefined);
     this.explorerPath = resolved;
     this.explorerRightPath = resolved;
     this.explorerRight = entries;
+    this.explorerCursor=cursor;
+    const prior = this.explorerSelected;
+    if (prior && (!pending || rejected)) {
+      const row = entries.find(e => e.path === prior.path) ?? selected;
+      if (!rejected && row && !row.isDir && row.path === prior.path &&
+          prior.inode && prior.inode === row.inode) {
+        this.explorerSelected = row;
+        if (this.explorerPreview) void this.openFilePreview(row);
+      } else {
+        this.explorerSelected = null;
+        this.closeFilePreview();
+      }
+    }
+    this.explorerCount=summary?.count??entries.length;
+    this.explorerIndex=new Map(entries.map((e,i)=>[e.path,i]));
+    this.explorerSummary=summary??{count:entries.length,bytes:0,unknown:0,estimated:0,rejected:0};
+    if(!summary)for(const entry of entries)this.includeRow(entry,1);
     // A pending listing is filled by the fetch queue; keep the spinner until
     // `store://folders-changed` arrives (the watchdog still bounds it).
     this.explorerRightLoading = pending;
@@ -1165,7 +1437,7 @@ class AppStore {
           this.pendingRetryTimer = null;
           if (this.explorerPath !== resolved || !this.explorerRightLoading) return;
           this.pendingRetries += 1;
-          void this.openExplorer(resolved);
+          void this.openExplorer(resolved, true);
         }, 300);
       }
     } else {
@@ -1176,31 +1448,26 @@ class AppStore {
       }
     }
 
-    // Prefer the best known total; keep the previous value (instead of
-    // showing "no size") while a fresh measurement is in flight.
-    const knownTotal = this.knownSize(resolved);
-    if (knownTotal !== undefined) seedSize(resolved, knownTotal);
-    const rowTotal = entries
-      .filter((entry) => !entry.special)
-      .reduce((sum, entry) => sum + entry.size, 0);
-    this.explorerTotal = Math.max(knownTotal ?? 0, rowTotal) || null;
-    if (knownTotal === undefined && rowTotal === 0) void this.loadExplorerTotal(resolved);
-
+    this.showSummary();
+    if (rejected) {
+      this.explorerQuality = 'rejected';
+      this.explorerTotal = null;
+    }
+    if(pending){this.explorerQuality='partial';this.explorerTotal=this.knownSize(resolved)??null;}
     this.fillExplorerSizes(resolved, entries, () => {
       if (this.explorerRightPath === resolved) this.explorerRight = [...this.explorerRight];
     });
-    if (entries.every((entry) => !entry.isDir || entry.size > 0) && rowTotal > 0) {
-      this.explorerTotal = rowTotal;
-    }
+
   }
 
   /** Scan the selected directory itself for its recursive total. */
   private async loadExplorerTotal(path: string) {
+    const seq = this.explorerSeq;
     try {
       const sizes = await cachedSizes([path]);
-      if (this.explorerPath === path) {
+      if (seq === this.explorerSeq && this.explorerPath === path) {
         const size = sizes.get(path);
-        if (size !== undefined && !this.explorerTotal) {
+        if (size !== undefined && this.explorerTotal === null && this.explorerQuality !== 'rejected') {
           this.explorerTotal = size;
         }
       }
@@ -1225,14 +1492,12 @@ class AppStore {
     return sizes;
   }
 
-  /** Re-read the current directory; `force` also drops cached totals. */
+  /** Explicit refresh reconciles the current directory and its ancestors. */
   async refreshExplorer(force = false) {
     if (!this.explorerPath) return;
-    if (force) {
-      clearSizeCache();
-      clearDirCache();
-    }
-    await this.openExplorer(this.explorerPath);
+    const path=this.explorerPath;
+    if (force) invalidateSizeScope(path);
+    await this.openExplorer(path, true, force);
   }
 
   /** Warm the cache for the first folders, so opening them is instant. */
@@ -1256,17 +1521,24 @@ class AppStore {
   /** Open the preview overlay for one file. */
   async openFilePreview(entry: DirEntry) {
     if (entry.isDir) return;
+    const request = ++this.previewSeq;
+    const epoch = this.scanEpoch;
+    const current = () => request === this.previewSeq && epoch === this.scanEpoch &&
+      this.explorerSelected?.path === entry.path && this.explorerSelected.inode === entry.inode;
     this.explorerSelected = entry;
     this.explorerPreview = { loading: true, error: '', data: null };
     try {
       const data = await filePreview(entry.path);
+      if (!current()) return;
       this.explorerPreview = { loading: false, error: '', data };
     } catch (error) {
+      if (!current()) return;
       this.explorerPreview = { loading: false, error: tr(String(error)), data: null };
     }
   }
 
   closeFilePreview() {
+    this.previewSeq++;
     this.explorerPreview = null;
   }
 
@@ -1319,8 +1591,9 @@ class AppStore {
     entries: DirEntry[],
     _apply: () => void
   ) {
+    const seq = this.explorerSeq;
     const dirs = entries
-      .filter((entry) => entry.isDir && (!entry.sizeVerified || entry.size === 0))
+      .filter((entry) => entry.isDir && !entry.sizeVerified && entry.quality!=='rejected' && entry.quality!=='estimated')
       .map((entry) => entry.path);
     if (dirs.length === 0) {
       this.explorerSizesSettled = true;
@@ -1330,36 +1603,29 @@ class AppStore {
     // The list is already on screen. Ask for all missing child totals in one
     // batch so the backend can run them in parallel instead of issuing one
     // IPC round-trip per row.
+    const versions = new Map(dirs.map(dir => [dir, this.seenPaths.get(dir)]));
     void cachedSizes(dirs)
       .then((sizes) => {
-        if (this.explorerRightPath !== path) return;
+        if (seq !== this.explorerSeq || this.explorerRightPath !== path) return;
         for (const dir of dirs) {
           const size = sizes.get(dir);
           if (size === undefined) continue;
-          const entry = this.explorerRight.find((item) => item.path === dir);
-          if (!entry) continue;
-          entry.size = size;
-          entry.sizeVerified = true;
+          const index=this.explorerIndex.get(dir);
+          if (index === undefined || this.seenPaths.get(dir) !== versions.get(dir)) continue;
+          this.patchEntry(this.explorerRight[index],size,'exact');
         }
-        this.sizeRevision += 1;
-        // Only replace the header with the row sum once every requested
-        // child answered; otherwise a partial sum looks like a count mismatch.
-        if (dirs.every((dir) => sizes.has(dir))) {
-          const total = this.explorerRight
-            .filter((item) => !item.special)
-            .reduce((sum, item) => sum + item.size, 0);
-          if (total > 0) this.explorerTotal = total;
-        }
+        this.sizeRevision++;
       })
       .catch(() => undefined)
       .finally(() => {
-        this.explorerSizesSettled = true;
+        if (seq === this.explorerSeq) this.explorerSizesSettled = true;
       });
   }
 
   private async refreshCurrentFiles() {
     const node = this.currentNode;
     if (!node) return;
+    const seq = ++this.filesSeq;
     let entries: WireNode[];
     try {
       entries = await listDirFiles(node.path);
@@ -1367,7 +1633,7 @@ class AppStore {
       return;
     }
     // A navigation may have happened before the reply landed.
-    if (this.currentNodePath !== node.path) return;
+    if (seq !== this.filesSeq || this.currentNodePath !== node.path) return;
     this.currentFiles = entries.filter((entry) => !entry.isDir);
     // Marked state derives from findings (see insightFor), so the re-fetched
     // copies need no annotation and can never strip an existing mark.
@@ -1385,6 +1651,7 @@ class AppStore {
    * The panel opens pointed at the requested path, then the engine re-walks.
    */
   async grantPermission(req: PermissionRequest) {
+    const epoch = this.scanEpoch;
     let picked: string | null;
     try {
       picked = await pickDirectory(req.path);
@@ -1393,7 +1660,7 @@ class AppStore {
       return;
     }
     // Panel cancelled: stay parked.
-    if (!picked) return;
+    if (!picked || epoch !== this.scanEpoch) return;
 
     if (!pathIsWithin(req.path, picked)) {
       this.toastError(t('permission.mismatch'));
@@ -1403,7 +1670,8 @@ class AppStore {
     // One decision carrying the selected folder; the engine re-walks every
     // parked directory the grant covers. Cards under it disappear locally.
     try {
-      await resolvePermission(req.id, true, picked);
+      await resolvePermission(req.id, true, picked, epoch);
+      if (epoch !== this.scanEpoch) return;
     } catch (error) {
       this.toastError(t('toast.settingsFailed', [String(error)]));
       return;
@@ -1417,8 +1685,10 @@ class AppStore {
 
   /** Explicitly mark the unresolved directory denied. */
   async skipPermission(req: PermissionRequest) {
+    const epoch = this.scanEpoch;
     try {
-      await resolvePermission(req.id, false);
+      await resolvePermission(req.id, false, undefined, epoch);
+      if (epoch !== this.scanEpoch) return;
     } catch (error) {
       this.toastError(t('toast.settingsFailed', [String(error)]));
       return;
@@ -1429,10 +1699,12 @@ class AppStore {
   /** Deny every grantable (TCC) directory in one action. Read-only system
    *  entries are not actionable and stay listed. */
   async skipAllPermissions() {
+    const epoch = this.scanEpoch;
     const targets = this.permissionRequests.filter((req) => req.tcc);
     for (const req of targets) {
       try {
-        await resolvePermission(req.id, false);
+        await resolvePermission(req.id, false, undefined, epoch);
+        if (epoch !== this.scanEpoch) return;
         this.removePermissionRequest(req.id);
       } catch (error) {
         this.toastError(t('toast.settingsFailed', [String(error)]));
@@ -1453,6 +1725,10 @@ class AppStore {
     if (event.epoch !== this.scanEpoch) return;
 
     this.scanning = false;
+    if(event.failed){
+      this.stale=true;
+      this.toastError(event.snapshotError??t('toast.scanStartFailed',['SQLite']));
+    }
     if (event.cancelled) {
       // The current scope has no complete result; selecting it again must
       // rescan rather than hit the redundant-scope early return.
@@ -1462,17 +1738,8 @@ class AppStore {
     this.rescanRequested = false;
     if (this.analysedScan) return;
     this.analysedScan = true;
-    // Post-scan self-heal (item 141, fix B): a journal-resumed scan can leave
-    // exact parent totals that under-count their children. The pump applies
-    // each directory's size as it closes, so no entries are pushed back here;
-    // the empty call only triggers the backend's recompute pass once the pump
-    // has fully drained. Best-effort: a failure skips the heal, not the
-    // analysis.
-    try {
-      await scanIndexIngest([]);
-    } catch {
-      // The heal is a repair pass; analysis still runs without it.
-    }
+    if (this.currentNodePath) void this.loadChildren(this.currentNodePath, true);
+    if (this.explorerPath) void this.openExplorer(this.explorerPath, true);
     await this.runAnalysis();
   }
 
@@ -1485,6 +1752,7 @@ class AppStore {
     // Refresh from an older scan that is no longer displayed.
     if (event.epoch !== this.scanEpoch) return;
     this.rebuildCurrentEntries();
+    if (this.explorerPath) void this.openExplorer(this.explorerPath, true);
     await this.runAnalysis();
   }
 
@@ -1495,8 +1763,8 @@ class AppStore {
     await this.runAnalysis();
     if (this.scheduledAutoExecute) {
       // The scheduled pass may have deleted items while we were not looking.
-      clearSizeCache();
-      clearDirCache();
+      resetListings();
+      await clearSizeCache();
     }
   }
 
@@ -1514,14 +1782,19 @@ class AppStore {
    * scan can call this and every view updates.
    */
   async runAnalysis(quiet = false) {
+    if (this.analysisStale) return;
     if (this.analysisRun) return this.analysisRun;
+    const generation = this.generation;
     this.analysisRun = (async () => {
       try {
         const summary = await analyzeCurrent();
+        if (generation !== this.generation || this.analysisStale) return;
         this.findings = summary.findings;
         this.environment = null;
         void this.loadEnvironment();
-        this.routineSuggestions = await routineSuggestions();
+        const suggestions = await routineSuggestions();
+        if (generation !== this.generation || this.analysisStale) return;
+        this.routineSuggestions = suggestions;
 
         const next = new Set(this.selectedIds);
         for (const finding of summary.findings) {
@@ -1539,7 +1812,7 @@ class AppStore {
           this.toastError(t('toast.analyzeFailed', [tr(String(error))]));
         }
       } finally {
-        this.analysisRun = null;
+        if (generation === this.generation) this.analysisRun = null;
       }
     })();
     return this.analysisRun;

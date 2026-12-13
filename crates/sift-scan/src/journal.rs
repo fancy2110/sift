@@ -1,9 +1,8 @@
 //! Resume journal contract.
 //!
-//! A scan can be interrupted. The journal makes the next scan a *resume*: it
-//! persists each directory when it is discovered and again when its subtree
-//! closes, so already-walked subtrees load as closed aggregates and only the
-//! unfinished frontier is walked. Totals stay exact; nothing is double counted.
+//! A scan can be interrupted. Its persisted records are diagnostic until
+//! a journal can verify the root identity and a gap-free change cursor.
+//! The current SQLite implementation always restarts from an empty session.
 //!
 //! This module is only the contract. `sift-scan` cannot depend on the SQLite
 //! implementation (dependency direction), so the coordinator talks to
@@ -40,6 +39,8 @@ pub struct ClosedDir {
     pub logical: u64,
     pub physical: u64,
     pub files: u32,
+    /// Diagnostic maximum mtime. This cannot establish event continuity.
+    pub child_max_mtime_ms: i64,
 }
 
 /// A directory restored from a previous, interrupted scan.
@@ -51,6 +52,9 @@ pub struct RestoredDir {
     pub logical: u64,
     pub physical: u64,
     pub files: u32,
+    /// Child-mtime watermark the previous session recorded when it closed
+    /// this directory; a resume re-validates against it (see [`ClosedDir`]).
+    pub child_max_mtime_ms: i64,
 }
 
 /// State restored for one scan root.
@@ -77,6 +81,13 @@ impl RestoredScan {
 /// block the scan hot path. The default [`NullJournal`] records nothing, which
 /// restores the original start-from-scratch behavior.
 pub trait ScanJournal: Send + Sync {
+    /// Only return rows when both the root identity and an uninterrupted
+    /// event stream from checkpoint to scan start have been verified.
+    /// SQLite has no such cursor yet, so it always takes the clean path.
+    fn restore_contiguous(&self, _root: &str, _dev: u64, _ino: u64) -> Option<RestoredScan> {
+        None
+    }
+
     /// Record the scan root and start a new resumable session.
     fn begin(&self, root: &DiscoveredDir);
 
@@ -100,7 +111,6 @@ pub trait ScanJournal: Send + Sync {
     /// Forget state for `root` after a clean completion.
     fn complete(&self, root: &str);
 }
-
 
 impl DiscoveredDir {
     /// Build a discovered-directory record.
@@ -139,10 +149,16 @@ impl ClosedDir {
             logical,
             physical,
             files,
+            child_max_mtime_ms: 0,
         }
     }
-}
 
+    /// Record the latest direct-child mtime watermark for resume validation.
+    pub const fn with_child_max_mtime(mut self, child_max_mtime_ms: i64) -> Self {
+        self.child_max_mtime_ms = child_max_mtime_ms;
+        self
+    }
+}
 
 impl RestoredDir {
     pub fn new(
@@ -152,7 +168,21 @@ impl RestoredDir {
         physical: u64,
         files: u32,
     ) -> Self {
-        Self { discovered, closed, logical, physical, files }
+        Self {
+            discovered,
+            closed,
+            logical,
+            physical,
+            files,
+            child_max_mtime_ms: 0,
+        }
+    }
+
+    /// Record the direct-child mtime watermark a previous session verified
+    /// against when it closed this directory.
+    pub const fn with_child_max_mtime(mut self, child_max_mtime_ms: i64) -> Self {
+        self.child_max_mtime_ms = child_max_mtime_ms;
+        self
     }
 }
 

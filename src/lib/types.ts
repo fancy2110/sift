@@ -1,6 +1,7 @@
 export type Risk = 'safe' | 'review' | 'keep';
 
 /** Measurement state of a directory node. */
+export type SizeQuality = 'exact' | 'partial' | 'estimated' | 'rejected';
 export type NodeStatus = 'ok' | 'estimated' | 'denied' | 'awaiting';
 
 /**
@@ -18,6 +19,7 @@ export interface Node {
   /** Directory whose subtree scan hasn't finished. */
   pending: boolean;
   status: NodeStatus;
+  quality?: SizeQuality;
 }
 
 /**

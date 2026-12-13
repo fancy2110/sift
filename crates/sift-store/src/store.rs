@@ -910,6 +910,7 @@ mod tests {
                 "/snap",
                 "/snap",
                 vec![crate::FolderEntry {
+                    inode: 0,
                     name: "child".into(),
                     path: "/snap/child".into(),
                     is_dir: true,

@@ -29,7 +29,7 @@ const RECLAIM_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 /// older database opened by a newer binary migrates forward; a newer database
 /// (version above this constant) is refused so an old binary can never run
 /// against columns it does not understand.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// A durable, SQLite-backed scan journal. Cheap to clone (state is shared).
 pub struct SqliteScanJournal {
@@ -47,9 +47,18 @@ struct WriterStats {
 
 enum WriterMsg {
     Begin(DiscoveredDir),
-    Discovered { root: String, dirs: Vec<DiscoveredDir> },
-    Closed { root: String, updates: Vec<ClosedDir> },
-    Load { root: String, reply: Sender<RestoredScan> },
+    Discovered {
+        root: String,
+        dirs: Vec<DiscoveredDir>,
+    },
+    Closed {
+        root: String,
+        updates: Vec<ClosedDir>,
+    },
+    Load {
+        root: String,
+        reply: Sender<RestoredScan>,
+    },
     PruneOpen(String),
     Complete(String),
     Shutdown,
@@ -154,17 +163,23 @@ fn apply_batch(conn: &rusqlite::Connection, msgs: Vec<WriterMsg>, stats: &Writer
             }
             WriterMsg::Closed { root, updates } => {
                 for c in &updates {
-                    if let Err(err) = tx.execute(
-                        "UPDATE dirs SET closed=1, logical=?3, physical=?4, files=?5\n\
+                    if let Err(err) = tx
+                        .prepare_cached(
+                            "UPDATE dirs SET closed=1, logical=?3, physical=?4, files=?5,\
+                         child_max_mtime_ms=?6\n\
                          WHERE root=?1 AND key=?2",
-                        rusqlite::params![
-                            root,
-                            c.key,
-                            c.logical as i64,
-                            c.physical as i64,
-                            c.files as i64
-                        ],
-                    ) {
+                        )
+                        .and_then(|mut stmt| {
+                            stmt.execute(rusqlite::params![
+                                root,
+                                c.key,
+                                c.logical as i64,
+                                c.physical as i64,
+                                c.files as i64,
+                                c.child_max_mtime_ms as i64
+                            ])
+                        })
+                    {
                         record_write_error(stats, "closed", err);
                     }
                 }
@@ -338,8 +353,20 @@ fn migrate_schema(conn: &mut rusqlite::Connection, version: i64) -> rusqlite::Re
         current = 1;
     }
 
-    // Future migrations follow the same shape:
-    //   if current < 2 { ...; PRAGMA user_version=2; ...; current = 2; }
+    // Version 2: per-closed-directory child-mtime watermark for resume
+    // validation. A directory mtime cannot detect in-place file edits, so
+    // closed subtrees record the latest mtime among their direct children;
+    // a resume that finds a changed child re-validates the subtree instead of
+    // trusting a stale aggregate.
+    if current < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE dirs ADD COLUMN child_max_mtime_ms INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        tx.execute_batch("PRAGMA user_version=2;")?;
+        tx.commit()?;
+        current = 2;
+    }
 
     debug_assert_eq!(current, SCHEMA_VERSION);
     // Durability settings are cheap to re-assert on an already-migrated DB.
@@ -395,7 +422,8 @@ fn load_scan(conn: &rusqlite::Connection, root: &str) -> rusqlite::Result<Restor
 
     let mut stmt = conn.prepare(
         "SELECT key, parent_key, name, path, depth, mtime_ms, dev, ino,\n\
-         is_symlink, deletable, closed, logical, physical, files\n\
+         is_symlink, deletable, closed, logical, physical, files,\
+         child_max_mtime_ms\n\
          FROM dirs WHERE root=?1 ORDER BY depth ASC, rowid ASC",
     )?;
     let rows = stmt.query_map(rusqlite::params![root], |row| {
@@ -418,7 +446,8 @@ fn load_scan(conn: &rusqlite::Connection, root: &str) -> rusqlite::Result<Restor
             row.get::<_, i64>(11)? as u64,
             row.get::<_, i64>(12)? as u64,
             row.get::<_, i64>(13)? as u32,
-        ))
+        )
+        .with_child_max_mtime(row.get::<_, i64>(14)?))
     })?;
 
     let mut dirs = Vec::new();
@@ -461,7 +490,10 @@ impl ScanJournal for SqliteScanJournal {
         let (reply, rx) = channel();
         if self
             .cmd
-            .send(WriterMsg::Load { root: root.to_string(), reply })
+            .send(WriterMsg::Load {
+                root: root.to_string(),
+                reply,
+            })
             .is_err()
         {
             return RestoredScan::default();
@@ -509,14 +541,17 @@ mod tests {
         let b = dir("B", "R", "b", "/root/b", 1);
         journal.discovered(scan_root, vec![a.clone(), b.clone()]);
         // `a` fully closed; `b` discovered but not closed.
-        journal.closed(
-            scan_root,
-            vec![ClosedDir::new("A".into(), 100, 200, 4)],
-        );
+        journal.closed(scan_root, vec![ClosedDir::new("A".into(), 100, 200, 4)]);
 
         let restored = journal.load(scan_root);
         assert_eq!(restored.dirs.len(), 3, "root, a, b");
-        let by = |k: &str| restored.dirs.iter().find(|d| d.discovered.key == k).unwrap();
+        let by = |k: &str| {
+            restored
+                .dirs
+                .iter()
+                .find(|d| d.discovered.key == k)
+                .unwrap()
+        };
         assert!(by("A").closed);
         assert_eq!(by("A").logical, 100);
         assert!(!by("B").closed, "b stays in the unfinished frontier");
@@ -582,13 +617,12 @@ mod tests {
             // ~25 MiB of rows, then delete them all: the file keeps the pages.
             let payload = "x".repeat(512);
             {
-                let mut tx = conn.transaction().unwrap();
+                let tx = conn.transaction().unwrap();
                 {
-                    let mut stmt = tx
-                        .prepare("INSERT INTO t(x) VALUES (?1)")
-                        .unwrap();
+                    let mut stmt = tx.prepare("INSERT INTO t(x) VALUES (?1)").unwrap();
                     for i in 0..50_000 {
-                        stmt.execute(rusqlite::params![format!("{payload}{i}")]).unwrap();
+                        stmt.execute(rusqlite::params![format!("{payload}{i}")])
+                            .unwrap();
                     }
                 }
                 tx.commit().unwrap();
@@ -596,7 +630,10 @@ mod tests {
             conn.execute_batch("DELETE FROM t; PRAGMA wal_checkpoint(TRUNCATE);")
                 .unwrap();
             let before = std::fs::metadata(&db).unwrap().len();
-            assert!(before > 10 * 1024 * 1024, "fixture must be meaningfully large");
+            assert!(
+                before > 10 * 1024 * 1024,
+                "fixture must be meaningfully large"
+            );
             reclaim_after_complete(&conn, 0);
             let after = std::fs::metadata(&db).unwrap().len();
             assert!(
@@ -619,7 +656,8 @@ mod tests {
                 .unwrap();
             conn.execute("INSERT INTO t(x) VALUES ('a')", []).unwrap();
             // Settle the file: merge the insert's WAL frame before measuring.
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
             let before = std::fs::metadata(&db).unwrap().len();
             // Threshold far above the file size: checkpoint only, no VACUUM.
             reclaim_after_complete(&conn, u64::MAX);

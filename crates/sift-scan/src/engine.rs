@@ -54,11 +54,11 @@ use sift_core::{
     ByteSize, DirCloseStatus, DirectoryEntry, DirectorySummary, Progress, ScanEvent, ScanId,
     ScanOutcome, ScanPolicy, ScanRequest, ScanTree, TreeConfig,
 };
-use sift_platform::dir::{
-    read_with_children, BulkBuffer, ChildFdMap, DirReader, RawEntry, ReadErrorKind,
-};
 #[cfg(unix)]
 use sift_platform::dir::close_raw_fd;
+use sift_platform::dir::{
+    read_chunked, BulkBuffer, ChildFdMap, DirReader, RawEntry, ReadErrorKind,
+};
 
 use crate::priority::{category, JobKind, OrdDir, QueuedDir};
 
@@ -78,18 +78,18 @@ pub fn reset_timing_stats() {
     WORKER_BUSY_NS.store(0, AtomicOrdering::Relaxed);
     COORD_PROCESS_NS.store(0, AtomicOrdering::Relaxed);
 }
-use crate::journal::{
-    ClosedDir, DiscoveredDir, NullJournal, ScanJournal,
-};
+use crate::journal::{ClosedDir, DiscoveredDir, NullJournal, ScanJournal};
 use sift_core::scan::AdoptedNode;
 
 /// How often the coordinator publishes interim progress and size updates.
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-
 /// The engine. Cheap to create and share.
 #[derive(Debug, Clone)]
 pub struct ScanEngine {
+    #[cfg(test)]
+    await_skip: bool,
+    frames: usize,
     workers: usize,
 }
 
@@ -97,7 +97,7 @@ pub struct ScanEngine {
 pub struct ScanHandle {
     pub scan_id: ScanId,
     /// Events from the coordinator, drained by an adapter thread or task.
-    pub events: mpsc::Receiver<ScanEvent>,
+    pub events: EventStream,
     /// The tree as it grows. Lock briefly to read; the coordinator mutates
     /// under the same lock.
     pub tree: Arc<Mutex<ScanTree>>,
@@ -279,9 +279,16 @@ impl ScanHandle {
     pub fn join(&self) -> ScanOutcome {
         // Park on the condvar; a yield-loop here pins a (possibly main)
         // thread at 100% CPU for the minutes a full-volume scan takes.
-        self.completion.wait();
-        // The last event carries the outcome.
         let mut last = ScanOutcome::Failed;
+        while !self.finished.load(AtomicOrdering::Acquire) {
+            if let Ok(ScanEvent::Finished { outcome, .. }) =
+                self.events.recv_timeout(Duration::from_millis(5))
+            {
+                last = outcome;
+                break;
+            }
+        }
+        self.completion.wait();
         while let Ok(event) = self.events.try_recv() {
             if let ScanEvent::Finished { outcome, .. } = event {
                 last = outcome;
@@ -300,6 +307,9 @@ impl Default for ScanEngine {
 impl ScanEngine {
     pub fn new() -> Self {
         Self {
+            #[cfg(test)]
+            await_skip: false,
+            frames: 64,
             workers: sift_platform::recommended_scan_workers(),
         }
     }
@@ -307,6 +317,9 @@ impl ScanEngine {
     /// An engine pinned to `workers` threads, for tests and constrained boxes.
     pub fn with_workers(workers: usize) -> Self {
         Self {
+            #[cfg(test)]
+            await_skip: false,
+            frames: 64,
             workers: workers.clamp(1, 64),
         }
     }
@@ -319,7 +332,7 @@ impl ScanEngine {
 
     /// Start scanning with an explicit resume journal. With [`NullJournal`]
     /// this is a plain scan; with a durable journal an interrupted scan is
-    /// adopted and resumed.
+    /// reused only after the journal verifies event continuity and identity.
     pub fn scan_with_journal(
         &self,
         request: ScanRequest,
@@ -338,11 +351,24 @@ impl ScanEngine {
         let (root_dev, root_ino) = root_identity(&request.root);
 
         let root_text = request.root.to_string_lossy().to_string();
-        // Discard the incomplete frontier from a previously killed scan before
-        // loading; only fully-closed subtrees are worth restoring.
-        journal.prune_open(&root_text);
-        let restored = journal.load(&root_text);
+        // Neither directory mtimes nor the maximum child mtime prove
+        // continuity (e.g. a rewrite with preserved timestamps). No current
+        // journal has a durable filesystem event cursor. Discard the whole
+        // interrupted session before begin, without even loading its rows.
+        let restored = journal
+            .restore_contiguous(&root_text, root_dev, root_ino)
+            .filter(|scan| {
+                let mut known = HashSet::from([root_key.to_string()]);
+                scan.dirs.iter().all(|row| {
+                    known.contains(&row.discovered.parent_key)
+                        && known.insert(row.discovered.key.clone())
+                })
+            })
+            .unwrap_or_default();
         let adopting = !restored.is_empty();
+        if !adopting {
+            journal.complete(&root_text);
+        }
         let mut tree_inner = ScanTree::new(root_key, &request.root, config);
 
         // Maps a restored node key to its live index, plus the sets that tell
@@ -358,10 +384,13 @@ impl ScanEngine {
             for restored_dir in &restored.dirs {
                 let d = &restored_dir.discovered;
                 let name_string = String::from_utf8_lossy(&d.name).into_owned();
-                let parent_index = adopted_index
-                    .get(&d.parent_key)
-                    .copied()
-                    .unwrap_or(0);
+                // Chain integrity was verified before adoption; a missing
+                // parent here would mean the journal changed under us, and
+                // attaching under the wrong parent (the root) would corrupt
+                // the tree — skip the node instead.
+                let Some(parent_index) = adopted_index.get(&d.parent_key).copied() else {
+                    continue;
+                };
                 let aggregate = ByteSize::new(restored_dir.logical, restored_dir.physical);
                 let node_index = tree_inner.adopt_node(
                     parent_index,
@@ -415,12 +444,8 @@ impl ScanEngine {
                 }
                 seed_dirs += 1;
                 if !adopted_closed.contains(&restored_dir.discovered.parent_key) {
-                    seed_bytes.logical = seed_bytes
-                        .logical
-                        .saturating_add(restored_dir.logical);
-                    seed_bytes.physical = seed_bytes
-                        .physical
-                        .saturating_add(restored_dir.physical);
+                    seed_bytes.logical = seed_bytes.logical.saturating_add(restored_dir.logical);
+                    seed_bytes.physical = seed_bytes.physical.saturating_add(restored_dir.physical);
                     seed_files += restored_dir.files as u64;
                 }
             }
@@ -440,10 +465,9 @@ impl ScanEngine {
         // serializing behind a mutex: a worker blocked in a long size-only
         // subtree walk does not get more jobs while the others stay fed.
         let (dispatch_tx, dispatch_rx) = crossbeam_channel::unbounded::<DirJob>();
-        let (result_tx, result_rx) = mpsc::channel::<DirResult>();
-        let (event_tx, event_rx) = mpsc::channel::<ScanEvent>();
-        let (permission_tx, permission_rx) =
-            crossbeam_channel::unbounded::<PermissionDecision>();
+        let (result_tx, result_rx) = mpsc::sync_channel::<DirResult>(workers);
+        let (event_tx, event_rx) = event_pipe(self.frames);
+        let (permission_tx, permission_rx) = crossbeam_channel::unbounded::<PermissionDecision>();
 
         // Workers: pull jobs, read directories, return raw entries. The MPMC
         // receiver is shared by clone; each worker blocks on it independently.
@@ -458,17 +482,17 @@ impl ScanEngine {
                     promote_thread_qos();
                     let mut buffer = BulkBuffer::new();
                     loop {
-                    let Ok(job) = dispatch_rx.recv() else { break };
-                    if cancel.load(AtomicOrdering::SeqCst) {
-                        break;
-                    }
-                    let busy_start = Instant::now();
-                    let result = read_job(job, want_physical, &cancel, &mut buffer);
-                    let busy = busy_start.elapsed().as_nanos() as u64;
-                    WORKER_BUSY_NS.fetch_add(busy, AtomicOrdering::Relaxed);
-                    if result_tx.send(result).is_err() {
-                        break;
-                    }
+                        let Ok(job) = dispatch_rx.recv() else { break };
+                        if cancel.load(AtomicOrdering::SeqCst) {
+                            break;
+                        }
+                        let busy_start = Instant::now();
+                        let result = read_job(job, want_physical, &cancel, &mut buffer, &result_tx);
+                        let busy = busy_start.elapsed().as_nanos() as u64;
+                        WORKER_BUSY_NS.fetch_add(busy, AtomicOrdering::Relaxed);
+                        if result_tx.send(result).is_err() {
+                            break;
+                        }
                     }
                 })?;
         }
@@ -483,11 +507,15 @@ impl ScanEngine {
         let finished_co = Arc::clone(&finished);
         let completion_co = Arc::clone(&completion);
         let stop_co = Arc::clone(&stop);
+        #[cfg(test)]
+        let await_skip = self.await_skip;
         std::thread::Builder::new()
             .name("sift-coordinator".into())
             .spawn(move || {
                 promote_thread_qos();
                 run_coordinator(CoordinatorInputs {
+                    #[cfg(test)]
+                    await_skip,
                     scan_id: request.id,
                     workers,
                     root_key,
@@ -536,6 +564,8 @@ impl ScanEngine {
 }
 
 struct CoordinatorInputs {
+    #[cfg(test)]
+    await_skip: bool,
     scan_id: ScanId,
     workers: usize,
     root_key: NodeKey,
@@ -562,7 +592,7 @@ struct CoordinatorInputs {
     focus_generation: Arc<AtomicU64>,
     dispatch_tx: crossbeam_channel::Sender<DirJob>,
     result_rx: mpsc::Receiver<DirResult>,
-    event_tx: mpsc::Sender<ScanEvent>,
+    event_tx: EventSink,
     permission_rx: crossbeam_channel::Receiver<PermissionDecision>,
     stop: Arc<AtomicBool>,
     /// Set once the main walk finishes and `Finished` is published, even while
@@ -573,6 +603,8 @@ struct CoordinatorInputs {
 }
 
 struct CoordinatorState {
+    streaming: HashSet<u32>,
+    cancel_signal: Arc<AtomicBool>,
     queue: BinaryHeap<OrdDir>,
     /// Subdirectories of a tracked dir that are enqueued but not yet closed.
     pending_children: HashMap<u32, u32>,
@@ -621,7 +653,7 @@ struct CoordinatorState {
     focus_processed: bool,
     cancelled: bool,
     paused: bool,
-    event_tx: mpsc::Sender<ScanEvent>,
+    event_tx: EventSink,
     scan_id: ScanId,
     /// Device of the scan root; subdirectories on another device are skipped.
     root_dev: u64,
@@ -629,6 +661,11 @@ struct CoordinatorState {
     /// encountered through a firmlink and again through its mount point is
     /// walked only once.
     visited_dirs: HashSet<(u64, u64)>,
+    /// Per-directory latest direct-child mtime, computed when the directory is
+    /// listed and persisted with the close record so a future resume can
+    /// verify change continuity (a directory mtime cannot detect in-place
+    /// file edits). Keyed by node index; removed when the directory closes.
+    child_max_mtime: HashMap<u32, i64>,
     /// Durable resume journal.
     journal: Arc<dyn ScanJournal>,
     /// Absolute scan root text, used as the journal partition key.
@@ -673,6 +710,8 @@ struct AwaitingDir {
 
 fn run_coordinator(inputs: CoordinatorInputs) {
     let CoordinatorInputs {
+        #[cfg(test)]
+        await_skip,
         scan_id,
         workers,
         root_key,
@@ -726,11 +765,14 @@ fn run_coordinator(inputs: CoordinatorInputs) {
         .unwrap_or_else(|| focus_path.clone());
 
     let mut state = CoordinatorState {
+        streaming: HashSet::new(),
+        cancel_signal: cancel.clone(),
         queue: BinaryHeap::new(),
         pending_children: HashMap::new(),
         size_only_pending: HashMap::new(),
         unrecorded: HashMap::new(),
         dirty: HashSet::new(),
+        child_max_mtime: HashMap::new(),
         progress: {
             let mut progress = Progress::default();
             progress.bytes = seed_bytes;
@@ -765,10 +807,7 @@ fn run_coordinator(inputs: CoordinatorInputs) {
         },
         journal,
         root_text: root_text.clone(),
-        adopted_set: adopted_nodes
-            .iter()
-            .map(|node| node.key.clone())
-            .collect(),
+        adopted_set: adopted_nodes.iter().map(|node| node.key.clone()).collect(),
         adopted_closed,
         adopted_index,
         awaiting: HashMap::new(),
@@ -791,8 +830,7 @@ fn run_coordinator(inputs: CoordinatorInputs) {
         let final_bytes = state.progress.bytes;
         let final_files = state.progress.files;
         let final_dirs = state.progress.dirs;
-        let open_frontier =
-            total - adopted_nodes.iter().filter(|node| node.closed).count();
+        let open_frontier = total - adopted_nodes.iter().filter(|node| node.closed).count();
         let restored_peak = if final_dirs + open_frontier as u64 > 0 {
             final_dirs as f64 / (final_dirs + open_frontier as u64) as f64
         } else {
@@ -801,14 +839,13 @@ fn run_coordinator(inputs: CoordinatorInputs) {
         state.progress.bytes = ByteSize::ZERO;
         state.progress.files = 0;
         state.progress.dirs = 0;
-        const ADOPT_CHUNK: usize = 2_000;
+        const ADOPT_CHUNK: usize = 256;
         for (i, chunk) in adopted_nodes.chunks(ADOPT_CHUNK).enumerate() {
-            let _ = state.event_tx.send(ScanEvent::NodesAdopted {
+            state.event_tx.send(ScanEvent::NodesAdopted {
                 scan: state.scan_id,
                 nodes: chunk.to_vec(),
             });
-            let fraction =
-                ((i + 1) * ADOPT_CHUNK).min(total) as f64 / total as f64;
+            let fraction = ((i + 1) * ADOPT_CHUNK).min(total) as f64 / total as f64;
             state.progress.bytes = ByteSize::new(
                 (final_bytes.logical as f64 * fraction) as u64,
                 (final_bytes.physical as f64 * fraction) as u64,
@@ -817,10 +854,11 @@ fn run_coordinator(inputs: CoordinatorInputs) {
             state.progress.dirs = (final_dirs as f64 * fraction) as u64;
             state.progress.elapsed_secs = state.started.elapsed().as_secs_f64();
             state.progress.coverage = restored_peak * fraction;
-            let _ = state.event_tx.send(ScanEvent::Progress {
+            state.event_tx.send(ScanEvent::Progress {
                 scan: state.scan_id,
                 progress: state.progress,
             });
+            state.event_tx.drain(&cancel, &state.stop);
         }
         // Exact seed state for the main walk; hold the peak so the percent
         // cannot dip backwards between restoration and the first flush.
@@ -880,6 +918,16 @@ fn run_coordinator(inputs: CoordinatorInputs) {
         workers,
     );
 
+    // Test-only completion fence. No timing assumption about whether the
+    // main walk finishes before the decision traverses the control channel.
+    #[cfg(test)]
+    if await_skip && !state.awaiting.is_empty() {
+        let decision = state
+            .permission_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("skip decision");
+        apply_permission_decision(&mut state, &tree, decision);
+    }
     // Fold unrecorded totals so even a cancelled scan adds up.
     {
         let mut tree_guard = tree.lock().unwrap();
@@ -897,7 +945,7 @@ fn run_coordinator(inputs: CoordinatorInputs) {
     let final_progress = state.progress;
     let _ = (root_key,);
 
-    let _ = state.event_tx.send(ScanEvent::Finished {
+    state.event_tx.send(ScanEvent::Finished {
         scan: scan_id,
         outcome,
         progress: final_progress,
@@ -906,6 +954,7 @@ fn run_coordinator(inputs: CoordinatorInputs) {
     // return and the UI may present results.
     finished.store(true, AtomicOrdering::SeqCst);
     completion.mark();
+    state.event_tx.drain(&cancel, &state.stop);
 
     // Linger for post-completion authorization grants. Unauthorized dirs were
     // settled at zero during the walk; a grant now starts a small refresh walk,
@@ -959,6 +1008,7 @@ fn coordinator_loop(
 ) -> ScanOutcome {
     let mut outcome = ScanOutcome::Completed;
     'outer: loop {
+        state.event_tx.drain(cancel, &state.stop);
         // Re-prioritise if the focus moved.
         let generation = focus_generation.load(AtomicOrdering::SeqCst);
         if generation != state.focus_seen_generation {
@@ -993,12 +1043,17 @@ fn coordinator_loop(
         let dispatch_limit = if state.paused {
             0
         } else if state.focus_processed {
-            workers
+            // Keep a second job ready while a result is being aggregated.
+            // This remains bounded by the worker pool and only starts after
+            // the requested focus has been served.
+            workers * 2
         } else {
             1
         };
         while state.in_flight < dispatch_limit {
-            let Some(mut job) = state.queue.pop() else { break };
+            let Some(mut job) = state.queue.pop() else {
+                break;
+            };
             let dispatch = match job.queued.kind {
                 JobKind::Tracked => {
                     let preopened = job.preopened.take();
@@ -1096,7 +1151,12 @@ fn coordinator_loop(
                 }
             }
         };
-        state.in_flight -= 1;
+        if !matches!(
+            result,
+            DirResult::Tracked { more: true, .. } | DirResult::Link { .. }
+        ) {
+            state.in_flight -= 1;
+        }
 
         let process_start = Instant::now();
         process_result(state, tree, result);
@@ -1112,29 +1172,53 @@ fn coordinator_loop(
     }
 
     flush_progress(state, tree);
+    state.event_tx.drain(cancel, &state.stop);
     outcome
 }
 
 fn process_result(state: &mut CoordinatorState, tree: &Arc<Mutex<ScanTree>>, result: DirResult) {
     match result {
+        DirResult::Link { parent, id, size } => {
+            if tree.lock().unwrap().record_file(parent, size, Some(id)) {
+                state.progress.files += 1;
+                state.progress.bytes += size;
+            } else {
+                state.progress.hardlinks_skipped += 1;
+            }
+        }
         DirResult::Tracked {
+            more,
             index,
             writable,
             entries,
             child_fds,
         } => {
+            if !more && state.streaming.remove(&index) {
+                if let Some(n) = state.pending_children.get_mut(&index) {
+                    *n -= 1;
+                }
+            }
             match entries {
-                Ok(entries) => {
+                Ok(mut entries) => {
                     let mut tree_guard = tree.lock().unwrap();
+                    // A sentinel prevents already dispatched children from
+                    // closing a parent while the worker reads its next page.
+                    if more && state.streaming.insert(index) {
+                        *state.pending_children.entry(index).or_default() += 1;
+                    }
                     process_dir_entries(
                         state,
                         &mut tree_guard,
                         index,
                         writable,
-                        &entries,
+                        &mut entries,
                         child_fds,
+                        more,
                     );
                     drop(tree_guard);
+                    if more {
+                        return;
+                    }
                     // A directory is one readdir work unit and is "done" the
                     // moment its listing is in hand — not when its whole
                     // subtree has closed (BFS makes that much later).
@@ -1145,8 +1229,7 @@ fn process_result(state: &mut CoordinatorState, tree: &Arc<Mutex<ScanTree>>, res
                 // and do not touch pending_children, so its parent stays open.
                 // TCC denials can be granted via an open panel; POSIX denials
                 // are presented the same way but marked as needing an admin.
-                Err(kind @ (ReadErrorKind::PermissionTcc
-                | ReadErrorKind::PermissionPosix)) => {
+                Err(kind @ (ReadErrorKind::PermissionTcc | ReadErrorKind::PermissionPosix)) => {
                     park_for_permission(
                         state,
                         tree,
@@ -1256,7 +1339,7 @@ fn park_for_permission(
     );
     state.progress.awaiting += 1;
 
-    let _ = state.event_tx.send(ScanEvent::PermissionRequested {
+    state.event_tx.send(ScanEvent::PermissionRequested {
         scan: state.scan_id,
         key,
         path,
@@ -1279,8 +1362,7 @@ pub const SKIP_ALL_KEY: &str = "*";
 /// flips their flags and publishes terminal `Denied` closes; nothing cascades
 /// again.
 fn skip_all_parked(state: &mut CoordinatorState, tree: &Arc<Mutex<ScanTree>>) {
-    let all: Vec<AwaitingDir> =
-        state.awaiting.drain().map(|(_, dir)| dir).collect();
+    let all: Vec<AwaitingDir> = state.awaiting.drain().map(|(_, dir)| dir).collect();
     let count = all.len();
     state.progress.awaiting = 0;
     if count == 0 {
@@ -1296,14 +1378,14 @@ fn skip_all_parked(state: &mut CoordinatorState, tree: &Arc<Mutex<ScanTree>>) {
         } else {
             continue;
         };
-        let _ = state.event_tx.send(ScanEvent::DirectoryClosed {
+        state.event_tx.send(ScanEvent::DirectoryClosed {
             scan: state.scan_id,
             key,
             status: DirCloseStatus::Denied,
         });
     }
     drop(tree_guard);
-    let _ = state.event_tx.send(ScanEvent::Warning {
+    state.event_tx.send(ScanEvent::Warning {
         scan: state.scan_id,
         message: format!("已批量跳过 {count} 个未授权目录"),
     });
@@ -1351,8 +1433,7 @@ fn apply_permission_decision(
             state.awaiting.remove(&key);
             state.progress.awaiting = state.progress.awaiting.saturating_sub(1);
         }
-        let root_path = tree_guard
-            .path(root_index);
+        let root_path = tree_guard.path(root_index);
         start_refresh(state, &mut tree_guard, root_index, &root_path);
     } else {
         // Explicit skip. The node was settled at zero when the scan passed it,
@@ -1367,11 +1448,11 @@ fn apply_permission_decision(
         } else {
             return;
         };
-        let _ = state.event_tx.send(ScanEvent::Warning {
+        state.event_tx.send(ScanEvent::Warning {
             scan: state.scan_id,
             message: format!("已跳过未授权目录: {name}"),
         });
-        let _ = state.event_tx.send(ScanEvent::DirectoryClosed {
+        state.event_tx.send(ScanEvent::DirectoryClosed {
             scan: state.scan_id,
             key,
             status: DirCloseStatus::Denied,
@@ -1385,12 +1466,7 @@ fn apply_permission_decision(
 /// released at settle, so no parent slot is re-acquired — the refresh path
 /// patches closed ancestors directly) and registered as a refresh root, so its
 /// eventual close is routed through [`finish_refresh_root`].
-fn start_refresh(
-    state: &mut CoordinatorState,
-    tree: &mut ScanTree,
-    index: u32,
-    path: &str,
-) {
+fn start_refresh(state: &mut CoordinatorState, tree: &mut ScanTree, index: u32, path: &str) {
     if tree.node(index).is_some() {
         // Remove the old subtree totals (zero for an awaiting leaf, nonzero
         // when the user grants an ancestor that contains scanned dirs) from
@@ -1477,8 +1553,9 @@ fn process_dir_entries(
     tree: &mut ScanTree,
     index: u32,
     dir_writable: bool,
-    entries: &[RawEntry],
+    entries: &mut [RawEntry],
     mut child_fds: ChildFdMap,
+    more: bool,
 ) {
     let Some(dir) = tree.node(index) else {
         child_fds.close_remaining();
@@ -1486,32 +1563,65 @@ fn process_dir_entries(
     };
     let dir_key = dir.key;
     let dir_path = tree.path(index);
-    let parent_protected =
-        sift_core::deletable::is_protected_location(Path::new(&dir_path));
+    let parent_protected = sift_core::deletable::is_protected_location(Path::new(&dir_path));
 
     let mut child_dirs = 0u32;
     let mut dir_entries: Vec<DirectoryEntry> = Vec::with_capacity(entries.len());
+    let mut signature = 0u64;
+    let mut owners = Vec::new();
+    let mut max_child_mtime = 0;
     let mut newly_discovered: Vec<DiscoveredDir> = Vec::new();
 
-    for entry in entries {
+    for entry in entries.iter_mut() {
         if entry.name == b"." || entry.name == b".." {
             continue;
         }
         let child_key = dir_key.child(&entry.name, dir_path.ends_with('/'));
-        let name_string = String::from_utf8_lossy(&entry.name).into_owned();
-        let mtime_ms = entry.mtime_ms;
         let policy = sift_core::deletable::classify_child(&dir_path, &entry.name, parent_protected);
+        let name_string =
+            if !entry.is_dir && entry.logical_size < tree.config().file_detail_min_bytes {
+                String::from_utf8(std::mem::take(&mut entry.name))
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+            } else {
+                String::from_utf8_lossy(&entry.name).into_owned()
+            };
+        let mtime_ms = entry.mtime_ms;
+        max_child_mtime = max_child_mtime.max(mtime_ms);
+
         let deletable = policy.is_yes() && dir_writable;
 
         if entry.is_dir && !entry.is_symlink {
+            signature ^= sift_core::scan::entry_signature(
+                &entry.name,
+                true,
+                entry.ino,
+                mtime_ms,
+                0,
+                Some(0),
+                false,
+            );
             // Resume: this child was already restored into the tree.
-            if state.adopted_set.contains(&child_key.to_string()) {
+            if !state.adopted_set.is_empty() && state.adopted_set.contains(&child_key.to_string()) {
                 let key_text = child_key.to_string();
                 if state.adopted_closed.contains(&key_text) {
-                    // Closed subtree: skip it entirely. Its aggregate already
-                    // pre-charged the (open) parent at adoption, and the node is
-                    // already closed, so do not recount or re-enqueue it.
-                    // `dirs`/`discovered_dirs` were seeded for it once at adopt.
+                    // Closed subtree: skip it entirely — its aggregate already
+                    // pre-charged the (open) parent at adoption, and the node
+                    // is already closed, so do not recount or re-enqueue it.
+                    // The restored node still renders in this listing so the
+                    // front end sees the same child set a full scan would.
+                    if let Some(existing_index) = state.adopted_index.get(&key_text).copied() {
+                        let node = tree.node(existing_index);
+                        dir_entries.push(DirectoryEntry::new(
+                            child_key,
+                            name_string,
+                            true,
+                            node.map(|n| n.size).unwrap_or_default(),
+                            node.map(|n| n.mtime_ms).unwrap_or(entry.mtime_ms),
+                            false,
+                            deletable,
+                        ));
+                    }
+                    child_dirs += 1;
                     continue;
                 }
                 // Open adopted subtree: re-walk it at its existing node so its
@@ -1538,6 +1648,17 @@ fn process_dir_entries(
                         preopened,
                     });
                     child_dirs += 1;
+                    // The re-walked child also renders in this listing, pending
+                    // until its own re-walk publishes its subtree.
+                    dir_entries.push(DirectoryEntry::new(
+                        child_key,
+                        name_string,
+                        true,
+                        ByteSize::ZERO,
+                        entry.mtime_ms,
+                        true,
+                        deletable,
+                    ));
                 }
                 continue;
             }
@@ -1556,8 +1677,7 @@ fn process_dir_entries(
             // original walk and would otherwise be skipped as a duplicate.
             if state.refresh_open.contains(&index) {
                 if let Some(existing) = existing_child(state, tree, index, &entry.name) {
-                    let was_awaiting =
-                        tree.node(existing).is_some_and(|node| node.awaiting());
+                    let was_awaiting = tree.node(existing).is_some_and(|node| node.awaiting());
                     if let Some(node) = tree.node_mut(existing) {
                         node.set_awaiting(false);
                         node.set_pending(true);
@@ -1567,8 +1687,7 @@ fn process_dir_entries(
                     }
                     if was_awaiting {
                         state.awaiting.remove(&child_key.to_string());
-                        state.progress.awaiting =
-                            state.progress.awaiting.saturating_sub(1);
+                        state.progress.awaiting = state.progress.awaiting.saturating_sub(1);
                     }
                     state.open_dirs += 1;
                     state.refresh_open.insert(existing);
@@ -1711,7 +1830,19 @@ fn process_dir_entries(
                 None
             };
             let counted = tree.record_file(index, size, file_id);
+            signature ^= sift_core::scan::entry_signature(
+                name_string.as_bytes(),
+                false,
+                entry.ino,
+                mtime_ms,
+                entry.logical_size,
+                counted.then(|| size.contribution(cfg!(unix))),
+                entry.nlink > 1,
+            );
             if counted {
+                if let Some(id) = file_id {
+                    owners.push((dir_entries.len(), id));
+                }
                 state.progress.files += 1;
                 state.progress.bytes += size;
                 // Direct, non-duplicate file in this read directory: feeds the
@@ -1728,11 +1859,12 @@ fn process_dir_entries(
                 child_key,
                 name_string,
                 false,
-                size,
+                if counted { size } else { ByteSize::ZERO },
                 mtime_ms,
                 false,
                 deletable,
             ));
+            dir_entries.last_mut().unwrap().inode = entry.ino;
         }
     }
 
@@ -1740,9 +1872,16 @@ fn process_dir_entries(
         state.journal.discovered(&state.root_text, newly_discovered);
     }
 
+    // Diagnostic only. Never use mtimes as an event cursor.
+    state
+        .child_max_mtime
+        .entry(index)
+        .and_modify(|v| *v = (*v).max(max_child_mtime))
+        .or_insert(max_child_mtime);
+
     // Focus determinism: once the initial focus is listed (or found to be
     // unreachable), the coordinator may open the throttle to full parallelism.
-    if !state.focus_processed {
+    if !more && !state.focus_processed {
         match focus_relation(
             Path::new(&dir_path),
             &state.initial_focus,
@@ -1773,7 +1912,7 @@ fn process_dir_entries(
         close_and_cascade(state, tree, index);
     }
 
-    let summary = {
+    let mut summary = {
         let node = tree.node(index);
         DirectorySummary::new(
             dir_key,
@@ -1784,7 +1923,10 @@ fn process_dir_entries(
             dir_entries,
         )
     };
-    let _ = state.event_tx.send(ScanEvent::DirectoryListed {
+    summary.signature = signature;
+    summary.more = more;
+    summary.link_owners = owners;
+    state.event_tx.send(ScanEvent::DirectoryListed {
         scan: state.scan_id,
         dir: summary,
     });
@@ -1827,14 +1969,17 @@ fn close_and_cascade(state: &mut CoordinatorState, tree: &mut ScanTree, index: u
         // `progress.dirs` already counted this directory when its readdir
         // completed (in the Tracked result handler); closing is bookkeeping,
         // not another work unit.
-        newly_closed.push(ClosedDir::new(
-            key.to_string(),
-            final_size.logical,
-            final_size.physical,
-            final_files,
-        ));
+        newly_closed.push(
+            ClosedDir::new(
+                key.to_string(),
+                final_size.logical,
+                final_size.physical,
+                final_files,
+            )
+            .with_child_max_mtime(state.child_max_mtime.remove(&cursor).unwrap_or(0)),
+        );
 
-        let _ = state.event_tx.send(ScanEvent::DirectoryClosed {
+        state.event_tx.send(ScanEvent::DirectoryClosed {
             scan: state.scan_id,
             key,
             status,
@@ -1903,23 +2048,28 @@ fn finish_refresh_root(state: &mut CoordinatorState, tree: &mut ScanTree, index:
     // work unit. Counting it again would push coverage past its denominator.
     state.dirty.insert(index);
 
-    let _ = state.event_tx.send(ScanEvent::DirectoryClosed {
+    state.event_tx.send(ScanEvent::DirectoryClosed {
         scan: state.scan_id,
         key,
         status: DirCloseStatus::Ok,
     });
     let final_size = tree.node(index).map(|node| node.size).unwrap_or(measured);
-    let _ = state.event_tx.send(ScanEvent::DirectorySized {
+    state.event_tx.send(ScanEvent::DirectorySized {
         scan: state.scan_id,
         key,
         size: final_size,
-        files: tree.node(index).map(|node| node.file_count).unwrap_or(files),
+        files: tree
+            .node(index)
+            .map(|node| node.file_count)
+            .unwrap_or(files),
         pending: false,
         estimated: false,
     });
     for ancestor in changed {
-        let Some(node) = tree.node(ancestor) else { continue };
-        let _ = state.event_tx.send(ScanEvent::DirectorySized {
+        let Some(node) = tree.node(ancestor) else {
+            continue;
+        };
+        state.event_tx.send(ScanEvent::DirectorySized {
             scan: state.scan_id,
             key: node.key,
             size: node.size,
@@ -1929,7 +2079,7 @@ fn finish_refresh_root(state: &mut CoordinatorState, tree: &mut ScanTree, index:
         });
     }
 
-    let _ = state.event_tx.send(ScanEvent::RefreshFinished {
+    state.event_tx.send(ScanEvent::RefreshFinished {
         scan: state.scan_id,
         path,
     });
@@ -1997,13 +2147,19 @@ fn flush_progress(state: &mut CoordinatorState, tree: &Arc<Mutex<ScanTree>>) {
     state.progress.coverage = state.percent_peak;
 
     // Interim size updates for directories whose totals changed.
+    let mut tree_guard = tree_guard;
     let dirty: Vec<u32> = state.dirty.iter().copied().collect();
     state.dirty.clear();
-    for index in dirty {
+    for (i, index) in dirty.into_iter().enumerate() {
+        if i > 0 && i % 1024 == 0 {
+            drop(tree_guard);
+            state.event_tx.drain(&state.cancel_signal, &state.stop);
+            tree_guard = tree.lock().unwrap();
+        }
         let Some(node) = tree_guard.node(index) else {
             continue;
         };
-        let _ = state.event_tx.send(ScanEvent::DirectorySized {
+        state.event_tx.send(ScanEvent::DirectorySized {
             scan: state.scan_id,
             key: node.key,
             size: node.size,
@@ -2015,12 +2171,195 @@ fn flush_progress(state: &mut CoordinatorState, tree: &Arc<Mutex<ScanTree>>) {
     drop(tree_guard);
     let _ = total;
 
-    let _ = state.event_tx.send(ScanEvent::Progress {
+    state.event_tx.send(ScanEvent::Progress {
         scan: state.scan_id,
         progress: state.progress,
     });
 }
 
+// Bounded transport. Charge vector capacities and owned strings, not just
+// enum sizes. A receiver holds at most one extra frame while draining it.
+const FRAME_EVENTS: usize = 256;
+const FRAME_BYTES: usize = 128 * 1024;
+const PIPE_BYTES: usize = 8 * 1024 * 1024;
+#[derive(Default)]
+struct Meter {
+    live: AtomicU64,
+    peak: AtomicU64,
+}
+struct Frame {
+    events: Vec<ScanEvent>,
+    bytes: usize,
+}
+pub struct EventStream {
+    rx: mpsc::Receiver<Frame>,
+    meter: Arc<Meter>,
+    local: std::cell::RefCell<std::vec::IntoIter<ScanEvent>>,
+}
+impl<'a> IntoIterator for &'a EventStream {
+    type Item = ScanEvent;
+    type IntoIter = Box<dyn Iterator<Item = ScanEvent> + 'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+impl EventStream {
+    pub fn peak_bytes(&self) -> u64 {
+        self.meter.peak.load(AtomicOrdering::Relaxed)
+    }
+    fn pop(&self) -> Option<ScanEvent> {
+        self.local.borrow_mut().next()
+    }
+    fn open(&self, frame: Frame) -> ScanEvent {
+        self.meter
+            .live
+            .fetch_sub(frame.bytes as u64, AtomicOrdering::Release);
+        *self.local.borrow_mut() = frame.events.into_iter();
+        self.pop().expect("nonempty event frame")
+    }
+    pub fn recv(&self) -> Result<ScanEvent, mpsc::RecvError> {
+        self.pop()
+            .map_or_else(|| self.rx.recv().map(|f| self.open(f)), Ok)
+    }
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ScanEvent, mpsc::RecvTimeoutError> {
+        self.pop()
+            .map_or_else(|| self.rx.recv_timeout(timeout).map(|f| self.open(f)), Ok)
+    }
+    pub fn try_recv(&self) -> Result<ScanEvent, mpsc::TryRecvError> {
+        self.pop()
+            .map_or_else(|| self.rx.try_recv().map(|f| self.open(f)), Ok)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = ScanEvent> + '_ {
+        std::iter::from_fn(|| self.recv().ok())
+    }
+    pub fn try_iter(&self) -> impl Iterator<Item = ScanEvent> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+}
+
+struct EventSink {
+    tx: mpsc::SyncSender<Frame>,
+    meter: Arc<Meter>,
+    current: Vec<ScanEvent>,
+    heap: usize,
+    queued: Vec<Frame>,
+    first: bool,
+    last: Instant,
+}
+fn event_pipe(frames: usize) -> (EventSink, EventStream) {
+    let (tx, rx) = mpsc::sync_channel(frames);
+    let meter = Arc::new(Meter::default());
+    (
+        EventSink {
+            tx,
+            meter: meter.clone(),
+            current: Vec::new(),
+            heap: 0,
+            queued: Vec::new(),
+            first: true,
+            last: Instant::now(),
+        },
+        EventStream {
+            rx,
+            meter,
+            local: std::cell::RefCell::new(Vec::new().into_iter()),
+        },
+    )
+}
+
+fn event_heap(event: &ScanEvent) -> usize {
+    use std::mem::size_of;
+    match event {
+        ScanEvent::DirectoryListed { dir, .. } => {
+            dir.path.capacity()
+                + dir.entries.capacity() * size_of::<DirectoryEntry>()
+                + dir.entries.iter().map(|e| e.name.capacity()).sum::<usize>()
+                + dir.link_owners.capacity() * size_of::<(usize, FileId)>()
+        }
+        ScanEvent::NodesAdopted { nodes, .. } => {
+            nodes.capacity() * size_of::<AdoptedNode>()
+                + nodes
+                    .iter()
+                    .map(|n| {
+                        n.path.capacity()
+                            + n.name.capacity()
+                            + n.key.capacity()
+                            + n.parent_key.capacity()
+                    })
+                    .sum::<usize>()
+        }
+        ScanEvent::PermissionRequested { path, name, .. } => path.capacity() + name.capacity(),
+        ScanEvent::RefreshFinished { path, .. } => path.capacity(),
+        ScanEvent::Warning { message, .. } => message.capacity(),
+        _ => 0,
+    }
+}
+impl EventSink {
+    fn seal(&mut self) {
+        if self.current.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut self.current);
+        let bytes =
+            std::mem::take(&mut self.heap) + events.capacity() * std::mem::size_of::<ScanEvent>();
+        self.queued.push(Frame { events, bytes });
+        self.last = Instant::now();
+    }
+    fn send(&mut self, event: ScanEvent) {
+        let heap = event_heap(&event);
+        if self.heap + heap > FRAME_BYTES {
+            self.seal();
+        }
+        let immediate = match &event {
+            ScanEvent::DirectoryListed { .. } if self.first => {
+                self.first = false;
+                true
+            }
+            ScanEvent::Progress { .. }
+            | ScanEvent::Finished { .. }
+            | ScanEvent::RefreshFinished { .. }
+            | ScanEvent::PermissionRequested { .. } => true,
+            _ => false,
+        };
+        self.current.push(event);
+        self.heap += heap;
+        if immediate || self.current.len() >= FRAME_EVENTS || self.heap >= FRAME_BYTES {
+            self.seal();
+        }
+    }
+    // Never wait while holding the tree lock. Only one producer reserves
+    // bytes, so a concurrent dequeue can only make more space available.
+    fn drain(&mut self, cancel: &AtomicBool, stop: &AtomicBool) {
+        if !self.current.is_empty() && self.last.elapsed() >= Duration::from_millis(8) {
+            self.seal();
+        }
+        for mut frame in self.queued.drain(..) {
+            let terminal = matches!(frame.events.last(), Some(ScanEvent::Finished { .. }));
+            let bytes = frame.bytes as u64;
+            assert!(bytes <= PIPE_BYTES as u64);
+            loop {
+                if stop.load(AtomicOrdering::Relaxed)
+                    || (!terminal && cancel.load(AtomicOrdering::Relaxed))
+                {
+                    break;
+                }
+                if self.meter.live.load(AtomicOrdering::Acquire) + bytes <= PIPE_BYTES as u64 {
+                    let live = self.meter.live.fetch_add(bytes, AtomicOrdering::AcqRel) + bytes;
+                    match self.tx.try_send(frame) {
+                        Ok(()) => {
+                            self.meter.peak.fetch_max(live, AtomicOrdering::Relaxed);
+                            break;
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => return,
+                        Err(mpsc::TrySendError::Full(f)) => frame = f,
+                    }
+                    self.meter.live.fetch_sub(bytes, AtomicOrdering::Release);
+                }
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+    }
+}
 impl CoordinatorState {
     fn next_seq(&mut self) -> u64 {
         self.seq += 1;
@@ -2041,7 +2380,10 @@ enum DirJob {
         /// Descriptor inherited from the parent's read. `None` opens by path.
         preopened: Option<i32>,
     },
-    SizeOnly { parent: u32, path: PathBuf },
+    SizeOnly {
+        parent: u32,
+        path: PathBuf,
+    },
 }
 
 /// Close an inherited descriptor if a dispatched job is ever dropped
@@ -2061,7 +2403,13 @@ impl Drop for DirJob {
 }
 
 enum DirResult {
+    Link {
+        parent: u32,
+        id: FileId,
+        size: ByteSize,
+    },
     Tracked {
+        more: bool,
         index: u32,
         writable: bool,
         entries: Result<Vec<RawEntry>, ReadErrorKind>,
@@ -2076,11 +2424,15 @@ enum DirResult {
     },
 }
 
+#[cfg(test)]
+static INJECT_TCC: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 fn read_job(
     mut job: DirJob,
     want_physical: bool,
     cancel: &AtomicBool,
     buffer: &mut BulkBuffer,
+    tx: &mpsc::SyncSender<DirResult>,
 ) -> DirResult {
     match &mut job {
         DirJob::Tracked {
@@ -2096,9 +2448,37 @@ fn read_job(
             let writable = *writable;
             let mut preopened = preopened.take();
             let path = std::mem::take(path);
-            let outcome =
-                read_with_children(preopened.take(), &path, want_physical, buffer);
+            let outcome = read_chunked(
+                preopened.take(),
+                &path,
+                want_physical,
+                buffer,
+                8192,
+                |entries| {
+                    !cancel.load(AtomicOrdering::Acquire)
+                        && tx
+                            .send(DirResult::Tracked {
+                                index,
+                                writable,
+                                entries: Ok(entries),
+                                child_fds: ChildFdMap::default(),
+                                more: true,
+                            })
+                            .is_ok()
+                },
+            );
+            #[cfg(test)]
+            let outcome = {
+                let mut result = outcome;
+                let mut fault = INJECT_TCC.lock().unwrap();
+                if fault.as_deref() == Some(&path) {
+                    result.entries = Err(ReadErrorKind::PermissionTcc);
+                    *fault = None;
+                }
+                result
+            };
             DirResult::Tracked {
+                more: false,
                 index,
                 writable,
                 entries: outcome.entries,
@@ -2108,7 +2488,12 @@ fn read_job(
         DirJob::SizeOnly { parent, path } => {
             let parent = *parent;
             let path = std::mem::take(path);
-            let (size, files) = size_only_walk(&path, want_physical, cancel, buffer);
+            // All size-only branches and tracked jobs must claim an inode in
+            // the same scan tree. Link claims precede the terminal Sized.
+            let (size, files) = walk_untracked(&path, want_physical, cancel, buffer, |id, size| {
+                let _ = tx.send(DirResult::Link { parent, id, size });
+                false
+            });
             DirResult::Sized {
                 parent,
                 size,
@@ -2126,41 +2511,66 @@ fn read_job(
 /// the cancel flag is polled before each directory and periodically inside a
 /// large flat one. On cancel the partial totals are returned; the coordinator
 /// discards results after it observes cancellation.
+#[cfg(test)]
 fn size_only_walk(
     path: &Path,
     want_physical: bool,
     cancel: &AtomicBool,
     buffer: &mut BulkBuffer,
 ) -> (ByteSize, u32) {
+    let mut seen_links = HashSet::new();
+    walk_untracked(path, want_physical, cancel, buffer, |id, _| {
+        seen_links.insert(id)
+    })
+}
+fn walk_untracked(
+    path: &Path,
+    want_physical: bool,
+    cancel: &AtomicBool,
+    buffer: &mut BulkBuffer,
+    mut charge: impl FnMut(FileId, ByteSize) -> bool,
+) -> (ByteSize, u32) {
     let mut total = ByteSize::ZERO;
     let mut files = 0u32;
-    let mut seen_links: HashSet<FileId> = HashSet::new();
+    #[cfg(unix)]
+    let dev = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .map(|m| m.dev())
+            .unwrap_or(0)
+    };
+    #[cfg(not(unix))]
+    let dev = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if cancel.load(AtomicOrdering::SeqCst) {
             break;
         }
-        let Ok(entries) = DirReader::read_reusing(&dir, want_physical, buffer) else {
-            continue;
-        };
-        for (seen, entry) in entries.iter().enumerate() {
-            if seen % CANCEL_CHECK_EVERY == 0 && cancel.load(AtomicOrdering::SeqCst) {
-                // Partial totals are dropped by a cancelled coordinator.
-                return (total, files);
-            }
-            if entry.is_dir && !entry.is_symlink {
-                stack.push(join_path(&dir, &entry.name));
-            } else if entry.is_file {
-                if entry.nlink > 1 {
-                    if let Some(id) = entry.file_id() {
-                        if !seen_links.insert(id) {
-                            continue;
-                        }
-                    }
+        let mut fold = |entries: Vec<RawEntry>| {
+            for (seen, entry) in entries.into_iter().enumerate() {
+                if seen % CANCEL_CHECK_EVERY == 0 && cancel.load(AtomicOrdering::Acquire) {
+                    return false;
                 }
-                total += entry.size();
-                files += 1;
+                if dev != 0 && entry.dev != 0 && entry.dev != dev {
+                    continue;
+                }
+                if entry.is_dir && !entry.is_symlink {
+                    stack.push(join_path(&dir, &entry.name));
+                } else {
+                    if entry.nlink > 1
+                        && entry.file_id().is_some_and(|id| !charge(id, entry.size()))
+                    {
+                        continue;
+                    }
+                    total += entry.size();
+                    files += 1;
+                }
             }
+            true
+        };
+        let result = read_chunked(None, &dir, want_physical, buffer, 8192, &mut fold);
+        if let Ok(tail) = result.entries {
+            fold(tail);
         }
     }
     (total, files)
@@ -2181,7 +2591,9 @@ enum FocusRelation {
     AtTarget,
     /// The listed directory contains the focus; `next` is the entry name to
     /// follow, exposed so callers can test whether the chain still exists.
-    Ancestor { next: String },
+    Ancestor {
+        next: String,
+    },
 }
 
 /// Decide the relation of a just-listed `dir` to the initial focus.
@@ -2548,7 +2960,10 @@ mod tests {
             if remaining.is_zero() {
                 return false;
             }
-            match handle.events.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            match handle
+                .events
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
                 Ok(ScanEvent::Finished { .. }) => return true,
                 Ok(_) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -2565,13 +2980,49 @@ mod tests {
             if remaining.is_zero() {
                 return false;
             }
-            match handle.events.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            match handle
+                .events
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
                 Ok(ScanEvent::RefreshFinished { .. }) => return true,
                 Ok(_) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
+    }
+
+    #[test]
+    fn injected_tcc_denial_and_post_scan_grant() {
+        let base = temp_tree("denial-tcc");
+        let locked = base.join("x");
+        *INJECT_TCC.lock().unwrap() = Some(locked.clone());
+        let h = ScanEngine::with_workers(2)
+            .scan(ScanRequest::new(ScanId(90), base.clone()))
+            .unwrap();
+        let mut denied = None;
+        for e in &h.events {
+            match e {
+                ScanEvent::PermissionRequested { key, path, tcc, .. } => {
+                    assert!(tcc);
+                    assert_eq!(path, locked.to_string_lossy());
+                    denied = Some(key);
+                }
+                ScanEvent::DirectoryListed { dir, .. } => {
+                    assert_ne!(dir.path, locked.to_string_lossy())
+                }
+                ScanEvent::Finished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(h.tree.lock().unwrap().total().logical, 600);
+        h.control()
+            .resolve_permission(denied.unwrap().to_string(), true, None)
+            .unwrap();
+        assert!(wait_for_refresh(&h));
+        assert_eq!(h.tree.lock().unwrap().total().logical, 1000);
+        h.control().shutdown();
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
@@ -2598,7 +3049,10 @@ mod tests {
 
         // The scan completes despite the unresolved directory: it was settled
         // at zero so the tree fully closes.
-        assert!(wait_for_finished(&handle), "the scan must not wait for authorization");
+        assert!(
+            wait_for_finished(&handle),
+            "the scan must not wait for authorization"
+        );
         assert_eq!(
             handle.tree.lock().unwrap().total().logical,
             600,
@@ -2614,12 +3068,20 @@ mod tests {
             .control()
             .resolve_permission(key.to_string(), true, None)
             .unwrap();
-        assert!(wait_for_refresh(&handle), "the grant must finish a refresh walk");
+        assert!(
+            wait_for_refresh(&handle),
+            "the grant must finish a refresh walk"
+        );
 
         let tree = handle.tree.lock().unwrap();
-        assert_eq!(tree.total().logical, 1000, "x's 400 bytes counted after grant");
         assert_eq!(
-            tree.node(0).unwrap().size.logical, 1000,
+            tree.total().logical,
+            1000,
+            "x's 400 bytes counted after grant"
+        );
+        assert_eq!(
+            tree.node(0).unwrap().size.logical,
+            1000,
             "the refreshed subtree reaches the root"
         );
         drop(tree);
@@ -2641,7 +3103,8 @@ mod tests {
         perms.set_mode(0o000);
         std::fs::set_permissions(&locked, perms).unwrap();
 
-        let engine = ScanEngine::with_workers(2);
+        let mut engine = ScanEngine::with_workers(2);
+        engine.await_skip = true;
         let handle = engine
             .scan(ScanRequest::new(ScanId(11), base.clone()))
             .unwrap();
@@ -2672,9 +3135,16 @@ mod tests {
             ScanEvent::Finished { progress, .. } => Some(progress.denied),
             _ => None,
         });
-        assert!(denied.unwrap_or(0) >= 1, "the skip is counted as denied: {denied:?}");
+        assert!(
+            denied.unwrap_or(0) >= 1,
+            "the skip is counted as denied: {denied:?}"
+        );
         let tree = handle.tree.lock().unwrap();
-        assert_eq!(tree.total().logical, 600, "the skipped subtree contributes nothing");
+        assert_eq!(
+            tree.total().logical,
+            600,
+            "the skipped subtree contributes nothing"
+        );
         drop(tree);
 
         let mut perms = std::fs::metadata(&locked).unwrap().permissions();
@@ -2685,14 +3155,61 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn one_grant_then_one_skip_after_finished() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return;
+        }
+        let root = temp_tree("two-pending");
+        let a = root.join("x");
+        let b = root.join("second");
+        std::fs::create_dir(&b).unwrap();
+        for d in [&a, &b] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0)).unwrap();
+        }
+        let h = ScanEngine::with_workers(2)
+            .scan(ScanRequest::new(ScanId(45), root.clone()))
+            .unwrap();
+        let events = drain(&h);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ScanEvent::PermissionRequested { .. }))
+                .count(),
+            2
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e,ScanEvent::Finished{progress,..} if progress.awaiting==2)));
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        h.control()
+            .resolve_permission(NodeKey::from_path(&a).to_string(), true, None)
+            .unwrap();
+        assert!(wait_for_refresh(&h));
+        let key = NodeKey::from_path(&b);
+        h.control()
+            .resolve_permission(key.to_string(), false, None)
+            .unwrap();
+        loop {
+            if matches!(h.events.recv_timeout(Duration::from_secs(3)).unwrap(),ScanEvent::DirectoryClosed{key:k,status:DirCloseStatus::Denied,..} if k==key)
+            {
+                break;
+            }
+        }
+        h.control().shutdown();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ancestor_grant_rewalks_every_awaiting_directory_inside() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
             return;
         }
 
-        let base = std::env::temp_dir()
-            .join(format!("sift-scan-fanout-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sift-scan-fanout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("x")).unwrap();
         std::fs::create_dir_all(base.join("y")).unwrap();
@@ -2709,10 +3226,7 @@ mod tests {
 
         let engine = ScanEngine::with_workers(2);
         let handle = engine
-            .scan(
-                ScanRequest::new(ScanId(20), base.clone())
-                    .with_volume_used_bytes(1100),
-            )
+            .scan(ScanRequest::new(ScanId(20), base.clone()).with_volume_used_bytes(1100))
             .unwrap();
 
         // Both siblings settle as awaiting before any decision.
@@ -2739,11 +3253,17 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(awaiting_seen >= 2, "both locked dirs must await: {awaiting_seen}");
+        assert!(
+            awaiting_seen >= 2,
+            "both locked dirs must await: {awaiting_seen}"
+        );
 
         // The scan finishes with both dirs unresolved.
         if !finished_seen {
-            assert!(wait_for_finished(&handle), "the scan must complete on its own");
+            assert!(
+                wait_for_finished(&handle),
+                "the scan must complete on its own"
+            );
         }
         assert_eq!(
             handle.tree.lock().unwrap().total().logical,
@@ -2762,13 +3282,21 @@ mod tests {
         unlock(&base.join("y"));
         handle
             .control()
-            .resolve_permission(first_key.to_string(), true, Some(base.to_string_lossy().into()))
+            .resolve_permission(
+                first_key.to_string(),
+                true,
+                Some(base.to_string_lossy().into()),
+            )
             .unwrap();
-        assert!(wait_for_refresh(&handle), "the ancestor grant must finish a refresh walk");
+        assert!(
+            wait_for_refresh(&handle),
+            "the ancestor grant must finish a refresh walk"
+        );
 
         let tree = handle.tree.lock().unwrap();
         assert_eq!(
-            tree.total().logical, 1100,
+            tree.total().logical,
+            1100,
             "both subtrees counted after one ancestor grant"
         );
         drop(tree);
@@ -2818,7 +3346,10 @@ mod tests {
             .control()
             .resolve_permission(key.to_string(), true, None)
             .unwrap();
-        assert!(wait_for_refresh(&handle), "the grant must finish a refresh walk");
+        assert!(
+            wait_for_refresh(&handle),
+            "the grant must finish a refresh walk"
+        );
 
         let tree = handle.tree.lock().unwrap();
         assert_eq!(tree.total().logical, 1000);
@@ -2835,8 +3366,7 @@ mod tests {
         // zero, advance strictly inside (0,1) while walking, and end at
         // exactly 1.0 on completion — it must not sit at 0% and jump to 100.
         let tag = "pct-dirlen";
-        let base =
-            std::env::temp_dir().join(format!("sift-scan-{tag}-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sift-scan-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         const DIRS: u32 = 8000;
         for i in 0..DIRS {
@@ -2889,8 +3419,7 @@ mod tests {
         // estimate looks like, completion must report exactly 1.0 and interim
         // frames must stay within (0,1] without overflowing past the clamp.
         let tag = "pct-heavy";
-        let base =
-            std::env::temp_dir().join(format!("sift-scan-{tag}-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sift-scan-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
 
         const EMPTY_DIRS: u32 = 2000;
@@ -2925,7 +3454,10 @@ mod tests {
         handle.join();
 
         assert_eq!(final_cov, Some(1.0), "a settled tree reports 100%");
-        assert_eq!(final_files, 20_000, "every file in the heavy dir is counted");
+        assert_eq!(
+            final_files, 20_000,
+            "every file in the heavy dir is counted"
+        );
         for p in &interim {
             assert!(
                 (0.0..=1.0).contains(&p.coverage),
@@ -2966,8 +3498,7 @@ mod tests {
         // A wide flat directory keeps a worker inside one bulk enumeration,
         // reproducing the "cancel pressed while reading a huge folder" case.
         let tag = "cancel-latency";
-        let base =
-            std::env::temp_dir().join(format!("sift-scan-{tag}-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sift-scan-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let big = base.join("big");
         std::fs::create_dir_all(&big).unwrap();
@@ -3039,8 +3570,7 @@ mod tests {
     #[test]
     fn size_only_walk_stops_mid_tree_when_cancelled() {
         let tag = "walkcancel";
-        let base =
-            std::env::temp_dir().join(format!("sift-scan-{tag}-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sift-scan-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         // Many leaf directories: hundreds of readdir calls give the cancel
         // flip a wide window to land mid-walk.
@@ -3074,7 +3604,11 @@ mod tests {
             partial_files < full_files,
             "the walk must have stopped early: {partial_files}/{full_files}"
         );
-        assert_eq!(partial.logical, u64::from(partial_files), "each file is 1 byte");
+        assert_eq!(
+            partial.logical,
+            u64::from(partial_files),
+            "each file is 1 byte"
+        );
         assert!(partial.logical < full.logical);
 
         let _ = std::fs::remove_dir_all(&base);
@@ -3155,9 +3689,7 @@ mod tests {
         // The tracked walk must reach the same answer on the same fixture.
         let engine = ScanEngine::with_workers(2);
         let handle = engine
-            .scan(
-                ScanRequest::new(ScanId(10), base.clone()).with_policy(ScanPolicy::thorough()),
-            )
+            .scan(ScanRequest::new(ScanId(10), base.clone()).with_policy(ScanPolicy::thorough()))
             .unwrap();
         let _events = drain(&handle);
         handle.join();
@@ -3215,7 +3747,122 @@ mod tests {
     }
 
     #[test]
-    fn resume_adopts_closed_subtree_and_rewalks_open_frontier() {
+    fn stalled_byte_budget_reserves_space_and_cancels_without_a_receiver() {
+        let (mut sink, rx) = event_pipe(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..64 {
+                sink.send(ScanEvent::Warning {
+                    scan: ScanId(1),
+                    message: "x".repeat(512 * 1024),
+                });
+                sink.drain(&signal, &AtomicBool::new(false));
+            }
+        });
+        let start = Instant::now();
+        while rx.peak_bytes() < 7 * 1024 * 1024 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::yield_now();
+        }
+        assert!(rx.peak_bytes() >= 7 * 1024 * 1024 && rx.peak_bytes() <= PIPE_BYTES as u64);
+        assert!(!sender.is_finished());
+        cancel.store(true, AtomicOrdering::Release);
+        sender.join().unwrap();
+        assert!(rx.try_iter().count() < 16);
+    }
+
+    #[test]
+    fn very_wide_flat_listing_is_chunked_and_closes_once() {
+        let root = temp_tree("chunked");
+        for i in 0..8300 {
+            std::fs::write(root.join(i.to_string()), b"1").unwrap();
+        }
+        let h = ScanEngine::with_workers(2)
+            .scan(ScanRequest::new(ScanId(90), root.clone()))
+            .unwrap();
+        let mut pages = vec![];
+        for event in &h.events {
+            match event {
+                ScanEvent::DirectoryListed { dir, .. } if dir.path == root.to_string_lossy() => {
+                    pages.push((dir.entries.len(), dir.more))
+                }
+                ScanEvent::Finished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(pages[0], (8192, true));
+        assert_eq!(pages.len(), 2);
+        assert!(!pages[1].1);
+        assert_eq!(h.tree.lock().unwrap().total().logical, 9300);
+        assert!(h.events.peak_bytes() <= PIPE_BYTES as u64);
+        h.control().shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tracked_and_two_over_depth_branches_share_an_inode() {
+        let root = temp_tree("mixed-links");
+        let f = root.join("owner");
+        std::fs::write(&f, [0; 128]).unwrap();
+        for p in ["a", "x"] {
+            let mut dir = root.join(p);
+            for _ in 0..66 {
+                dir.push("d");
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::hard_link(&f, dir.join("link")).unwrap();
+        }
+        for gen in 0..2 {
+            let h = ScanEngine::with_workers(3)
+                .scan(ScanRequest::new(ScanId(gen), root.clone()))
+                .unwrap();
+            drain(&h);
+            assert_eq!(h.tree.lock().unwrap().total().logical, 1128);
+            h.control().shutdown();
+            if gen == 0 {
+                std::fs::remove_file(&f).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stalled_consumer_can_read_the_tree_and_cancel() {
+        let root = temp_tree("slow-pump");
+        for i in 0..200 {
+            std::fs::create_dir(root.join(format!("d{i}"))).unwrap();
+        }
+        let h = ScanEngine {
+            workers: 2,
+            await_skip: false,
+            frames: 1,
+        }
+        .scan(ScanRequest::new(ScanId(99), root.clone()))
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!h.finished.load(AtomicOrdering::Acquire));
+        assert!(h.tree.try_lock().is_ok());
+        h.cancel();
+        let start = Instant::now();
+        while !h.finished.load(AtomicOrdering::Acquire) && start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(h.finished.load(AtomicOrdering::Acquire));
+        assert!(h.events.iter().any(|e| matches!(
+            e,
+            ScanEvent::Finished {
+                outcome: ScanOutcome::Cancelled,
+                ..
+            }
+        )));
+        h.control().shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interruption_without_event_continuity_forces_a_full_walk() {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
@@ -3281,13 +3928,10 @@ mod tests {
             vec![ClosedDir::new(a_key_text.clone(), 600, 600, 3)],
         );
 
-        // Resume. Closed `a` is skipped; open `x` is re-walked (400 bytes).
+        // Neither subtree is trusted without an event cursor.
         let engine = ScanEngine::with_workers(2);
         let handle = engine
-            .scan_with_journal(
-                ScanRequest::new(ScanId(8), base.clone()),
-                Arc::new(journal),
-            )
+            .scan_with_journal(ScanRequest::new(ScanId(8), base.clone()), Arc::new(journal))
             .unwrap();
         let events = drain(&handle);
         handle.join();
@@ -3298,7 +3942,10 @@ mod tests {
         });
         assert_eq!(outcome, Some(ScanOutcome::Completed));
         let tree = handle.tree.lock().unwrap();
-        assert_eq!(tree.total().logical, 1000, "600 adopted + 400 re-walked");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::NodesAdopted { .. })));
+        assert_eq!(tree.total().logical, 1000);
         assert_eq!(tree.node(0).unwrap().file_count, 4);
         drop(tree);
 
@@ -3310,10 +3957,7 @@ mod tests {
         assert_eq!(normalize(Path::new("/a/b/")), PathBuf::from("/a/b"));
         assert_eq!(normalize(Path::new("/a/./b")), PathBuf::from("/a/b"));
         assert_eq!(normalize(Path::new("/a/b/../c")), PathBuf::from("/a/c"));
-        assert_eq!(
-            normalize(Path::new("/a/b/../../c")),
-            PathBuf::from("/c")
-        );
+        assert_eq!(normalize(Path::new("/a/b/../../c")), PathBuf::from("/c"));
         // An escape past the root cannot be resolved and survives.
         assert_eq!(normalize(Path::new("/../a")), PathBuf::from("/../a"));
     }
@@ -3357,8 +4001,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn focus_relation_matches_through_symlink_spelling() {
-        let base = std::env::temp_dir()
-            .join(format!("sift-scan-symrel-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sift-scan-symrel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let real = base.join("real");
         std::fs::create_dir_all(real.join("a")).unwrap();
@@ -3400,10 +4043,7 @@ mod tests {
         // coordinator stayed single-threaded for the whole scan.
         let engine = ScanEngine::with_workers(4);
         let handle = engine
-            .scan(
-                ScanRequest::new(ScanId(9), base.clone())
-                    .with_focus(alias.join("a")),
-            )
+            .scan(ScanRequest::new(ScanId(9), base.clone()).with_focus(alias.join("a")))
             .unwrap();
 
         let mut listed: Vec<String> = Vec::new();
@@ -3484,17 +4124,12 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|d| {
-                    RestoredDir::new(d, false, 0, 0, 0)
-                })
+                .map(|d| RestoredDir::new(d, false, 0, 0, 0))
                 .collect();
             let closed = self.closed.lock().unwrap();
             if let Some(updates) = closed.get(root) {
                 for update in updates {
-                    if let Some(slot) = dirs
-                        .iter_mut()
-                        .find(|d| d.discovered.key == update.key)
-                    {
+                    if let Some(slot) = dirs.iter_mut().find(|d| d.discovered.key == update.key) {
                         *slot = RestoredDir::new(
                             slot.discovered.clone(),
                             true,

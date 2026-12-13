@@ -214,6 +214,7 @@ pub(crate) fn analyze_current_with(
     services: &AppServices,
     manager: &ScanManager,
 ) -> Result<AnalysisSummaryDto, String> {
+    let epoch = manager.epoch();
     let tree = manager
         .last_tree()
         .ok_or_else(|| "err.noScanYet".to_string())?;
@@ -271,6 +272,11 @@ pub(crate) fn analyze_current_with(
         )
     };
 
+    // The scan may have been superseded while local or remote analysis ran.
+    let _publish = manager.start_gate.lock().unwrap();
+    if !manager.is_current_epoch(epoch) || manager.analysis_stale() {
+        return Err("err.noScanYet".into());
+    }
     // A recommendation the user removed from the delete queue must not come
     // back: drop it before it is persisted or turned into a finding. The
     // dismissal is keyed by path, so a rebuilt cache at the same path stays
@@ -303,6 +309,7 @@ pub(crate) fn analyze_current_with(
 
     // Requirement 2: persist what is definitively cleanable plus the verdicts.
     services.store.record_analysis(&report, now_ms());
+    services.store.folders().mark_analysis_invalid(false);
 
     // Merge model-proposed maintenance into the catalog hints. The model can
     // refine the explanation of an existing action, but cannot invent a new
@@ -366,7 +373,13 @@ pub(crate) fn analyze_current_with(
 
 /// The persisted known-cleanable list.
 #[tauri::command]
-pub fn list_cleanable(services: State<'_, AppServices>) -> Vec<FindingDto> {
+pub fn list_cleanable(
+    services: State<'_, AppServices>,
+    manager: State<'_, ScanManager>,
+) -> Vec<FindingDto> {
+    if manager.analysis_stale() || services.store.folders().analysis_blocked() {
+        return Vec::new();
+    }
     let cleanable = services.store.cleanable();
     let mut entries: Vec<FindingDto> = cleanable
         .entries()
@@ -563,6 +576,9 @@ fn perform_cleanup_with(
     automatic: bool,
     cancel: Option<&sift_platform::trash::TrashCancel>,
 ) -> Vec<crate::cleanup::DeleteResultItem> {
+    if store.folders().analysis_blocked() {
+        return paths.iter().map(|path|crate::cleanup::DeleteResultItem{path:path.clone(),ok:false,error:Some("err.scanNotReady".into()),cancelled:false}).collect();
+    }
     let cleanable = store.cleanable();
     let now = now_ms();
 

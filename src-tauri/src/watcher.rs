@@ -1,91 +1,1215 @@
-//! Tauri adapter for filesystem watching.
-//!
-//! Detects deletions made outside the app (Finder, Explorer, a terminal) and
-//! publishes them as `fs://deleted`, so a stale treemap never lingers. The
-//! watcher itself lives in `sift-platform`.
-
-use std::path::PathBuf;
-use std::sync::Mutex;
-
-use serde::Serialize;
+//! One subscription per scan. Start before walking, coalesce notifications
+//! while the pump owns the tree and reconcile complete parent listings only.
+use crate::{
+    analyze::AppServices, explorer::read_entries, fetch_queue::FetchQueue, scanner::ScanManager,
+};
 use sift_platform::watch::{FsEvent, FsWatcherHandle};
+use sift_store::FolderIndex;
+use sift_store::{FolderEntry, ListingState};
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::analyze::AppServices;
-use crate::scanner::node_id;
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DeletedEvent {
-    id: String,
-    path: String,
-}
-
-/// Owns the running watcher; replacing it stops the previous watch.
 #[derive(Default)]
 pub struct FsWatcherState {
-    inner: Mutex<Option<FsWatcherHandle>>,
+    active: Mutex<Option<Arc<AtomicBool>>>,
+    focus: Mutex<Option<PathBuf>>,
+    audit: AtomicBool,
+    dirty: Mutex<HashSet<PathBuf>>,
+    root: Mutex<Option<PathBuf>>,
+    pub(crate) revision: std::sync::atomic::AtomicU64,
+    pub(crate) stale: AtomicBool,
+    #[cfg(test)]
+    mute: AtomicBool,
+    #[cfg(test)]
+    audit_after_ms: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    passes: std::sync::atomic::AtomicU64,
 }
 
-/// Start (or replace) a recursive watch rooted at `root`.
-#[tauri::command]
-pub fn watch_fs(
-    app: AppHandle,
-    state: State<'_, FsWatcherState>,
-    root: String,
-    recursive: bool,
-) -> Result<(), String> {
-    let (handle, receiver) = FsWatcherHandle::watch_with_mode(PathBuf::from(&root), recursive)
-        .map_err(|err| err.to_string())?;
-
-    let app_for_pump = app.clone();
-    std::thread::Builder::new()
-        .name("sift-tauri-watch".into())
-        .spawn(move || {
-            while let Ok(event) = receiver.recv() {
-                // Only removals change the tree's shape; creations and writes are
-                // picked up by the next scan.
-                if let FsEvent::Deleted(path) = event {
-                    let text = path.to_string_lossy().into_owned();
-                    // Invalidate the Store read model, not just the frontend
-                    // tree: the next Explorer query must miss and re-fetch.
-                    let services = app_for_pump.state::<AppServices>();
-                    let folders = services.store.folders();
-                    folders.invalidate(&text);
-                    if let Some(parent) = path.parent() {
-                        folders.invalidate(&parent.to_string_lossy());
-                    }
-                    let _ = app_for_pump.emit(
-                        "fs://deleted",
-                        DeletedEvent {
-                            id: node_id(&text),
-                            path: text,
-                        },
-                    );
-                }
+impl FsWatcherState {
+    pub(crate) fn request_audit(&self) {
+        self.audit.store(true, Ordering::Release);
+    }
+    /// App deletions and watcher echoes both trigger a fresh parent read.
+    pub(crate) fn deleted(&self, path: &Path) -> bool {
+        if let Some(p) = path.parent() {
+            if self
+                .root
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|root| p.starts_with(root))
+            {
+                self.dirty.lock().unwrap().insert(p.to_owned());
+                return true;
             }
-        })
-        .map_err(|err| err.to_string())?;
-
-    *state.inner.lock().unwrap() = Some(handle);
-    Ok(())
+        }
+        false
+    }
 }
 
-/// Stop watching, if a watch is active.
+#[tauri::command]
+pub fn watch_fs(app: AppHandle, state: State<'_, FsWatcherState>, root: String, recursive: bool) {
+    let path = PathBuf::from(root);
+    let manager = app.state::<ScanManager>();
+    if manager.epoch() == 0 && path.is_absolute() {
+        let _gate = manager.start_gate.lock().unwrap();
+        if manager.epoch() == 0
+            && state
+                .root
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|r| !path.starts_with(r))
+        {
+            subscribe(app.clone(), path.clone(), 0);
+            state.audit.store(true, Ordering::Release);
+        }
+    }
+    *state.focus.lock().unwrap() = Some(path);
+    if recursive {
+        state.audit.store(true, Ordering::Release);
+    }
+}
+
 #[tauri::command]
 pub fn unwatch_fs(state: State<'_, FsWatcherState>) {
-    *state.inner.lock().unwrap() = None;
+    *state.root.lock().unwrap() = None;
+    if let Some(old) = state.active.lock().unwrap().take() {
+        old.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+fn identity(root: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(root).ok()?;
+    m.is_dir().then_some((m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+fn identity(root: &Path) -> Option<std::time::SystemTime> {
+    std::fs::symlink_metadata(root).ok()?.created().ok()
+}
+
+fn needs_audit(elapsed: Duration, layered: bool, focus: &AtomicBool, lost: bool) -> bool {
+    focus.swap(false, Ordering::AcqRel)
+        || lost
+        || elapsed >= Duration::from_secs(if layered { 15 } else { 120 })
+}
+
+pub(crate) fn subscribe(app: AppHandle, root: PathBuf, epoch: u64) {
+    *app.state::<FsWatcherState>().root.lock().unwrap() = Some(root.clone());
+    let live = Arc::new(AtomicBool::new(true));
+    if let Some(old) = app
+        .state::<FsWatcherState>()
+        .active
+        .lock()
+        .unwrap()
+        .replace(live.clone())
+    {
+        old.store(false, Ordering::Release);
+    }
+    app.state::<FsWatcherState>()
+        .stale
+        .store(false, Ordering::Release);
+    let run = watch_job(root, epoch, live);
+    std::thread::spawn(move || {
+        let services = app.state::<AppServices>();
+        run(
+            &app.state::<ScanManager>(),
+            &app.state::<FsWatcherState>(),
+            &app.state::<FetchQueue>(),
+            &services.store.folders(),
+            services.store.root(),
+            &|name, payload| {
+                let _ = app.emit(name, payload);
+            },
+        );
+    });
+}
+
+// Open the platform subscription synchronously before starting the walk.
+// Keep the actual event loop independently testable without a desktop runtime.
+fn watch_job(
+    root: PathBuf,
+    epoch: u64,
+    live: Arc<AtomicBool>,
+) -> impl FnOnce(
+    &ScanManager,
+    &FsWatcherState,
+    &FetchQueue,
+    &FolderIndex,
+    Option<&Path>,
+    &dyn Fn(&str, serde_json::Value),
+) {
+    let recursive = epoch != 0 && !cfg!(target_os = "linux");
+    let watch = FsWatcherHandle::watch_with_mode(root.clone(), recursive);
+    let mut layered = !recursive || watch.is_err();
+    let mut watched = identity(&root);
+    let mut primary = watch
+        .or_else(|_| FsWatcherHandle::watch_with_mode(root.clone(), false))
+        .ok();
+    move |manager, state, queue, folders, internal, emit| {
+        let links = manager.links();
+        let mut pending = HashSet::new();
+        let mut audit = VecDeque::new();
+        let mut last = Instant::now();
+        let mut secondary = None;
+        let mut last_focus = None;
+
+        let mut stale = primary.is_none();
+        let mut again = false;
+        let mut burst = Instant::now();
+        while live.load(Ordering::Acquire) {
+            // Debounce *new* notifications. Continue discovered descendants
+            // without paying one debounce interval per level.
+            if manager.is_running() || (pending.is_empty() && audit.is_empty() && !again) {
+                std::thread::sleep(Duration::from_millis(160));
+                burst = Instant::now();
+            } else if burst.elapsed() >= Duration::from_millis(16) {
+                std::thread::sleep(Duration::from_millis(2));
+                burst = Instant::now();
+            }
+            if !live.load(Ordering::Acquire) || !manager.is_current_epoch(epoch) {
+                break;
+            }
+            let current = identity(&root);
+            if current != watched {
+                watched = current;
+                stale = true;
+                audit.clear();
+                pending.clear();
+                secondary = None;
+                last_focus = None;
+                primary = None;
+                if watched.is_some() {
+                    let watch = FsWatcherHandle::watch_with_mode(root.clone(), recursive);
+                    layered = !recursive || watch.is_err();
+                    primary = watch
+                        .or_else(|_| FsWatcherHandle::watch_with_mode(root.clone(), false))
+                        .ok();
+                }
+            }
+            // Keep the scan subscription alive when Explorer leaves its root.
+            // Only the explicitly opened directory gets a shallow watch there.
+            let selected =
+                state.focus.lock().unwrap().clone().filter(|p| {
+                    p.is_absolute() && !internal.is_some_and(|base| p.starts_with(base))
+                });
+            let focus = selected.clone().filter(|p| p.starts_with(&root));
+            let outside = selected.as_ref().filter(|p| !p.starts_with(&root));
+            let target = selected
+                .clone()
+                .filter(|p| layered || !p.starts_with(&root));
+            let mut refresh_outside = outside.is_some() && target != last_focus;
+            if target != last_focus {
+                secondary = target
+                    .clone()
+                    .filter(|p| safe_dir(p, p))
+                    .and_then(|p| FsWatcherHandle::watch_with_mode(p, false).ok());
+                last_focus = target;
+            }
+            for (handle, rx) in primary.iter().chain(secondary.iter()) {
+                stale |= handle.take_overflow();
+                for event in rx.try_iter().take(4096) {
+                    #[cfg(test)]
+                    if state.mute.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if pending.len() >= 4096 {
+                        stale = true;
+                        break;
+                    }
+                    match event {
+                        FsEvent::Created(p) | FsEvent::Deleted(p) | FsEvent::Changed(p)
+                            if p.starts_with(&root) =>
+                        {
+                            if internal.is_some_and(|base| p.starts_with(base)) {
+                                continue;
+                            }
+                            if let Some(parent) = p.parent().filter(|p| p.starts_with(&root)) {
+                                pending.insert(parent.to_owned());
+                            }
+                            if p == root || p.is_dir() {
+                                pending.insert(p);
+                            }
+                        }
+                        FsEvent::Created(p) | FsEvent::Deleted(p) | FsEvent::Changed(p)
+                            if outside.is_some_and(|d| p.starts_with(d)) =>
+                        {
+                            refresh_outside = true
+                        }
+                        _ => stale = true,
+                    }
+                }
+            }
+            pending.extend(
+                state
+                    .dirty
+                    .lock()
+                    .unwrap()
+                    .drain()
+                    .filter(|p| p.starts_with(&root)),
+            );
+            if manager.is_running() {
+                continue;
+            }
+            if !manager.is_current_epoch(epoch) {
+                break;
+            }
+            if !pending.is_empty() && links.lost_owner(&pending) {
+                stale = true;
+            }
+            let elapsed = last.elapsed();
+            #[cfg(test)]
+            let elapsed = match state.audit_after_ms.load(Ordering::Acquire) {
+                ms if ms != 0 && elapsed >= Duration::from_millis(ms) => Duration::from_secs(120),
+                _ => elapsed,
+            };
+            let requested = needs_audit(elapsed, layered, &state.audit, stale);
+            if let Some(dir) = outside.filter(|_| refresh_outside || requested) {
+                let _gate = manager.start_gate.lock().unwrap();
+                if !manager.is_current_epoch(epoch) || !live.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(path) = dir.to_str() {
+                    queue.invalidate_scope(path, || {});
+                    queue.enqueue_list(path, crate::fetch_queue::PRIORITY_VISIBLE);
+                }
+            }
+            if requested && !audit.is_empty() {
+                again = true;
+            }
+            if requested || (again && audit.is_empty()) {
+                if audit.is_empty() {
+                    again = false;
+                }
+                folders.mark_audit_unknown(true);
+                if epoch != 0 && audit.is_empty() {
+                    #[cfg(test)]
+                    state.passes.fetch_add(1, Ordering::Release);
+                    audit.push_back(root.clone());
+                }
+                pending.insert(root.clone());
+                if let Some(p) = focus.clone() {
+                    pending.insert(p);
+                }
+                last = Instant::now();
+                stale = false;
+                state.stale.store(true, Ordering::Release);
+                emit("fs://stale", epoch.into());
+            }
+            let mut work = Vec::new();
+            if let Some(p) = focus.as_ref().and_then(|p| pending.take(p)) {
+                work.push(p);
+            }
+            let mut ordered = pending.iter().collect::<Vec<_>>();
+            ordered.sort_unstable_by_key(|p| p.components().count());
+            work.extend(ordered.into_iter().take(64).cloned());
+            for p in &work {
+                pending.remove(p);
+            }
+            for _ in 0..16 {
+                if let Some(p) = audit.pop_front() {
+                    work.push(p.clone());
+                    audit.extend(
+                        folders
+                            .children(&p.to_string_lossy())
+                            .into_iter()
+                            .map(|n| PathBuf::from(n.path))
+                            .filter(|d| {
+                                d.parent() == Some(p.as_path())
+                                    && !internal.is_some_and(|base| d.starts_with(base))
+                            }),
+                    );
+                } else {
+                    break;
+                }
+            }
+            if work.is_empty() {
+                continue;
+            }
+            let version = queue.version();
+            let observed = folders.live_revision();
+            let mut updates = Vec::new();
+            let mut rejected = Vec::new();
+            work.sort_by(|a, b| {
+                a.components()
+                    .count()
+                    .cmp(&b.components().count())
+                    .then(a.cmp(b))
+            });
+            work.dedup();
+            let mut invalid = false;
+            let mut signatures = std::collections::HashMap::new();
+            let mut semantic = false;
+            let mut unknown = false;
+            let mut renew = Vec::new();
+            let mut bytes = 0usize;
+            let slice = Instant::now();
+            for dir in work {
+                if bytes > 0
+                    && (bytes >= 2 * 1024 * 1024 || slice.elapsed() >= Duration::from_millis(16))
+                {
+                    pending.insert(dir);
+                    continue;
+                }
+                bytes += dir.as_os_str().len() + 1;
+                if !safe_dir(&root, &dir) {
+                    if dir == root {
+                        rejected.push(root.to_string_lossy().into_owned());
+                    }
+                    continue;
+                }
+                let path = dir.to_string_lossy().into_owned();
+                match read_entries(&path, &links) {
+                    Ok(listing) => {
+                        if listing.path != path
+                            || listing.entries.iter().any(|e| {
+                                Path::new(&e.path).parent() != Some(dir.as_path())
+                                    || dir.join(&e.name) != Path::new(&e.path)
+                            })
+                        {
+                            invalid = true;
+                            break;
+                        }
+                        let signature = listing.signature;
+                        let rows = listing
+                            .entries
+                            .into_iter()
+                            .filter(|e| !e.special)
+                            .map(FolderEntry::from)
+                            .collect::<Vec<_>>();
+                        bytes += rows
+                            .iter()
+                            .map(|r| {
+                                std::mem::size_of::<FolderEntry>() + r.path.len() + r.name.len()
+                            })
+                            .sum::<usize>();
+                        if epoch != 0 {
+                            let dirs = rows
+                                .iter()
+                                .filter(|e| e.is_dir)
+                                .map(|e| e.path.clone())
+                                .collect::<Vec<_>>();
+                            for size in folders.sizes_batch(&dirs) {
+                                if size.state == ListingState::Missing
+                                    && size.quality != sift_core::SizeQuality::Rejected
+                                {
+                                    pending.insert(PathBuf::from(size.path));
+                                }
+                            }
+                        }
+                        let old = folders.signature(&path);
+                        let direct = rows
+                            .iter()
+                            .filter(|r| !r.is_dir)
+                            .map(|r| r.size)
+                            .sum::<u64>();
+                        let current = folders.size(&path);
+                        let same = old == Some((signature as i64, direct));
+                        if same && current.size.is_some() {
+                            // An audit may visit millions of rows. Do not
+                            // replace compact scan entries with full paths.
+                            if focus.as_ref() == Some(&dir) {
+                                renew.push((path, rows));
+                            }
+                            continue;
+                        }
+                        if old.is_some() || current.quality == sift_core::SizeQuality::Rejected {
+                            semantic = true;
+                        } else {
+                            let prior = folders.list(&path);
+                            if prior.state == ListingState::Missing {
+                                // Legacy DB without a signature. Rebuild its baseline
+                                // and quarantine risky operations until a new analysis.
+                                unknown = true;
+                            } else {
+                                let mut previous = prior.entries;
+                                previous.sort_by(|a, b| a.path.cmp(&b.path));
+                                let mut sorted = rows.clone();
+                                sorted.sort_by(|a, b| a.path.cmp(&b.path));
+                                semantic |= previous != sorted;
+                            }
+                        }
+                        signatures.insert(path.clone(), signature);
+                        updates.push((path, rows));
+                    }
+                    Err(_) => {
+                        if folders.size(&path).quality != sift_core::SizeQuality::Rejected {
+                            semantic = true;
+                            rejected.push(path);
+                        }
+                    }
+                }
+            }
+            if invalid {
+                stale = true;
+                continue;
+            }
+            let _gate = manager.start_gate.lock().unwrap();
+            if !manager.is_current_epoch(epoch) || !live.load(Ordering::Acquire) {
+                break;
+            }
+            if identity(&root) != watched {
+                stale = true;
+                continue;
+            }
+            if manager.is_running() {
+                pending.extend(updates.into_iter().map(|(p, _)| PathBuf::from(p)));
+                continue;
+            }
+
+            if queue.version() != version || folders.live_revision() != observed {
+                pending.extend(updates.into_iter().map(|u| PathBuf::from(u.0)));
+                pending.extend(renew.into_iter().map(|u| PathBuf::from(u.0)));
+                pending.extend(rejected.into_iter().map(PathBuf::from));
+                continue;
+            }
+            for (p, rows) in renew {
+                folders.renew_listing(&p, &p, rows);
+            }
+            let listing_changed: Vec<_> = updates
+                .iter()
+                .map(|u| u.0.clone())
+                .chain(rejected.iter().cloned())
+                .collect();
+            let mut changed = HashSet::new();
+            let mut affected = Vec::new();
+            let mut before = Vec::new();
+            if !updates.is_empty() || !rejected.is_empty() {
+                let result = queue.advance_if(version, || {
+                    for path in updates.iter().map(|v| &v.0).chain(rejected.iter()) {
+                        changed.extend(
+                            Path::new(path)
+                                .ancestors()
+                                .take_while(|p| p.starts_with(&root))
+                                .map(|p| p.to_string_lossy().into_owned()),
+                        );
+                    }
+                    let visible = manager.visible.lock().unwrap().clone();
+                    affected = changed
+                        .iter()
+                        .filter(|p| {
+                            let path = Path::new(p);
+                            path == root
+                                || visible.starts_with(path)
+                                || path.parent() == Some(&visible)
+                                || focus.as_ref().is_some_and(|f| {
+                                    f.starts_with(path) || path.parent() == Some(f)
+                                })
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    before = folders.sizes_batch(&affected);
+                    if folders
+                        .reconcile_observed(
+                            observed,
+                            std::mem::take(&mut updates),
+                            &rejected,
+                            signatures,
+                        )
+                        .is_none()
+                    {
+                        folders.mark_audit_unknown(true);
+                        return false;
+                    }
+                    if semantic || unknown {
+                        folders.mark_analysis_invalid(true);
+                    }
+                    if semantic {
+                        manager.invalidate_analysis();
+                    }
+                    true
+                });
+                if result == Some(false) {
+                    pending.extend(changed.iter().map(PathBuf::from));
+                    stale = true;
+                    state.stale.store(true, Ordering::Release);
+                    emit("fs://stale", epoch.into());
+                    continue;
+                }
+                if result.is_none() {
+                    pending.extend(updates.into_iter().map(|(p, _)| PathBuf::from(p)));
+                    pending.extend(rejected.into_iter().map(PathBuf::from));
+                    continue;
+                }
+            }
+            if pending.is_empty() && audit.is_empty() && !again && watched.is_some() {
+                folders.mark_audit_unknown(false);
+            }
+            if !changed.is_empty() || audit.is_empty() {
+                let sequence = state.revision.fetch_add(1, Ordering::AcqRel) + 1;
+                let sizes = folders
+                    .sizes_batch(&affected)
+                    .into_iter()
+                    .zip(before)
+                    .filter_map(|(new, mut old)| {
+                        old.revision = new.revision;
+                        (new != old).then_some(new)
+                    })
+                    .collect::<Vec<_>>();
+                let payload = serde_json::json!({
+                    "epoch":epoch,
+                    "revision":sequence,
+                    "storeRevision":folders.revision(),
+                    "analysisStale":manager.analysis_stale(),
+                    "listingChanged":listing_changed,
+                    "sizes":sizes,
+                    "rejected":rejected,
+                    "stale":watched.is_none() || !audit.is_empty() || !pending.is_empty() || again
+                });
+                state
+                    .stale
+                    .store(payload["stale"] == true, Ordering::Release);
+                emit("fs://revision", payload);
+            }
+        }
+    }
+}
+
+fn safe_dir(root: &Path, path: &Path) -> bool {
+    if !path.starts_with(root)
+        || path
+            .components()
+            .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    let device = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(root).ok().map(|m| m.dev())
+    };
+    path.ancestors()
+        .take_while(|p| p.starts_with(root))
+        .all(|p| {
+            let Ok(m) = std::fs::symlink_metadata(p) else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if Some(m.dev()) != device {
+                    return false;
+                }
+            }
+            m.is_dir()
+        })
+}
+
+#[cfg(test)]
+fn reconcile(folders: &FolderIndex, path: &str, rows: Vec<FolderEntry>) {
+    let direct = rows
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| e.size)
+        .sum::<u64>();
+    let children = rows
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| e.path.clone())
+        .collect::<Vec<_>>();
+    folders.apply(path, path, rows);
+    let sizes = folders.sizes_batch(&children);
+    let total = sizes
+        .iter()
+        .filter_map(|v| v.size)
+        .fold(direct, u64::saturating_add);
+    folders.apply_size(path, total, sizes.iter().all(|v| v.exact));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::LinkOwners;
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    use std::fs;
+
+    fn refresh(idx: &FolderIndex, p: &Path, links: &LinkOwners) {
+        let path = p.to_str().unwrap();
+        let rows = read_entries(path, links)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(FolderEntry::from)
+            .collect();
+        reconcile(idx, path, rows);
+    }
 
     #[test]
-    fn the_state_starts_empty_and_can_be_cleared() {
+    #[cfg(unix)]
+    fn missing_notification_focus_recovery_and_root_replacement() {
+        let base = std::env::temp_dir().join(format!("sift-silent-{}", std::process::id()));
+        let root = base.join("r");
+        fs::create_dir_all(&root).unwrap();
+        let idx = FolderIndex::default();
+        let links = LinkOwners::default();
+        let path = root.to_str().unwrap();
+        let focus = AtomicBool::new(false);
+        let before = identity(&root);
+        refresh(&idx, &root, &links);
+        fs::write(root.join("f"), [0; 8192]).unwrap(); // deliberately omit the notification
+        assert_eq!(idx.size(path).size, Some(0));
+        assert!(!needs_audit(Duration::from_secs(1), false, &focus, false));
+        assert!(needs_audit(Duration::from_secs(120), false, &focus, false));
+        refresh(&idx, &root, &links);
+        assert_eq!(idx.size(path).size, Some(8192));
+        fs::remove_file(root.join("f")).unwrap();
+        focus.store(true, Ordering::Release);
+        assert!(needs_audit(Duration::ZERO, false, &focus, false));
+        refresh(&idx, &root, &links);
+        assert_eq!(idx.size(path).size, Some(0));
+        fs::rename(&root, base.join("old")).unwrap();
+        assert_eq!(identity(&root), None);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("new"), [0; 4096]).unwrap();
+        assert_ne!(identity(&root), before);
+        assert!(needs_audit(Duration::ZERO, false, &focus, true));
+        refresh(&idx, &root, &links);
+        assert_eq!(idx.size(path).size, Some(4096));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_focus_keeps_the_scan_subscription() {
+        let tmp = std::env::temp_dir().join(format!("sift-focus-{}", std::process::id()));
+        let root = tmp.join("root");
+        let sibling = tmp.join("peer");
+        for dir in [&root, &sibling] {
+            fs::create_dir_all(dir).unwrap();
+        }
         let state = FsWatcherState::default();
-        assert!(state.inner.lock().unwrap().is_none());
-        *state.inner.lock().unwrap() = None;
-        assert!(state.inner.lock().unwrap().is_none());
+        *state.focus.lock().unwrap() = Some(sibling.clone());
+        *state.root.lock().unwrap() = Some(root.clone());
+        let manager = ScanManager::default();
+        manager.simulate_scan(9, false);
+        let active = Arc::new(AtomicBool::new(true));
+        let queue = FetchQueue::default();
+        let idx = FolderIndex::default();
+        let run = watch_job(root.clone(), 9, active.clone());
+        std::thread::scope(|scope| {
+            let _stop = Stop(active.clone());
+            scope.spawn(|| run(&manager, &state, &queue, &idx, None, &|_, _| {}));
+            fs::write(root.join("f"), [0; 20]).unwrap();
+            let start = Instant::now();
+            while !queue.is_queued(
+                sibling.to_str().unwrap(),
+                crate::fetch_queue::TaskKind::List,
+            ) || idx.size(root.to_str().unwrap()).size != Some(4096)
+            {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(20));
+                if !queue.is_queued(
+                    sibling.to_str().unwrap(),
+                    crate::fetch_queue::TaskKind::List,
+                ) {
+                    fs::write(sibling.join("f"), [0; 20]).unwrap();
+                }
+            }
+        });
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subscription_import_replay_audit_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("sift-loop-{}", std::process::id()));
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let idx = FolderIndex::default();
+        let db = tmp.join("db");
+        idx.enable_spilled(sift_store::folder_db::FolderDb::open(&db).unwrap());
+        let manager = ScanManager::default();
+        manager.simulate_scan(7, true);
+        let state = FsWatcherState::default();
+        let active = Arc::new(AtomicBool::new(true));
+        *state.root.lock().unwrap() = Some(root.clone());
+        let run = watch_job(root.clone(), 7, active.clone());
+        let wait = |f: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !f() {
+                assert!(Instant::now() < until, "did not converge");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let size = |p: &Path| idx.size(p.to_str().unwrap()).size;
+        std::thread::scope(|scope| {
+            let _stop = Stop(active.clone());
+            let handle = scope.spawn(|| {
+                run(
+                    &manager,
+                    &state,
+                    &FetchQueue::default(),
+                    &idx,
+                    None,
+                    &|_, _| {},
+                )
+            });
+            let a = root.join("foo");
+            let b = root.join("foo ");
+            fs::create_dir_all(&a).unwrap();
+            fs::create_dir_all(&b).unwrap();
+            fs::write(a.join("file"), [0; 4]).unwrap();
+            fs::write(b.join("real"), [1; 8192]).unwrap();
+            std::thread::sleep(Duration::from_millis(340));
+            assert!(size(&root).is_none());
+            manager.simulate_scan(7, false);
+            wait(&|| size(&root) == Some(12288));
+            assert_eq!(idx.list(b.to_str().unwrap()).entries[0].name, "real");
+            let mut deep = tmp.join("outside");
+            for _ in 0..27 {
+                deep.push("x");
+            }
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("f"), [1; 8192]).unwrap();
+            let start = Instant::now();
+            fs::rename(tmp.join("outside"), root.join("in")).unwrap();
+            wait(&|| size(&root) == Some(20480));
+            let mut check = root.join("in");
+            let mut levels = Vec::new();
+            for _ in 0..28 {
+                let row = idx.size(check.to_str().unwrap());
+                assert!(row.exact);
+                assert_eq!(row.size, Some(8192));
+                let listing = idx.list(check.to_str().unwrap());
+                assert_eq!(listing.entries.len(), 1);
+                levels.push(serde_json::json!({"size":row.size,"path":check,"entries":listing.entries.iter().map(|r|
+                    serde_json::json!({"name":r.name,"path":r.path,"isDir":r.is_dir,"size":if r.is_dir {size(Path::new(&r.path)).unwrap()} else {r.size},"quality":"exact","known":true,"sizeVerified":true})
+                ).collect::<Vec<_>>() }));
+                check.push("x");
+            }
+            println!(
+                "27 level import through production loop {:?}",
+                start.elapsed()
+            );
+            assert!(start.elapsed() < Duration::from_secs(2));
+            if std::env::var_os("SIFT_IMPORT_FRAMES").is_some() {
+                println!("IMPORT {}", serde_json::Value::Array(levels));
+            }
+            state.mute.store(true, Ordering::Release);
+            state.audit_after_ms.store(400, Ordering::Release);
+            fs::write(b.join("real"), []).unwrap();
+            wait(&|| size(&root) == Some(12288));
+            state.audit_after_ms.store(0, Ordering::Release);
+            fs::rename(a.join("file"), b.join("moved")).unwrap();
+            state.deleted(&a.join("file"));
+            wait(&|| size(&a) == Some(0));
+            state.deleted(&b.join("moved"));
+            wait(&|| size(&b) == Some(4096) && size(&root) == Some(12288));
+            fs::set_permissions(&b, fs::Permissions::from_mode(0)).unwrap();
+            state.request_audit();
+            wait(&|| idx.size(b.to_str().unwrap()).quality == sift_core::SizeQuality::Rejected);
+            assert!(!idx.size(root.to_str().unwrap()).exact);
+            fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
+            state.request_audit();
+            wait(&|| size(&b) == Some(4096));
+            manager.simulate_scan(8, false);
+            handle.join().unwrap();
+            let revision = idx.live_revision();
+            fs::remove_file(b.join("moved")).unwrap();
+            assert_eq!(revision, idx.live_revision());
+        });
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "isolated 4100 directory audit with real platform watcher"]
+    fn audit_cold_unchanged_then_same_size_replace() {
+        use sift_core::{ScanEvent, ScanId, ScanRequest};
+        let tmp = std::env::temp_dir().join(format!("sift-audit-{}", std::process::id()));
+        let root = tmp.join("tree");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        for i in 0..4100 {
+            fs::create_dir(root.join(i.to_string())).unwrap();
+        }
+        let neighbors = ["foo", "foo ", "近邻", "近邻\u{3000}"].map(|name| root.join(name));
+        for (i, p) in neighbors.iter().enumerate() {
+            fs::create_dir(p).unwrap();
+            fs::write(
+                p.join(if i % 2 == 0 { "file" } else { "real" }),
+                vec![0; 4096 * (1 + i % 2)],
+            )
+            .unwrap();
+        }
+        let file = root.join("0").join("file");
+        fs::write(&file, [0; 128]).unwrap();
+        let idx = FolderIndex::default();
+        idx.enable_spilled(sift_store::folder_db::FolderDb::open(tmp.join("db")).unwrap());
+        let mut w = idx.begin_scan().unwrap().unwrap();
+        let h = sift_scan::ScanEngine::new()
+            .scan(ScanRequest::new(ScanId(5), root.clone()))
+            .unwrap();
+        let mut paths = std::collections::HashMap::new();
+        while let Ok(e) = h.events.recv() {
+            match e {
+                ScanEvent::DirectoryListed { dir, .. } => {
+                    paths.insert(dir.key, dir.path.clone());
+                    w.listed(&dir).unwrap();
+                }
+                ScanEvent::DirectorySized {
+                    key,
+                    size,
+                    pending: false,
+                    ..
+                } => {
+                    w.sized(&paths[&key], size.physical, true).unwrap();
+                }
+                ScanEvent::Finished { .. } => break,
+                _ => {}
+            }
+        }
+        h.control().shutdown();
+        w.finish().unwrap();
+        let verify = |idx: &FolderIndex| {
+            assert_eq!(idx.size(root.to_str().unwrap()).size, Some(28672));
+            for (i, p) in neighbors.iter().enumerate() {
+                let key = p.to_str().unwrap();
+                assert_eq!(idx.size(key).size, Some(4096 * (1 + i as u64 % 2)));
+                let rows = read_entries(key, &LinkOwners::default()).unwrap().entries;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].name, if i % 2 == 0 { "file" } else { "real" });
+                assert_eq!(Some(rows[0].size), idx.size(key).size);
+            }
+        };
+        verify(&idx);
+        let revision = idx.live_revision();
+        let state = FsWatcherState::default();
+        state.mute.store(true, Ordering::Release);
+        let manager = ScanManager::default();
+        manager.simulate_scan(7, false);
+        let active = Arc::new(AtomicBool::new(true));
+        *state.root.lock().unwrap() = Some(root.clone());
+        let run = watch_job(root.clone(), 7, active.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let _stop = Stop(active.clone());
+            let h = scope.spawn(|| {
+                run(
+                    &manager,
+                    &state,
+                    &FetchQueue::default(),
+                    &idx,
+                    None,
+                    &|event, p| {
+                        if event == "fs://revision" && p["stale"] == false {
+                            let _ = tx.send(());
+                        }
+                    },
+                )
+            });
+            let result = (|| {
+                for _ in 0..2 {
+                    state.request_audit();
+                    rx.recv_timeout(Duration::from_secs(25)).ok()?;
+                }
+                assert!(!manager.analysis_stale());
+                assert_eq!(idx.live_revision(), revision);
+                let before = state.passes.load(Ordering::Acquire);
+                state.request_audit();
+                while state.passes.load(Ordering::Acquire) == before {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                fs::write(tmp.join("copy"), [1; 128]).unwrap();
+                fs::rename(tmp.join("copy"), &file).unwrap();
+                state.request_audit();
+                rx.recv_timeout(Duration::from_secs(25)).ok()?;
+                assert!(state.passes.load(Ordering::Acquire) >= before + 2);
+                assert!(manager.analysis_stale() && idx.analysis_blocked());
+                Some(())
+            })();
+            active.store(false, Ordering::Release);
+            h.join().unwrap();
+            result.unwrap();
+        });
+        verify(&idx);
+        drop(idx);
+        let cold = FolderIndex::default();
+        cold.enable_spilled(sift_store::folder_db::FolderDb::open(tmp.join("db")).unwrap());
+        verify(&cold);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn sibling_whitespace_unicode_live_and_cold() {
+        let t = std::env::temp_dir().join(format!("sift-path-{}", std::process::id()));
+        let root = t.join("root");
+        let db = t.join("index");
+        let paths = ["foo", "foo ", "近邻", "近邻\u{3000}"].map(|p| root.join(p));
+        for (i, d) in paths.iter().enumerate() {
+            fs::create_dir_all(d).unwrap();
+            fs::write(
+                d.join(if i % 2 == 0 { "file" } else { "real" }),
+                vec![0; 4096 * (1 + i % 2)],
+            )
+            .unwrap();
+        }
+        let links = LinkOwners::default();
+        for pass in 0..3 {
+            let idx = FolderIndex::default();
+            idx.enable_spilled(sift_store::folder_db::FolderDb::open(&db).unwrap());
+            if pass < 2 {
+                let updates = std::iter::once(&root)
+                    .chain(paths.iter())
+                    .map(|p| {
+                        let listing = read_entries(p.to_str().unwrap(), &links).unwrap();
+                        assert_eq!(Path::new(&listing.path), p);
+                        (
+                            listing.path,
+                            listing.entries.into_iter().map(FolderEntry::from).collect(),
+                        )
+                    })
+                    .collect();
+                idx.reconcile_live(idx.live_revision(), updates, &[])
+                    .unwrap();
+            }
+            for (i, p) in paths.iter().enumerate() {
+                let key = p.to_str().unwrap();
+                assert_eq!(
+                    idx.list(key).entries[0].name,
+                    if i % 2 == 0 { "file" } else { "real" }
+                );
+                assert_eq!(idx.size(key).size, Some(4096 * (1 + i as u64 % 2)));
+            }
+            assert_eq!(idx.size(root.to_str().unwrap()).size, Some(24576));
+            let wrong = idx.list(paths[0].to_str().unwrap()).entries;
+            assert!(idx
+                .reconcile_live(
+                    idx.live_revision(),
+                    vec![(paths[1].to_string_lossy().into_owned(), wrong)],
+                    &[]
+                )
+                .is_none());
+        }
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn owner_unlink_reassigns_once_across_generations() {
+        let root = std::env::temp_dir().join(format!("sift-unlink-{}", std::process::id()));
+        let dirs = ["a", "b", "c"].map(|p| root.join(p));
+        for d in &dirs {
+            fs::create_dir_all(d).unwrap();
+        }
+        let [a, b, c] = dirs.each_ref().map(|d| d.join("file"));
+        fs::write(&a, [0; 8192]).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        fs::hard_link(&a, &c).unwrap();
+        let ledger = LinkOwners::default();
+        let measure = |l: &LinkOwners| {
+            dirs.iter()
+                .map(|d| crate::explorer::recursive_size(d.to_str().unwrap(), l, || false).size)
+                .sum::<u64>()
+        };
+        assert_eq!(measure(&ledger), 8192);
+        fs::remove_file(&a).unwrap();
+        assert!(ledger.lost_owner(&HashSet::from([dirs[0].clone()])));
+        assert_eq!(measure(&ledger), 8192);
+        let next = LinkOwners::default();
+        assert_eq!(
+            crate::explorer::recursive_size(dirs[2].to_str().unwrap(), &next, || false).size,
+            8192
+        );
+        assert_eq!(measure(&next), 8192);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sparse_hardlinks_and_cycle() {
+        let root = std::env::temp_dir().join(format!("sift-links-{}", std::process::id()));
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("file"), [9; 13]).unwrap();
+        fs::hard_link(a.join("file"), a.join("link")).unwrap();
+        fs::hard_link(a.join("file"), b.join("cross")).unwrap();
+        fs::File::create(b.join("sparse"))
+            .unwrap()
+            .set_len(1 << 25)
+            .unwrap();
+        fs::write(b.join("empty"), []).unwrap();
+        std::os::unix::fs::symlink(&root, b.join("cycle")).unwrap();
+        let links = LinkOwners::default();
+        let idx = FolderIndex::default();
+        for p in [&a, &b, &root] {
+            refresh(&idx, p, &links);
+        }
+        let measured = crate::explorer::recursive_size(root.to_str().unwrap(), &links, || false);
+        assert!(!measured.partial);
+        assert_eq!(idx.size(root.to_str().unwrap()).size, Some(measured.size));
+        assert_eq!(idx.size(b.to_str().unwrap()).size, Some(0));
+        assert!(!safe_dir(&root, &b.join("cycle")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "real platform watcher, synthetic fixture only"]
+    fn deep_change_latency() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::env::temp_dir().join(format!("sift-live-test-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let root = fs::canonicalize(&base).unwrap();
+        let a = root.join("a");
+        let deep = a.join("x");
+        let b = root.join("b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("direct"), [2; 17]).unwrap();
+        let idx = FolderIndex::default();
+        let db = base.with_extension("db");
+        idx.enable_spilled(sift_store::folder_db::FolderDb::open(&db).unwrap());
+        let links = LinkOwners::default();
+        let (_watch, rx) = FsWatcherHandle::watch(root.clone()).unwrap();
+        for p in [&deep, &a, &b, &root] {
+            refresh(&idx, p, &links);
+        }
+        // Confirm delivery through the same deep directory before starting
+        // the clock. A fixed sleep can race platform watcher registration.
+        let marker = deep.join("ready");
+        let ready = Instant::now();
+        loop {
+            fs::write(&marker, [1]).unwrap();
+            match rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(FsEvent::Created(p) | FsEvent::Changed(p)) if p == marker => break,
+                other => assert!(
+                    ready.elapsed() < Duration::from_secs(5),
+                    "watcher not ready: {other:?}"
+                ),
+            }
+        }
+        fs::remove_file(marker).unwrap();
+        let mut timings = vec![];
+        let f = deep.join("file");
+        let g = b.join("moved");
+        let soak = std::env::var("SIFT_SOAK_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let start_run = Instant::now();
+        let mut rounds = 0;
+        while rounds < 4 || start_run.elapsed().as_secs() < soak {
+            rounds += 1;
+            for op in 0..6 {
+                let wall = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let start = Instant::now();
+                match op {
+                    0 => fs::write(&f, [1; 128]).unwrap(),
+                    1 => fs::write(&f, [2; 8192]).unwrap(),
+                    2 => fs::write(&f, []).unwrap(),
+                    3 => {
+                        fs::write(deep.join("tmp"), [3; 12288]).unwrap();
+                        fs::rename(deep.join("tmp"), &f).unwrap();
+                    }
+                    4 => fs::rename(&f, &g).unwrap(),
+                    _ => fs::remove_file(&g).unwrap(),
+                }
+                let mut received = vec![];
+                loop {
+                    std::thread::sleep(Duration::from_millis(160));
+                    let mut parents = HashSet::new();
+                    for ev in rx.try_iter() {
+                        received.push((start.elapsed(), ev.clone()));
+                        match ev {
+                            FsEvent::Changed(p) | FsEvent::Deleted(p) | FsEvent::Created(p) => {
+                                parents.insert(p.parent().unwrap().to_owned());
+                            }
+                            _ => panic!("lost notification"),
+                        }
+                    }
+                    if !parents.is_empty() {
+                        let updates = parents
+                            .into_iter()
+                            .filter(|d| d.starts_with(&root))
+                            .map(|dir| {
+                                let path = dir.to_string_lossy().into_owned();
+                                let rows = read_entries(&path, &links)
+                                    .unwrap()
+                                    .entries
+                                    .into_iter()
+                                    .map(FolderEntry::from)
+                                    .collect();
+                                (path, rows)
+                            })
+                            .collect();
+                        idx.reconcile_live(idx.live_revision(), updates, &[])
+                            .unwrap();
+                        fn check(idx: &FolderIndex, p: &Path) -> (u64, bool) {
+                            let mut sum = 0;
+                            let mut ok = true;
+                            let listing = idx.list(p.to_str().unwrap());
+                            let mut count = 0;
+                            for f in fs::read_dir(p).unwrap() {
+                                let f = f.unwrap();
+                                count += 1;
+                                let m = f.metadata().unwrap();
+                                let path = f.path();
+                                if m.is_dir() {
+                                    let (n, good) = check(idx, &path);
+                                    sum += n;
+                                    ok &= good;
+                                } else {
+                                    sum += m.blocks() * 512;
+                                    ok &= listing.entries.iter().any(|e| {
+                                        e.path == path.to_string_lossy()
+                                            && e.size == m.blocks() * 512
+                                    });
+                                }
+                            }
+                            (
+                                sum,
+                                ok && listing.entries.len() == count
+                                    && idx.size(p.to_str().unwrap()).size == Some(sum),
+                            )
+                        }
+                        if check(&idx, &root).1 {
+                            break;
+                        }
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(3),
+                        "op={op} events={received:?}"
+                    );
+                }
+                timings.push(start.elapsed().as_micros());
+                let paths = [&root, &a, &deep, &b].map(|p| p.to_string_lossy().into_owned());
+                let listings = paths.iter().map(|p| idx.list(p)).collect::<Vec<_>>();
+                println!(
+                    "FRAME {}",
+                    serde_json::json!({"epoch":1,"analysisStale":true,"wall":wall,"op":op,"revision":timings.len(),"storeRevision":idx.live_revision(),"stale":false,"rejected":[],"sizes":idx.sizes_batch(&paths),"listings":listings,"us":timings.last()})
+                );
+            }
+        }
+        timings.sort();
+        println!(
+            "{} mutations to verified Store in {:?} (us) {timings:?}",
+            timings.len(),
+            start_run.elapsed()
+        );
+        drop(idx);
+        let _ = fs::remove_file(db);
+        fs::remove_dir_all(base).unwrap();
     }
 }

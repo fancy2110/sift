@@ -18,6 +18,7 @@ fn main() {
         let parent = format!("/bench/d{d:06}");
         let entries = (0..ENTRIES)
             .map(|e| FolderEntry {
+                inode: 0,
                 name: format!("f{e:02}.log"),
                 path: format!("{parent}/f{e:02}.log"),
                 is_dir: false,

@@ -19,9 +19,11 @@ const TTL_MS = 30 * 60_000;
 /** Hard cap on retained folders: the cache is core data, not a leak. */
 const MAX_ENTRIES = 800;
 
+let generation = 0;
 let cache: Map<string, CachedSize> | null = null;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 /** Concurrent callers asking for the same folder share one walk. */
+const activeReads = new Set<Set<string>>();
 const inflight = new Map<string, Promise<void>>();
 
 function load(): Map<string, CachedSize> {
@@ -53,8 +55,22 @@ export async function sizesFor(
   paths: string[],
   force = false
 ): Promise<Map<string, number>> {
+  if (force) for (const path of paths) invalidateSizeScope(path);
+  const active = new Set(paths);
+  activeReads.add(active);
+  try {
+    const result = await readSizes(paths, force, active);
+    for (const path of result.keys()) if (!active.has(path)) result.delete(path);
+    return result;
+  } finally {
+    activeReads.delete(active);
+  }
+}
+
+async function readSizes(paths: string[], force: boolean, active: Set<string>) {
   const map = load();
   const now = Date.now();
+  const token = generation;
   const out = new Map<string, number>();
   const misses: string[] = [];
   for (const path of paths) {
@@ -64,13 +80,15 @@ export async function sizesFor(
   }
   // Hydrate from the backend's authoritative tree first; only walk what it
   // does not know (or when the user forces a rescan).
-  if (misses.length > 0) {
+  if (!force && misses.length > 0) {
     const peeked = await dirSizePeek(misses);
+    if (token !== generation) return new Map();
     for (const size of peeked) {
+      if (!active.has(size.path)) continue;
       // The backend's derived totals (sum of measured children) are good
       // enough to render immediately; exact=false lets a later walk improve
       // them without discarding an already known number.
-      if (size.verified) {
+      if (size.verified && (!size.quality || size.quality === 'exact')) {
         map.set(size.path, {
           size: size.size,
           at: now,
@@ -82,10 +100,13 @@ export async function sizesFor(
     }
   }
   const pending = misses.filter((path) => inflight.has(path) && !out.has(path));
-  const fresh = misses.filter((path) => !inflight.has(path) && !out.has(path));
+  const fresh = misses.filter((path) => active.has(path) && !inflight.has(path) && !out.has(path));
   if (fresh.length > 0) {
-    const request = dirSizesTree(fresh, true).then((sizes: Awaited<ReturnType<typeof dirSizesTree>>) => {
+    const request = dirSizesTree(fresh, force).then((sizes: Awaited<ReturnType<typeof dirSizesTree>>) => {
+      if (token !== generation) return;
       for (const size of sizes) {
+        if (!active.has(size.path)) continue;
+        if (size.quality === 'rejected') { map.delete(size.path); continue; }
         map.set(size.path, {
           size: size.size,
           at: now,
@@ -98,7 +119,7 @@ export async function sizesFor(
     for (const path of fresh) {
       inflight.set(
         path,
-        request.finally(() => inflight.delete(path))
+        request.catch(() => undefined).finally(() => { if (token === generation && active.has(path)) inflight.delete(path); })
       );
     }
     await request;
@@ -109,9 +130,9 @@ export async function sizesFor(
     // Someone else is already walking this folder: wait for that result.
     await inflight.get(path)?.catch(() => undefined);
     const hit = map.get(path);
-    if (hit) out.set(path, hit.size);
+    if (hit?.verified) out.set(path, hit.size);
   }
-  return out;
+  return token === generation ? out : new Map();
 }
 
 /** Record a size that is already known (e.g. a volume's used bytes) without
@@ -171,7 +192,21 @@ export function debitSizes(items: { path: string; bytes: number }[]): void {
 }
 
 /** Drop every cached total (manual rescan, or after a cleanup). */
-export function clearSizeCache(): void {
+export function resetSizes() {
+  generation++;
+  inflight.clear();
   load().clear();
-  void clearSizeTree();
+}
+
+export function invalidateSizeScope(path: string) {
+  for (const read of activeReads) {
+    for (const key of read) if (isAncestor(path, key)) read.delete(key);
+  }
+  for (const key of load().keys()) if (isAncestor(path, key)) load().delete(key);
+  for (const key of inflight.keys()) if (isAncestor(path, key)) inflight.delete(key);
+}
+
+export async function clearSizeCache() {
+  resetSizes();
+  await clearSizeTree();
 }

@@ -349,7 +349,7 @@
           ></span>
         </span>
       {:else}
-        <span class="card-big num">{formatSize(store.totalReclaimable)}</span>
+        <span class="card-big num">{store.analysisStale ? t('env.status.stale') : formatSize(store.totalReclaimable)}</span>
         <span class="card-sub">{t('home.card.dashboardSub')}</span>
       {/if}
     </button>
@@ -357,8 +357,8 @@
     <button class="hub-card" onclick={() => store.goSub('smart')} in:fly={intro({ y: 26, duration: 520, delay: 480, easing: cubicOut })}>
       <span class="card-glyph glyph-violet"><Icon name="brain" size={19} /></span>
       <span class="card-title">{t('home.card.smart')}</span>
-      <span class="card-big num">{formatSize(store.safeReclaimable)}</span>
-      <span class="card-sub">{t('home.card.smartSub', [store.pendingReviewCount])}</span>
+      <span class="card-big num">{store.analysisStale ? t('env.status.stale') : formatSize(store.safeReclaimable)}</span>
+      <span class="card-sub">{store.analysisStale ? t('tray.scan') : t('home.card.smartSub', [store.pendingReviewCount])}</span>
     </button>
 
     <button class="hub-card" onclick={() => store.goSub('explorer')} in:fly={intro({ y: 26, duration: 520, delay: 540, easing: cubicOut })}>

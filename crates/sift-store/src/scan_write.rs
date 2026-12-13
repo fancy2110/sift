@@ -1,0 +1,560 @@
+//! One WAL writer per ordinary scan. The read connection continues serving the
+//! previous generation until COMMIT. Dropping a cancelled or failed writer
+//! rolls back the generation, including all EOF edge differences.
+use super::{now_ms, FolderIndex, HashMap, HashSet, Ordering};
+use rusqlite::{params, Connection, Result};
+use sift_core::DirectorySummary;
+use std::{path::Path, time::Instant};
+
+#[derive(Default, Debug, serde::Serialize)]
+pub struct ScanMetrics {
+    pub directories: u64,
+    pub selects: u64,
+    pub select_ns: u64,
+    pub writes: u64,
+    pub write_ns: u64,
+    pub commits: u64,
+    pub commit_ns: u64,
+    pub recompute_ns: u64,
+    // No LRU reads or pending-buffer flushes in this writer.
+    pub lru_misses: u64,
+    pub flushes: u64,
+}
+
+#[derive(Default)]
+struct Page {
+    direct: u64,
+    signature: u64,
+    more: bool,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct Packed {
+    names: String,
+    rows: Vec<(u32, bool, u64, u64, i64)>,
+}
+impl Packed {
+    pub(super) fn expand(&self, parent: &str) -> Vec<super::FolderEntry> {
+        let mut start = 0;
+        let prefix = parent.trim_end_matches('/');
+        self.rows
+            .iter()
+            .map(|&(end, is_dir, inode, size, mtime)| {
+                let name = &self.names[start..end as usize];
+                start = end as usize;
+                let mut path = String::with_capacity(prefix.len() + 1 + name.len());
+                path.push_str(prefix);
+                path.push('/');
+                path.push_str(name);
+                super::FolderEntry {
+                    path,
+                    name: name.into(),
+                    is_dir,
+                    inode,
+                    size,
+                    modified_ms: Some(mtime),
+                }
+            })
+            .collect()
+    }
+}
+
+// Reserve space separately for root and focus, even on large scans.
+// Budget counts payload and path overhead. The directory cap also bounds
+// map overhead. Never publish a prefix when later pages exceed the budget.
+#[derive(Default)]
+struct Warm {
+    focus: String,
+    root: String,
+    bytes: usize,
+    listings: HashMap<String, Packed>,
+}
+impl Warm {
+    fn page(&mut self, dir: &DirectorySummary, continuation: bool) {
+        let p = &dir.path;
+        if self.root.is_empty() {
+            self.root = p.clone();
+        }
+        let priority = p == &self.root || p == &self.focus;
+        if continuation && !self.listings.contains_key(p) {
+            return;
+        }
+        // If this directory is listed twice, drop its previous image even
+        // when we cannot admit the new image.
+        if !continuation && (self.listings.len() >= 512 || self.bytes >= 3 << 20) {
+            self.listings.remove(p);
+            if !priority || self.listings.len() >= 513 {
+                return;
+            }
+        }
+        let names = dir.entries.iter().map(|e| e.name.len()).sum::<usize>();
+        let cost = dir.entries.len() * std::mem::size_of::<(u32, bool, u64, u64, i64)>()
+            + names
+            + 2 * p.len()
+            + 256;
+        if self.bytes + cost > if priority { 5 << 20 } else { 3 << 20 } {
+            self.listings.remove(p);
+            return;
+        }
+        self.bytes += cost;
+        if !continuation {
+            self.listings.insert(p.clone(), Packed::default());
+        }
+        let rows = self.listings.get_mut(p).unwrap();
+        rows.names.reserve_exact(names);
+        rows.rows.reserve_exact(dir.entries.len());
+        for e in &dir.entries {
+            rows.names.push_str(&e.name);
+            rows.rows.push((
+                rows.names.len() as u32,
+                e.is_dir,
+                e.inode,
+                e.size.contribution(cfg!(unix)),
+                e.mtime_ms,
+            ));
+        }
+    }
+}
+
+pub struct ScanWrite<'a> {
+    warm: Warm,
+    index: &'a FolderIndex,
+    conn: Connection,
+    parents: HashSet<String>,
+    live: HashSet<String>,
+    pending: HashMap<String, Page>,
+    metrics: ScanMetrics,
+    failed: bool,
+    now: i64,
+}
+
+impl FolderIndex {
+    pub fn begin_scan(&self) -> Result<Option<ScanWrite<'_>>> {
+        // The spill thread can still be waiting for its gate after the handle
+        // is published. Starting a second writer then could race its CLEAR.
+        if self.spill.draining.load(Ordering::Acquire) {
+            let lock = self.spill.gate.lock().unwrap();
+            drop(
+                self.spill
+                    .drained
+                    .wait_while(lock, |_| self.spill.draining.load(Ordering::Acquire))
+                    .unwrap(),
+            );
+        }
+        if self.db().is_some() && !self.is_spilled() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let Some(path) = self.db().and_then(|d| d.path) else {
+            return Ok(None);
+        };
+        // Acknowledge a failed *previous* batch. Start this one only after a
+        // successful fresh barrier so a poison flag cannot cross generations.
+        if !self.commit_revision() && !self.commit_revision() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL;PRAGMA cache_size=-1024;PRAGMA temp_store=FILE;
+            BEGIN IMMEDIATE; CREATE TEMP TABLE seen(parent TEXT,child TEXT,PRIMARY KEY(parent,child)) WITHOUT ROWID;")?;
+        let start = Instant::now();
+        let keys = |sql: &str| -> Result<HashSet<String>> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect()
+        };
+        // Indexed parent projection proves the absence of old edges for
+        // leaves. Only actual parents need to fetch their previous set.
+        let parents = keys("SELECT DISTINCT parent FROM nodes WHERE parent IS NOT NULL")?;
+        let live = keys("SELECT path FROM live")?;
+        let metrics = ScanMetrics {
+            selects: 2,
+            select_ns: start.elapsed().as_nanos() as u64,
+            ..Default::default()
+        };
+        Ok(Some(ScanWrite {
+            warm: Warm::default(),
+            index: self,
+            conn,
+            parents,
+            live,
+            pending: HashMap::new(),
+            metrics,
+            failed: false,
+            now: now_ms(),
+        }))
+    }
+}
+impl ScanWrite<'_> {
+    pub fn set_focus(&mut self, path: &Path) {
+        self.warm.focus = path.to_string_lossy().into_owned();
+    }
+    pub fn listed(&mut self, dir: &DirectorySummary) -> Result<()> {
+        if self.failed {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.failed = true;
+        let start = Instant::now();
+        let path = &dir.path;
+        let page = self.pending.entry(path.clone()).or_default();
+        self.warm.page(dir, page.more);
+        let streamed = page.more || dir.more;
+        if !page.more {
+            self.metrics.directories += 1;
+            // Children were registered when their parent was listed.
+            if self.metrics.directories == 1 {
+                self.conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO nodes(path,parent,is_dir) VALUES(?1,?2,1)",
+                    )?
+                    .execute(params![
+                        path,
+                        Path::new(path).parent().and_then(Path::to_str)
+                    ])?;
+                self.metrics.writes += 1;
+            }
+            if self.live.remove(path) {
+                self.conn
+                    .prepare_cached("DELETE FROM live WHERE path=?1")?
+                    .execute([path])?;
+                self.metrics.writes += 1;
+            }
+        }
+        page.signature ^= dir.signature;
+        page.more = dir.more;
+        let mut dirs = HashSet::new();
+        if dir.dir_count != 0 {
+            let mut insert = self.conn.prepare_cached(
+                "INSERT OR IGNORE INTO nodes(path,parent,is_dir) VALUES(?1,?2,1)",
+            )?;
+
+            for e in &dir.entries {
+                if e.name.is_empty()
+                    || e.name == "."
+                    || e.name == ".."
+                    || e.name.contains(std::path::MAIN_SEPARATOR)
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                if e.is_dir {
+                    let child = Path::new(path).join(&e.name);
+                    let child = child.to_str().ok_or(rusqlite::Error::InvalidQuery)?;
+                    insert.execute(params![child, path])?;
+                    self.metrics.writes += 1;
+                    if streamed {
+                        self.conn
+                            .prepare_cached("INSERT OR IGNORE INTO seen VALUES(?1,?2)")?
+                            .execute(params![path, child])?;
+                        self.metrics.writes += 1;
+                    } else if self.parents.contains(path) {
+                        dirs.insert(child.to_owned());
+                    }
+                } else {
+                    page.direct = page.direct.saturating_add(e.size.contribution(cfg!(unix)));
+                }
+            }
+        } else {
+            for e in &dir.entries {
+                page.direct = page.direct.saturating_add(e.size.contribution(cfg!(unix)));
+            }
+        }
+        let mut read_ns = 0;
+        if !dir.more && self.parents.remove(path) {
+            let t = Instant::now();
+            let sql = if streamed {
+                "SELECT path FROM nodes WHERE parent=?1 AND path NOT IN (SELECT child FROM seen WHERE parent=?1)"
+            } else {
+                "SELECT path FROM nodes WHERE parent=?1"
+            };
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            let gone = stmt
+                .query_map([path], |r| r.get::<_, String>(0))?
+                .filter(|p| !p.as_ref().is_ok_and(|p| dirs.contains(p)))
+                .collect::<Result<Vec<_>>>()?;
+            read_ns = t.elapsed().as_nanos() as u64;
+            self.metrics.selects += 1;
+            self.metrics.select_ns += read_ns;
+            for child in gone {
+                for removed in crate::folder_db::delete_subtree(&self.conn, &child)? {
+                    self.warm.listings.remove(&removed);
+                }
+            }
+        }
+        self.metrics.write_ns += start.elapsed().as_nanos() as u64 - read_ns;
+        self.failed = false;
+        Ok(())
+    }
+    pub fn sized(&mut self, path: &str, size: u64, exact: bool) -> Result<()> {
+        if self.failed {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.failed = true;
+        let start = Instant::now();
+        if let Some(page) = self.pending.remove(path) {
+            if page.more {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files,signature)
+             VALUES(?1,?2,?3,?3,?4,?5,?6) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,direct_files=excluded.direct_files,signature=excluded.signature")?
+             .execute(params![path,size,exact,self.now,page.direct,page.signature as i64])?;
+        } else {
+            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms")?.execute(params![path,size,exact,self.now])?;
+        }
+        self.metrics.writes += 1;
+        self.metrics.write_ns += start.elapsed().as_nanos() as u64;
+        self.failed = false;
+        Ok(())
+    }
+    pub fn reject(&mut self, path: &str) -> Result<()> {
+        if self.failed {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.failed = true;
+        self.warm.listings.remove(path);
+        if self.pending.remove(path).is_some_and(|p| p.more) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.conn
+            .execute("DELETE FROM sizes WHERE path=?1", [path])?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO live(path,revision,at_ms,rejected) VALUES(?1,?2,?3,1)",
+            params![path, self.index.revision() + 1, self.now],
+        )?;
+        self.failed = false;
+        Ok(())
+    }
+    pub fn finish(mut self) -> Result<ScanMetrics> {
+        if self.failed || !self.pending.is_empty() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let t = Instant::now();
+        crate::folder_db::recompute_in_transaction(&self.conn)?;
+        self.metrics.recompute_ns = t.elapsed().as_nanos() as u64;
+        let idx = self.index;
+        let _view = idx.visibility.write().unwrap();
+        let _gate = idx.spill.gate.lock().unwrap();
+        let rev = idx
+            .revision()
+            .max(idx.size_revision.load(Ordering::Acquire))
+            + 1;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('revision',?1)",
+            [rev.to_string()],
+        )?;
+        let t = Instant::now();
+        self.conn.execute_batch("COMMIT")?;
+        self.metrics.commits = 1;
+        self.metrics.commit_ns = t.elapsed().as_nanos() as u64;
+        idx.evict_scan_cache();
+        for (path, rows) in self.warm.listings {
+            idx.cache_listing(
+                &path,
+                &path,
+                super::ListingRows::Scan(std::sync::Arc::new(rows)),
+                self.now,
+            );
+        }
+        idx.has_live.store(true, Ordering::Release);
+        idx.live.store(rev, Ordering::Release);
+        idx.revision.store(rev, Ordering::Release);
+        idx.size_revision.store(rev, Ordering::Release);
+        *idx.rejected.lock().unwrap() = idx.db().unwrap().rejected();
+        Ok(self.metrics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folder_db::FolderDb;
+    use sift_core::{ByteSize, NodeKey};
+    fn open(path: &Path) -> FolderIndex {
+        let i = FolderIndex::default();
+        i.enable_spilled(FolderDb::open(path).unwrap());
+        i
+    }
+    fn listing(path: &str) -> DirectorySummary {
+        DirectorySummary::new(
+            NodeKey::from_path(Path::new(path)),
+            path,
+            ByteSize::ZERO,
+            0,
+            0,
+            vec![],
+        )
+    }
+    #[test]
+    fn bounded_priority_and_no_prefix_on_overflow() {
+        let mut warm = Warm::default();
+        for i in 0..600 {
+            warm.page(&listing(&format!("/d{i}")), false);
+        }
+        assert_eq!(warm.listings.len(), 512);
+        warm.focus = "/focus".into();
+        warm.page(&listing("/focus"), false);
+        assert!(warm.listings.contains_key("/focus"));
+        assert!(warm.listings.contains_key("/d0"));
+        warm.bytes = 5 << 20;
+        warm.page(&listing("/focus"), true);
+        assert!(!warm.listings.contains_key("/focus"));
+    }
+
+    #[test]
+    fn warm_pages_publish_only_on_commit_and_yield_to_live() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("db");
+        let i = open(&path);
+        let p = "/test";
+        let mut d = listing(p);
+        d.entries.push(sift_core::DirectoryEntry::new(
+            d.key,
+            "a",
+            false,
+            ByteSize::ZERO,
+            42,
+            false,
+            false,
+        ));
+        d.entries[0].inode = u64::MAX;
+        d.more = true;
+        let mut w = i.begin_scan().unwrap().unwrap();
+        w.listed(&d).unwrap();
+        assert!(i.list(p).entries.is_empty());
+        d.entries[0].name = "b".into();
+        d.more = false;
+        w.listed(&d).unwrap();
+        w.sized(p, 0, true).unwrap();
+        w.finish().unwrap();
+        let rows = i.list(p).entries;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].path, "/test/b");
+        assert_eq!(rows[0].inode, u64::MAX);
+        let mut w = i.begin_scan().unwrap().unwrap();
+        w.listed(&d).unwrap();
+        drop(w);
+        assert_eq!(i.list(p).entries, rows);
+        i.reconcile_live(i.live_revision(), vec![(p.into(), vec![])], &[])
+            .unwrap();
+        assert!(i.list(p).entries.is_empty());
+        assert!(i.size(p).verified);
+        assert!(open(&path).size(p).verified);
+    }
+    #[test]
+    fn spill_gate_precedes_generation() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("db");
+        let i = FolderIndex::default();
+        let lock = i.spill.gate.lock().unwrap();
+        i.spill(&path).unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let i = &i;
+            let h = scope.spawn(move || {
+                tx.send(()).unwrap();
+                let mut w = i.begin_scan().unwrap().unwrap();
+                w.listed(&listing("/test")).unwrap();
+                w.sized("/test", 42, true).unwrap();
+                w.finish().unwrap();
+            });
+            rx.recv().unwrap();
+            drop(lock);
+            h.join().unwrap();
+        });
+        assert_eq!(i.size("/test").size, Some(42));
+        assert_eq!(open(&path).size("/test").size, Some(42));
+    }
+    #[test]
+    fn single_last_page_commit_and_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("db");
+        let i = open(&path);
+        let c = Connection::open(&path).unwrap();
+        let p = "/test/a";
+        c.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON sizes WHEN new.path='/test/a' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        for paged in [false, true] {
+            let mut w = i.begin_scan().unwrap().unwrap();
+            let mut d = listing(p);
+            if paged {
+                d.more = true;
+                w.listed(&d).unwrap();
+                d.more = false;
+            }
+            w.listed(&d).unwrap();
+            assert!(w.sized(p, 4096, true).is_err());
+            assert!(w.finish().is_err());
+            assert_eq!(i.size(p).size, None);
+            assert_eq!(open(&path).size(p).size, None);
+        }
+        i.apply(p, p, Vec::new());
+        i.apply_measured_size(p, 4096, true);
+        assert!(i.finish_scan().is_err());
+        assert!(!i.size(p).verified);
+        c.execute_batch("DROP TRIGGER fail").unwrap();
+        let save = |bytes| {
+            let mut w = i.begin_scan()?.unwrap();
+            w.listed(&listing(p))?;
+            w.sized(p, bytes, true)?;
+            w.finish()
+        };
+        save(4096).unwrap();
+        c.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON meta WHEN new.key='revision' BEGIN SELECT RAISE(ABORT,'commit'); END;").unwrap();
+        assert!(save(8192).is_err());
+        assert_eq!(i.size(p).size, Some(4096));
+        assert_eq!(open(&path).size(p).size, Some(4096));
+        c.execute_batch("DROP TRIGGER fail").unwrap();
+        save(8192).unwrap();
+        assert_eq!(open(&path).size(p).size, Some(8192));
+        // Deferred FK fails at COMMIT itself, after every write succeeded.
+        let w = i.begin_scan().unwrap().unwrap();
+        w.conn.execute_batch("CREATE TEMP TABLE required(id INTEGER PRIMARY KEY);CREATE TEMP TABLE dep(ref INTEGER REFERENCES required(id) DEFERRABLE INITIALLY DEFERRED);INSERT INTO dep VALUES(1);").unwrap();
+        assert!(w.finish().is_err());
+        assert_eq!(open(&path).size(p).size, Some(8192));
+        let memory = FolderIndex::default();
+        memory.apply(p, p, vec![]);
+        assert!(memory.snapshot_to(&path.join("not-a-directory")).is_err());
+        assert!(memory.snapshot_dirty());
+        assert!(memory.snapshot_to(&t.path().join("good.gz")).unwrap());
+    }
+    #[test]
+    fn interrupted_page_preserves_children_and_scoped_refresh_keeps_sibling() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("db");
+        let i = open(&path);
+        let mut w = i.begin_scan().unwrap().unwrap();
+        let mut d = listing("/test");
+        d.dir_count = 2;
+        for p in ["a", "b"] {
+            d.entries.push(sift_core::DirectoryEntry::new(
+                NodeKey::from_path(Path::new(p)),
+                p,
+                true,
+                ByteSize::ZERO,
+                0,
+                true,
+                false,
+            ));
+        }
+        w.listed(&d).unwrap();
+        for p in ["/test/a", "/test/b"] {
+            w.listed(&listing(p)).unwrap();
+            w.sized(p, 4096, true).unwrap();
+        }
+        w.sized("/test", 8192, true).unwrap();
+        w.finish().unwrap();
+        i.invalidate("/test/a");
+        assert!(i.commit_revision());
+        assert_eq!(i.size("/test/b").size, Some(4096));
+        assert_eq!(open(&path).size("/test/b").size, Some(4096));
+        let mut w = i.begin_scan().unwrap().unwrap();
+        let mut page = listing("/test");
+        page.more = true;
+        w.listed(&page).unwrap();
+        assert!(w.finish().is_err());
+        assert_eq!(open(&path).size("/test/b").size, Some(4096));
+        let mut w = i.begin_scan().unwrap().unwrap();
+        w.listed(&page).unwrap();
+        page.more = false;
+        w.listed(&page).unwrap();
+        w.sized("/test", 0, true).unwrap();
+        w.finish().unwrap();
+        assert_eq!(open(&path).size("/test/b").size, None);
+    }
+}

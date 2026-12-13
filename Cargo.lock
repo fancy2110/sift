@@ -3956,6 +3956,7 @@ dependencies = [
  "sift-analyze",
  "sift-apps",
  "sift-core",
+ "sift-platform",
  "sift-scan",
  "tempfile",
 ]
