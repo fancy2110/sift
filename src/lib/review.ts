@@ -35,7 +35,11 @@ export function uniqueTargets(items: Finding[]) {
 
 export function receiptMatches(items: Finding[], results: DeleteResultItem[]) {
   const paths = new Set(items.map(item => item.path));
-  return results.length === items.length && results.every(row =>
-    paths.delete(row.path) && typeof row.ok === 'boolean' && typeof row.cancelled === 'boolean' &&
-    !(row.ok && row.cancelled) && row.error !== 'err.cleanupInterrupted');
+  return results.length === items.length && results.every(row => {
+    if (!paths.delete(row.path) || typeof row.ok !== 'boolean' || typeof row.cancelled !== 'boolean') return false;
+    if (row.ok) return !row.cancelled && (row.error == null || row.error === '');
+    // Cancellation identifies an unattempted item even without an error message.
+    if (row.cancelled) return row.error == null || row.error === 'err.cleanupCancelled';
+    return typeof row.error === 'string' && row.error.trim().length > 0 && row.error !== 'err.cleanupInterrupted';
+  });
 }

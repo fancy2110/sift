@@ -17,9 +17,9 @@
 |命令|结果|
 |---|---|
 |`pnpm check`|通过，Svelte 0 错误 0 警告，8 种语言各 587 个键及占位符一致|
-|`pnpm build`|通过，Vite 提示主 JS 533.94 kB 超过默认 500 kB 提示线|
+|`pnpm build`|通过，Vite 提示 HomeView 同时静态和动态导入，主 JS 534.61 kB 超过默认 500 kB 提示线|
 |`node scripts/scan-regression.cjs`|通过，含旧批次、方法、对象、代、权限、未核实、重叠路径和异常回执|
-|`NODE_PATH=/tmp/sift-feedback.GfRasq/node_modules node scripts/cleanup-review.cjs`|9 场景通过。混合结果、停止竞态、永久授权与实际方法、丢回执、失效、全失败、授权取消及错选、换卷、同名替换。覆盖历史和任务入口、Tab 面板隔离、方向键、空格、Enter、Esc、简中浅色及俄语深色小窗|
+|`NODE_PATH=/tmp/sift-feedback.GfRasq/node_modules node scripts/cleanup-review.cjs`|13 场景通过。混合结果、停止竞态、永久授权与实际方法、丢回执、成功带错误、失败无原因、失效、全失败、授权取消及错选、跳过权限、系统限制、换卷、同名替换。覆盖历史和任务入口、Tab 面板隔离、方向键、空格、Enter、Esc、简中浅色及俄语深色小窗|
 |`NODE_PATH=/tmp/sift-feedback.GfRasq/node_modules node scripts/scan-feedback.cjs`|通过，含扫描终态、分析失败、两卷过期后单次重扫、601 项、分页返回及空文件|
 |`NODE_PATH=/tmp/sift-feedback.GfRasq/node_modules node scripts/scan-restore.cjs`|通过，含离线核实、分步恢复权限、迟到事件、18 层路径、980×640 与 1280×832|
 |`cargo test -p sift --lib`|81 通过，0 失败，8 个原有 ignored|
@@ -29,6 +29,12 @@
 |`git diff --check`|通过|
 
 首轮检查发现变量遮蔽、无障碍告警、显式开扫时仍显示旧列表、关预览后手动路径滚动被重置，以及新增回归夹具的变量冲突和 TS 模块转译问题。均修正后复跑通过。最终复核界面另加了永久回执不得出现回收站字样的断言并复跑。
+
+## 独立验收后的复测
+
+针对 `b1f9608` 的两项反馈，补充断言先复现了成功回执附带错误时仍计入成功的问题。修复后，此类冲突和未取消却缺少失败原因的回执均进入待核实状态，不显示成功或处理体积。关闭后清理保持禁用，直到新一轮完整扫描分析成功。明确取消的未尝试项仍可保留。
+
+跳过唯一授权请求或只有系统限制时，首页部分结果提示保留权限详情入口。已验证未读数、只读说明、Esc 焦点回位和手动重扫原范围一次。仅用户跳过的目录不会被标为系统保护。
 
 ## 边界与待验收
 

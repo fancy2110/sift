@@ -12,8 +12,9 @@ function fixture(language, setting) {
   test.answer = (...statuses) => {
     const batch = test.jobs.at(-1);
     test.done({ method: batch.permanent ? 'delete' : 'trash',
-      results: statuses.map((status, i) => ({ path: batch.items[i].path, ok: status === 'ok',
-        cancelled: status === 'stop', error: status === 'fail' ? 'fixture denied' : null })) });
+      results: statuses.map((status, i) => ({ path: batch.items[i].path,
+        ok: status === 'ok' || status === 'ok-with-error', cancelled: status === 'stop',
+        error: status === 'fail' || status === 'ok-with-error' ? 'fixture denied' : null })) });
   };
   window.__TAURI_INTERNALS__.invoke = async (name, args) => {
     if (name === 'plugin:dialog|open') return test.picks.shift();
@@ -42,7 +43,8 @@ function fixture(language, setting) {
   const browser = await chromium.launch({channel:'chrome',headless:true});
   const errors = [];
   try {
-    for (const scenario of ['mixed','race','permanent','lost','stale','failed','partial','switch','replace']) {
+    const uncertain = ['lost', 'ok-with-error', 'fail-without-error'];
+    for (const scenario of ['mixed','race','permanent',...uncertain,'stale','failed','partial','switch','replace','skip','system']) {
       const permanent = scenario === 'permanent';
       const page = await browser.newPage({viewport:{width:980,height:640},
         colorScheme: permanent?'dark':'light', reducedMotion:'reduce'});
@@ -74,6 +76,39 @@ function fixture(language, setting) {
         await act(()=>test.finish({cancelled:true}));
         await page.waitForFunction(()=>test.starts.length === 2);
         assert.deepEqual(await act(()=>test.starts.map(s=>s.root)),['/Synthetic/Small','/Synthetic/Large']);
+      } else if (scenario === 'skip' || scenario === 'system') {
+        if (scenario === 'skip') {
+          await act(()=>test.batch({permissions:[{id:'p',name:'locked',path:'/Synthetic/Small/locked',tcc:true}]}));
+          await act(()=>test.finish());
+          await click('.hub-cta');
+          await page.locator('.sp-confirm:disabled').waitFor();
+          await click('.sched-banner-btn');
+          await click('.perm-card .perm-btn:not(.primary)');
+          await page.locator('.perm-card').waitFor({state:'detached'});
+          assert.deepEqual(await act(()=>test.grants.map(g=>g.granted)),[false]);
+          await page.keyboard.press('Escape');
+          await click('.sp-back');
+        } else {
+          await act(()=>test.finish({progress:{...test.progress,denied:1}}));
+        }
+        await page.locator('.hub-cta').filter({hasText:'查看 3 条建议'}).waitFor();
+        assert.equal(await page.locator('.drawer-tab').count(),0);
+        const details = page.locator('.hub-detail button[aria-haspopup=dialog]');
+        await details.press('Enter');
+        const drawer = page.locator('.drawer[open]');
+        await drawer.filter({hasText:'1 处未读'}).waitFor();
+        assert.match(await drawer.innerText(),/只读/);
+        assert.equal(await drawer.locator('.perm-card').count(),0);
+        if (scenario === 'system') assert.match(await drawer.innerText(),/系统保护/);
+        else assert.doesNotMatch(await drawer.innerText(),/系统保护/);
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(()=>document.activeElement.matches('.hub-detail button'));
+        await page.locator('.drawer').waitFor({state:'detached'});
+        await details.click();
+        assert.equal(await act(()=>test.starts.length),1);
+        await drawer.getByRole('button',{name:'重新扫描',exact:true}).click();
+        await page.waitForFunction(()=>test.starts.length===2);
+        assert.deepEqual(await act(()=>test.starts.map(s=>s.root)),['/Synthetic/Small','/Synthetic/Small']);
       } else {
         await act(()=>test.finish());
         await page.locator('.hub-cta.secondary').waitFor();
@@ -160,6 +195,7 @@ function fixture(language, setting) {
               assert.equal(await page.locator('dialog[open] button').count(),0);
               await act(()=>test.answer('ok','ok'));
             } else if (scenario === 'lost') await act(()=>test.answer('ok'));
+            else if (uncertain.includes(scenario)) await page.evaluate(s=>test.answer('ok',s,'ok'),scenario);
             else if (scenario === 'failed') await act(()=>test.answer('fail','fail','fail'));
             else {
               await click('dialog[open] footer button');
@@ -168,8 +204,13 @@ function fixture(language, setting) {
               else await act(()=>test.answer('ok','ok','ok'));
             }
             const expected = {mixed:'成功 1 · 失败 1 · 未处理 1',race:'成功 3 · 失败 0 · 未处理 0',
-              failed:'成功 0 · 失败 3 · 未处理 0',lost:'结果待核实',permanent:'Успешно 2'};
-            await page.locator('dialog[open]').filter({hasText:expected[scenario]}).waitFor();
+              failed:'成功 0 · 失败 3 · 未处理 0',permanent:'Успешно 2'};
+            const unknown = uncertain.includes(scenario);
+            await page.locator('dialog[open]').filter({hasText:unknown?'结果待核实':expected[scenario]}).waitFor();
+            if (unknown) {
+              assert.doesNotMatch(await page.locator('dialog[open]').innerText(),/成功|处理体积|✓/);
+              assert.equal(await page.locator('dialog[open] .execute').count(),0);
+            }
             if (permanent) {
               const receipt = await page.locator('dialog[open]').innerText();
               assert.match(receipt,/Удалить навсегда/);
@@ -178,11 +219,19 @@ function fixture(language, setting) {
             await page.keyboard.press('Escape');
             await click('#tab-smart');
             assert.equal(await page.locator('.check-box[aria-checked=true]').count(),scenario==='mixed'?1:0);
-            if (scenario==='lost') assert(await page.locator('.sp-confirm').isDisabled());
+            if (unknown) {
+              assert(await page.locator('.sp-confirm').isDisabled());
+              assert.equal(await page.locator('.check-box:enabled').count(),0);
+              await click('.smart-scroll .sched-banner-btn');
+              await page.waitForFunction(()=>test.starts.length===2);
+              assert(await page.locator('.sp-confirm').isDisabled());
+              await act(()=>test.finish());
+              await page.locator('.sp-confirm:enabled').waitFor();
+            }
           }
         }
       }
-      assert.equal(await act(()=>test.jobs.length),['partial','switch','stale','replace'].includes(scenario)?0:1);
+      assert.equal(await act(()=>test.jobs.length),['partial','switch','stale','replace','skip','system'].includes(scenario)?0:1);
       assert.deepEqual(errors,[]);
       console.log(scenario,'OK');
       await page.close();

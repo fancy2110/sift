@@ -42,7 +42,8 @@
       out:fly={{ x: 380, duration: 220, easing: cubicOut }}
     >
       <header class="drawer-head">
-        <span class="drawer-title">{t('permission.heading', [store.permissionRequests.length])}</span>
+        <span class="drawer-title">{store.permissionRequests.length
+          ? t('permission.heading', [store.permissionRequests.length]) : t('permission.title')}</span>
         <div class="head-actions">
           {#if grantable.length}
             <button type="button" class="head-btn" onclick={() => store.skipAllPermissions()}>
@@ -64,12 +65,11 @@
         {#if store.permissionError}<p class="ro-foot" role="alert">{store.permissionError}</p>{/if}
         <p class="ro-foot">{t('batch.unread', [store.unread])} · {t('batch.readonly')}</p>
         {#if store.permissionTarget}<p class="ro-foot">{store.permissionTarget}</p>{/if}
-        {#if (!store.permissionRequests.length && store.unread) || (store.permissionTarget && !grantable.some(req => req.path === store.permissionTarget))}
+        {#if (!store.permissionRequests.length && store.unread && !store.onlySkippedUnread) || (store.permissionTarget && !grantable.some(req => req.path === store.permissionTarget))}
           <p class="ro-foot">{t('permission.systemFoot')}</p>
         {/if}
         {#if store.analysisStale}
           <p class="ro-foot" role="status">{t('home.scan.outdated')} · {store.scopePath}</p>
-          <button class="perm-btn primary" onclick={() => { panel?.close(); void store.rescan(); }}>{t('home.scan.rescan')}</button>
         {/if}
         {#if grantable.length}
           <p class="group-label">{t('permission.groupGrantable', [grantable.length])}</p>
@@ -110,6 +110,13 @@
             </div>
           {/each}
           <p class="ro-foot">{t('permission.systemFoot')}</p>
+        {/if}
+        {#if store.scanPhase === 'completed' && store.scopePath && (store.partialScan || store.analysisStale)}
+          {#if !store.analysisStale}
+            <p class="ro-foot">{t('home.scan.scope', [store.scopePath])}</p>
+          {/if}
+          <button type="button" class="btn btn-ghost btn-sm mt-3 shrink-0"
+            onclick={() => { panel?.close(); void store.rescan(); }}>{t('home.scan.rescan')}</button>
         {/if}
       </div>
     </dialog>

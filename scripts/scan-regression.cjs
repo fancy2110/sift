@@ -26,10 +26,19 @@ const dir = {path:'/a',isDir:true};
 const sibling = {path:'/ab'};
 assert.deepEqual(uniqueTargets([dir,{path:'/a/b'},sibling,dir]),[dir,sibling]);
 assert(!recyclable({kind:'trash'}));
-const ok = {ok:true,cancelled:false,path:'/a'};
+const ok = {ok:true,cancelled:false,path:'/a',error:null};
+assert(receiptMatches([dir],[ok]));
+assert(receiptMatches([dir],[{...ok,ok:false,error:'denied'}]));
+assert(receiptMatches([dir],[{...ok,ok:false,cancelled:true}]));
+assert(receiptMatches([dir],[{...ok,ok:false,cancelled:true,error:'err.cleanupCancelled'}]));
 assert(!receiptMatches([dir,sibling],[ok,ok]));
 assert(!receiptMatches([dir],[{...ok,cancelled:true}]));
-assert(!receiptMatches([dir],[{...ok,error:'err.cleanupInterrupted'}]));
+assert(!receiptMatches([dir],[{...ok,error:'boom'}]));
+assert(!receiptMatches([dir],[{...ok,ok:false,error:'err.cleanupInterrupted'}]));
+for (const error of [null,undefined,'','   ',false]) {
+  assert(!receiptMatches([dir],[{...ok,ok:false,error}]));
+}
+console.log('receipt consistency and cancellation OK');
 const deferred = () => Promise.withResolvers();
 const calls=[];
 const picked=deferred(), starter=deferred();

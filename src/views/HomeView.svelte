@@ -304,7 +304,13 @@
   {/if}
   {#if store.scanError}<p class="hub-previous" title={store.scanError}>{store.scanError}</p>{/if}
   {#if store.partialScan && store.scanPhase === 'completed'}
-    <p class="hub-detail">{store.stale ? t('explorer.unverified') : t('batch.unread', [store.unread])} · {t('home.scan.' + store.analysisStatus)} · {t('batch.readonly')}</p>
+    <p class="hub-detail">
+      {store.stale ? t('explorer.unverified') : t('batch.unread', [store.unread])} · {t('home.scan.' + store.analysisStatus)} · {t('batch.readonly')}
+      {#if store.restricted}
+        <button type="button" class="hub-permissions" aria-haspopup="dialog"
+          onclick={() => store.showPermissions()}>{t('permission.drawerTab')}</button>
+      {/if}
+    </p>
   {/if}
   {#if previous}
     <p class="hub-previous" title={previous.root}>
@@ -611,6 +617,12 @@
   }
   .problem { color: var(--color-danger); }
   .hub > .hub-detail, .hub > .hub-stats { font-size: 12px; text-align: center; }
+  .hub-permissions {
+    padding: 3px 6px;
+    color: var(--color-fg);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
   .hub-stack .warning { color: var(--color-warn); }
   .hub-stats, .hub-detail {
     margin: 6px 0 0;

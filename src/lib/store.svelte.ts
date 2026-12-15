@@ -304,6 +304,14 @@ class AppStore {
     return this.liveScope?.rejected.length ?? Math.max(this.permissionRequests.length + this.skippedPaths.length,
       this.progress.awaiting + (this.progress.denied ?? 0));
   }
+  // Skipping a grantable folder does not make it a system-protected folder.
+  get onlySkippedUnread() {
+    if (!this.unread || !this.skippedPaths.length) return false;
+    const skipped = new Set(this.skippedPaths);
+    return this.liveScope
+      ? this.liveScope.rejected.every(path => skipped.has(path))
+      : this.unread === skipped.size;
+  }
   get analysisStatus() {
     if (this.analysisStale) return 'outdated';
     if (this.analysisPhase !== 'ready') return this.analysisPhase;
