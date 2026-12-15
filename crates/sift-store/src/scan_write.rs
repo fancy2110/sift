@@ -518,8 +518,13 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("db");
         let i = open(&path);
+        let root = "/test";
+        // Match the separator `listed()` uses when joining child names, so the
+        // same keys are checked on Windows and Unix.
+        let a = Path::new(root).join("a").to_string_lossy().into_owned();
+        let b = Path::new(root).join("b").to_string_lossy().into_owned();
         let mut w = i.begin_scan().unwrap().unwrap();
-        let mut d = listing("/test");
+        let mut d = listing(root);
         d.dir_count = 2;
         for p in ["a", "b"] {
             d.entries.push(sift_core::DirectoryEntry::new(
@@ -533,28 +538,28 @@ mod tests {
             ));
         }
         w.listed(&d).unwrap();
-        for p in ["/test/a", "/test/b"] {
+        for p in [&a, &b] {
             w.listed(&listing(p)).unwrap();
             w.sized(p, 4096, true).unwrap();
         }
-        w.sized("/test", 8192, true).unwrap();
+        w.sized(root, 8192, true).unwrap();
         w.finish().unwrap();
-        i.invalidate("/test/a");
+        i.invalidate(&a);
         assert!(i.commit_revision());
-        assert_eq!(i.size("/test/b").size, Some(4096));
-        assert_eq!(open(&path).size("/test/b").size, Some(4096));
+        assert_eq!(i.size(&b).size, Some(4096));
+        assert_eq!(open(&path).size(&b).size, Some(4096));
         let mut w = i.begin_scan().unwrap().unwrap();
-        let mut page = listing("/test");
+        let mut page = listing(root);
         page.more = true;
         w.listed(&page).unwrap();
         assert!(w.finish().is_err());
-        assert_eq!(open(&path).size("/test/b").size, Some(4096));
+        assert_eq!(open(&path).size(&b).size, Some(4096));
         let mut w = i.begin_scan().unwrap().unwrap();
         w.listed(&page).unwrap();
         page.more = false;
         w.listed(&page).unwrap();
-        w.sized("/test", 0, true).unwrap();
+        w.sized(root, 0, true).unwrap();
         w.finish().unwrap();
-        assert_eq!(open(&path).size("/test/b").size, None);
+        assert_eq!(open(&path).size(&b).size, None);
     }
 }

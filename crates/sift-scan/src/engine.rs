@@ -3165,7 +3165,7 @@ mod tests {
         let b = root.join("second");
         std::fs::create_dir(&b).unwrap();
         for d in [&a, &b] {
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         let h = ScanEngine::with_workers(2)
             .scan(ScanRequest::new(ScanId(45), root.clone()))
