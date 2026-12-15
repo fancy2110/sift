@@ -80,6 +80,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Same-machine independent comparison: restart-to-correct-size converged 20/20 runs (median 561 ms, P95 613 ms) versus 0/20 in the first round; a small tree adds 3 directory reads and 3 entries to the first cached listing (median +0.063 ms), while browser first contentful paint is unchanged (60 ms median / 68 ms P95).
 
+## [0.6.6] - 2026-12-16
+
+### Added
+
+- Manual cleanup now goes through one batch review for every entry point (smart, browse, history, tasks), and the tray entry opens the smart page. The review lists the scan root, paths, safety verdicts, directory subtree impact and estimated cleanup size, and merges duplicate and nested paths. Only recyclable safe items are preselected; confirmation-required items and permanent deletes stay unchecked, trash is the default, and permanent deletion requires explicit opt-in in the review. Changing the selection or method resets the confirmation.
+- Cleanup execution validates the reviewed batch against the scan epoch, live revision, root coverage, settings, protected paths and per-item fingerprints (size/mtime plus device/inode/ctime on Unix, creation time elsewhere) and returns the actual method with per-item results. Trash cleanup can stop remaining items while permanent deletion cannot be interrupted. Missing, conflicting or inconsistent receipts lock cleanup until a fresh complete scan and analysis succeed. The latest batch detail stays available for the rest of the session.
+- Permission details are shared by home, smart and denied-directory views and show unread and requested counts. Skipping an authorization request or leaving only system-limited directories still keeps the details entry and manual rescan available, and suggestions stay stale after permission recovery until a manual rescan.
+- Browsing and scanning are separated: switching the volume in browse only navigates, while explicitly scanning another volume asks to confirm stopping the old scan, waits for it to finish and starts exactly one new scan. A pending rescan asks before clearing selections.
+- Keyboard, focus and live-preview improvements: separate row-open and add buttons, arrow-key row and tab navigation, Escape focus restoration for the review and preview, focus isolation for inactive tabs (`inert`), visible-path anchoring for live sorting, refreshed previews on rewrite, and preview dismissal on same-name replacement or move.
+- All eight interface languages cover the new review, permission and scan copy.
+
+### Changed
+
+- Partial results, stale analysis, unverified receipts and unfinished scans are read-only and disable cleanup even when findings or a valid analysis exist; analysis stays browsable but cleanup requires a complete, current, permission-clear scan.
+
+### Fixed
+
+- Cleanup receipts that conflict with themselves (for example success with an error, failure without a reason, or a missing/duplicated path) or do not match the requested method are treated as unverified instead of reporting success or processed bytes.
+- Permission details remain accessible after skipping the only authorization request or when only system-limited directories remain, so home keeps the partial-result details entry and manual rescan action.
+- Deep-path preview, same-name replacement notices, Escape focus return and live preview refresh on rewrite/replace/move.
+
+### CI & Release
+
+- Added deterministic release checks in `scripts/check-release.py` (`version`, `readiness`, `checks`, `release`) with offline unit tests in `scripts/tests/test_check_release.py`.
+- Added the `release-check` workflow (`release-readiness` job on PRs to `main`) and `preflight`/`verify` jobs to `release.yml`, which validate tag/version/CHANGELOG/release notes before the platform builds and verify the draft assets and checksums after the build matrix, without changing artifact names or the manual draft-publish flow.
+- Documented release/status checks, exit codes and pre/post-release verification in `docs/release/verification.md`, `docs/release/packaging.md`, `docs/release/preparation.md` and `README.md`, and ignored Python bytecode from the script tests.
+
 ## [Unreleased]
 
 ## [0.6.1] - 2026-11-26
