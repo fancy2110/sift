@@ -14,3 +14,7 @@ target/
 
 # pnpm local store cache
 .pnpm-store/
+
+# Python bytecode from scripts/tests
+__pycache__/
+*.pyc

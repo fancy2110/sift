@@ -4,6 +4,7 @@
 
 - **怎么构建/签名/出安装包**：见 [packaging.md](./packaging.md)
 - **自动化流水线**：见 [`.github/workflows/release.yml`](../../.github/workflows/release.yml)
+- **发布与状态自动检查**：见 [verification.md](./verification.md)
 - 本文聚焦：**版本与更新日志、签名账号与密钥、质量门禁、分发渠道、回滚预案**，
   以及首次发版（v0.1）特有的一次性准备。
 
@@ -75,6 +76,9 @@ Windows SmartScreen、软件中心、公证）建议补齐：
 - [ ] `cargo test --workspace` 全绿（含 `--features remote-ai`）
 - [ ] `cargo clippy --workspace --all-targets` 无新增警告
 - [ ] `pnpm check` 0 错误；`pnpm build` 成功
+- [ ] `python3 scripts/check-release.py readiness` 通过（版本、CHANGELOG、中英文 release notes 一致）
+- [ ] PR 检查 `python3 scripts/check-release.py checks --pr <N>` 通过（`build` + `release-readiness`）
+- [ ] 发布后 `python3 scripts/check-release.py release --tag vX.Y.Z` 返回 0（资产/checksum/release run 核验）
 - [ ] 三平台至少各自真实出包并安装/启动一次（CI 出包≠验证过安装体验）
 - [ ] 冷启动达标：`SIFT_STARTUP_TRACE=1` 生产包首帧 ≤ 500ms
       （基线与测量见 [docs/perf/startup.md](../perf/startup.md)、

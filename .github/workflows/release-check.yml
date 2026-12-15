@@ -1,0 +1,31 @@
+name: release-check
+
+# Fast deterministic release-readiness gate for PRs to main.
+# Build and test coverage stays in the existing `windows` workflow
+# (pnpm build + cargo check/tests); this workflow only runs cheap file checks
+# and the script's own offline tests, so it does not duplicate expensive builds.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  release-readiness:
+    name: release-readiness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify version, CHANGELOG and release notes
+        run: python3 scripts/check-release.py readiness
+
+      - name: Run check-release self-tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
