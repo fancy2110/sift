@@ -55,7 +55,7 @@ import {
   runRoutine,
   saveRoutine,
   scanSubscription, onScanStarted, type ScanSubscription,
-  scanCompletion, onFsRevision, onFsStale, type FsRevision,
+  onFsRevision, onFsStale, type FsRevision,
   setAutoCleanMode,
   setScheduledCleanup,
   setScanFocus,
@@ -187,6 +187,33 @@ class AppStore {
   explorerRight = $state<DirEntry[]>([]);
   explorerRightPath = $state('');
   explorerRightLoading = $state(false);
+  explorerReadError = $state('');
+  explorerUnverified = $state(false);
+  private focusTicket = 0;
+  private verifiedTicket = -1;
+  liveScope = $state<import('./ipc').ScopeStatus | null>(null);
+  // Remember positions only, never listing rows or expired snapshot cursors.
+  readonly explorerPositions = new Map<string, {
+    visible: number; anchor?: string; offset: number; scroll: number;
+  }>();
+
+  // During a scan the fetch queue defers reads of the active tree. Use
+  // actual directory discoveries until a complete indexed listing arrives.
+  get explorerReading() {
+    return this.explorerRightLoading || (this.scanning && this.explorerPath === this.scopePath
+      && !this.explorerRight.length && !this.explorerReadError && this.explorerQuality !== 'rejected');
+  }
+
+  get explorerRows(): DirEntry[] {
+    if (!this.scanning || this.explorerRight.length || this.currentNodePath !== this.explorerPath) {
+      return this.explorerRight;
+    }
+    return this.listEntries.filter(node => node.isDir).map(node => ({
+      path: node.path, name: nameOf(node.path), isDir: true,
+      size: node.size, known: !node.pending, sizeVerified: !node.pending,
+      quality: node.status === 'denied' || node.status === 'awaiting' ? 'rejected' : node.quality
+    }));
+  }
   /** A Store folder revision arrived while the listing request was in flight. */
   private folderChangedDuringLoad = false;
   private pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -219,7 +246,33 @@ class AppStore {
     items: Record<string, { verdict: string; purpose: string }>;
   }>({ loading: false, error: '', summary: '', items: {} });
 
-  scanning = $state(false);
+  scanPhase = $state<'idle' | 'scanning' | 'cancelling' | 'stopped' | 'failed' | 'completed'>('idle');
+  analysisPhase = $state<'pending' | 'analyzing' | 'ready' | 'error'>('pending');
+  previousScan = $state<{ root: string; files: number; bytes: number; partial: boolean } | null>(null);
+  scanStartedAt = $state(0);
+  hasProgress = $state(false);
+
+  get scanning() {
+    return this.scanPhase === 'scanning' || this.scanPhase === 'cancelling';
+  }
+
+  get restricted() {
+    if (this.liveScope) return this.liveScope.rejected.length > 0 || this.permissionRequests.length > 0;
+    return this.progress.awaiting > 0 || !!this.progress.denied || this.permissionRequests.length > 0;
+  }
+
+  get partialScan() {
+    return this.restricted || this.stale;
+  }
+
+  get scanStatus() {
+    if (this.scanPhase !== 'completed') return this.scanPhase;
+    if (this.analysisStale) return 'outdated';
+    if (this.partialScan) return 'partial';
+    if (this.analysisPhase !== 'ready') return this.analysisPhase;
+    return this.hasFindings ? 'suggestions' : 'empty';
+  }
+
   scannedFiles = $state(0);
   scannedDirs = $state(0);
 
@@ -287,7 +340,9 @@ class AppStore {
 
   private toastSeq = 0;
   private started = false;
-  private analysedScan = false;
+  // Keep the last accepted epoch even while scanEpoch is zero during start.
+  private lastEpoch = 0;
+  private starting: Promise<number> | null = null;
   /**
    * Epoch id of the scan whose events may touch the current tree. Zero while a
    * new scan is starting, so late events from the previous scan are dropped.
@@ -299,7 +354,7 @@ class AppStore {
   private seenPaths = new Map<string,number>();
   private snapshotSeq=0;
   private buffered: Array<()=>void>|null=null;
-  private subscriptionRoot:string|null=null;
+  private subscriptionRoot = $state<string | null>(null);
   private observedRevision=0;
   analysisStale = $state(false);
   private explorerSeq = 0;
@@ -307,7 +362,7 @@ class AppStore {
   private childSeq = 0;
   private filesSeq = 0;
   private early: BatchUpdate[] | null = null;
-  private earlyDone: ScanDoneEvent | null = null;
+  private earlyDone: ScanDoneEvent[] = [];
   stale = $state(false);
   /**
    * Set when the current scope's scan was cancelled (or never completed).
@@ -585,21 +640,30 @@ class AppStore {
     return true;
   }
 
+  private observeScope(scope: import('./ipc').ScopeStatus) {
+    if (scope.epoch !== this.scanEpoch || scope.root !== this.scopePath || !scope.epoch) return;
+    this.liveScope = scope;
+    const rejected = new Set(scope.rejected);
+    this.permissionRequests = this.permissionRequests.filter(req => rejected.has(req.path));
+  }
+
   private adoptSnapshot(s:ScanSubscription) {
-    if (s.epoch < this.scanEpoch || this.early) return;
+    if (this.early || !s.epoch || (s.epoch !== this.scanEpoch && s.epoch <= this.lastEpoch)) return;
     const switched = this.scanEpoch !== s.epoch;
     if (switched) {
       this.generation++;
       this.resetScanState();
-      this.scanEpoch=s.epoch;
+      this.lastEpoch = this.scanEpoch = s.epoch;
       this.subscriptionRoot=s.root;
       const volume=this.volumes.find(v=>v.mountPoint===s.root);
-      if(volume)this.scopeId=volume.id;
-      this.scanning=s.running;
+      this.scopeId = volume?.id ?? null;
     }
     const gap=s.revision>this.revision || s.storeRevision>this.observedRevision;
     if (s.analysisStale) {
       this.analysisStale=true; this.findings=[];this.selectedIds=new Set();this.routineSuggestions=[];
+    }
+    if (s.scope && (switched || gap || !this.liveScope) && s.revision >= this.revision && s.storeRevision >= this.storeRevision) {
+      this.observeScope(s.scope);
     }
     if (switched || gap) {
       this.stale=s.stale;
@@ -611,10 +675,10 @@ class AppStore {
       if(this.explorerPath)void this.openExplorer(this.explorerPath,true);
     }
     if (s.stale) this.stale = true;
-    if (!s.running && (this.scanning || (switched && s.cancelled))) {
+    if (!s.running && this.scanning) {
       void this.handleScanDone({
         epoch: s.epoch, root: s.root ?? '', cancelled: s.cancelled,
-        failed: s.failed, snapshotError: s.snapshotError
+        failed: s.failed, snapshotError: s.snapshotError, progress: s.progress
       });
     }
   }
@@ -652,7 +716,8 @@ class AppStore {
 
     window.addEventListener('focus', () => {
       const path = this.explorerPath || this.currentNodePath || this.scopePath;
-      if (path) void watchFs(path, true);
+      if (path && this.view === 'sub' && this.subTab === 'explorer') this.focusExplorer(path, true);
+      else if (path && this.scanEpoch) void watchFs(path, true);
     });
     startupMark('init:parallel-start');
     // Listeners first, and awaited: they are a few cheap registrations, and
@@ -665,7 +730,7 @@ class AppStore {
       onScanBatch(batch=>receive(()=>{if(this.early)this.early.push(batch);else this.handleBatch(batch)})),
       onFsRevision(event=>receive(()=>this.applyRevision(event))),
       onFsStale(epoch=>receive(()=>{if(epoch===this.scanEpoch)this.stale=true})),
-      onScanDone(event=>receive(()=>{if(this.early)this.earlyDone=event;else void this.handleScanDone(event)})),
+      onScanDone(event=>receive(()=>{if(this.early)this.earlyDone.push(event);else void this.handleScanDone(event)})),
       onScanRefreshed(event=>receive(()=>void this.handleRefreshed(event))),
       onFsDeleted(event=>receive(()=>this.pruneIds(new Set([event.path])))),
       onFoldersChanged(change=>receive(()=>this.handleFoldersChanged(change))),
@@ -680,9 +745,7 @@ class AppStore {
     // (scanRunning → warnings → volumes → history → routines) into one wave.
     // The main-thread cost of each Tauri command is identical; only the
     // waiting overlaps.
-    // Show the latest persisted analysis immediately (no scan is started);
-    // later flows call runAnalysis again when they produce new results.
-    const activeEpochPromise = scanSubscription();
+    const activeEpochPromise = scanSubscription().catch(() => null);
     const warningsPromise = takeStoreWarnings();
     const volumesPromise = listVolumes();
     const historyPromise = this.loadHistory();
@@ -706,9 +769,9 @@ class AppStore {
     startupMark('init:parallel-done');
 
     this.volumes=volumes;
-    this.adoptSnapshot(activeEpoch);
+    if (activeEpoch) this.adoptSnapshot(activeEpoch);
     this.replayEvents();
-    if(!this.scanning)void this.runAnalysis(true);
+
     // A missing tail event cannot be detected by sequence gaps alone.
     if(isTauri())window.setInterval(()=>void this.syncSubscription(),1000);
     for (const warning of warnings) {
@@ -736,15 +799,25 @@ class AppStore {
     await this.startScope(id);
   }
 
-  private async startScope(id: string) {
+  async rescan() {
+    if (this.scanning || !this.scopePath) return;
+    await this.startScope(this.scopeId, this.scopePath);
+  }
+
+  private async startScope(id: string | null, explicitRoot?: string) {
     // Same scope already fully scanned and idle, with no rescan pending:
     // nothing to do. A cancelled scan sets rescanRequested, so re-selecting
     // the same disk (or pressing the home CTA) starts a fresh scan instead of
     // being treated as a redundant scope switch and no-op-ing.
-    if (id === this.scopeId && this.rootId && !this.scanning && !this.rescanRequested) {
+    if (!explicitRoot && id === this.scopeId && this.rootId && !this.scanning && !this.rescanRequested) {
       return;
     }
+    const root = explicitRoot ?? this.volumes.find(v => v.id === id)?.mountPoint;
+    if (!root) return;
     this.rescanRequested = false;
+    // A switch during the start IPC must wait for the old epoch before
+    // targeting cancellation. Epoch zero cannot cancel a running scan.
+    if (this.starting) await this.starting.catch(() => null);
 
     // Stop the current scan before switching: the backend rejects a second
     // concurrent start with "scan already running", and late batches from the
@@ -752,45 +825,46 @@ class AppStore {
     // parentId===null entry wins the root slot).
     const generation = ++this.generation;
     if (this.scanning) {
-      this.early = null;
+      this.scanPhase = 'cancelling';
       await this.cancelForSwitch();
     }
     if (generation !== this.generation) return;
-
-    this.subscriptionRoot=null;
-    this.scopeId = id;
-
-    const root = this.scopePath;
-    if (!root) return;
 
     // resetScanState clears scanEpoch to 0; no real scan carries epoch 0, so
     // every straggler event from the previous scan is rejected until the new
     // scan reports its id below.
     this.resetScanState();
+    this.scopeId = id;
+    this.subscriptionRoot = root;
     this.early = [];
-    this.earlyDone = null;
+    this.earlyDone = [];
     let epoch: number;
     try {
-      epoch = await startScan(root, root);
+      this.starting = startScan(root, root);
+      epoch = await this.starting;
       if (generation !== this.generation) return;
     } catch (error) {
       if (generation !== this.generation) return;
       this.early = null;
-      this.scanning = false;
-      this.toastError(t('toast.scanStartFailed', [String(error)]));
+      this.scanPhase = 'failed';
+      this.rescanRequested = true;
+      this.toastError(t('toast.scanStartFailed', [tr(String(error))]));
       return;
+    } finally {
+      this.starting = null;
     }
-    this.scanEpoch = epoch;
+    this.lastEpoch = this.scanEpoch = epoch;
     const buffered = this.early;
     this.early = null;
     for (const batch of buffered) this.handleBatch(batch);
     this.watchCurrentDir();
-    if (this.earlyDone) void this.handleScanDone(this.earlyDone);
-    if (this.started) void this.syncSubscription();
-    const done = await scanCompletion().catch(() => null);
-    if (generation === this.generation && this.scanning && done?.[0] === epoch) {
-      void this.handleScanDone({ epoch, root, cancelled: done[1] });
-    }
+    const done = this.earlyDone.find(event => event.epoch === epoch);
+    this.earlyDone = [];
+    if (done) void this.handleScanDone(done);
+    else if (this.scanPhase === 'cancelling') void this.sendCancel(epoch);
+    // The completion tuple collapses failure and cancellation. Only the
+    // subscription can safely recover a missed done event and its counters.
+    await this.syncSubscription();
   }
 
   /**
@@ -805,7 +879,7 @@ class AppStore {
       this.scanStopWaiters.set(oldEpoch, resolve);
     });
     try {
-      await cancelScan();
+      await cancelScan(oldEpoch);
     } catch {
       // If the cancel itself fails, try the start anyway and surface its
       // error rather than blocking the switch.
@@ -819,21 +893,31 @@ class AppStore {
 
   /** Cancel the running scan from the UI. */
   async cancelCurrentScan() {
-    if (!this.scanning) return;
-    this.rescanRequested = true;
+    if (this.scanPhase !== 'scanning') return;
+    this.scanPhase = 'cancelling';
+    // During start, queue the stop until we know which epoch to cancel.
+    if (this.scanEpoch) await this.sendCancel(this.scanEpoch);
+  }
+
+  private async sendCancel(epoch: number) {
     try {
-      await cancelScan();
+      await cancelScan(epoch);
     } catch (error) {
-      // If the cancel call itself fails, do not optimistically flip state:
-      // the scan may still finish on its own, whose done event settles
-      // `scanning` either way.
+      if (this.scanEpoch !== epoch || this.scanPhase !== 'cancelling') return;
+      this.scanPhase = 'scanning';
       this.toastError(t('toast.scanCancelFailed', [String(error)]));
-      return;
     }
-    this.toast(t('toast.scanCancelled'), 'info');
   }
 
   private resetScanState() {
+    if (this.scanPhase === 'completed' && this.scopePath && this.hasProgress) {
+      const { files, bytes } = this.progress;
+      this.previousScan = { root: this.scopePath, files, bytes, partial: this.partialScan };
+    }
+    this.scanPhase = 'scanning';
+    this.scanStartedAt = performance.now();
+    this.hasProgress = false;
+    this.analysisPhase = 'pending';
     this.revision = 0;
     this.seenPaths.clear();this.observedRevision=0;
     this.storeRevision = 0;
@@ -842,6 +926,10 @@ class AppStore {
     this.childSeq++;
     this.filesSeq++;
     this.explorerSeq++;
+    this.focusTicket++;
+    this.explorerUnverified = false;
+    this.liveScope = null;
+    this.explorerPositions.clear();
     this.explorerSelected = null;
     this.closeFilePreview();
     this.analysisRun = null;
@@ -857,7 +945,6 @@ class AppStore {
     this.currentFiles = [];
     this.listEntries = [];
     this.selectedIds = new Set();
-    this.scanning = true;
     this.scannedFiles = 0;
     this.scannedDirs = 0;
     this.progress = {
@@ -871,7 +958,6 @@ class AppStore {
       trackedNodes: 0
     };
     this.permissionRequests = [];
-    this.analysedScan = false;
     this.scanEpoch = 0;
     this.treeVersion += 1;
   }
@@ -1035,6 +1121,15 @@ class AppStore {
 
   private applyRevision(event: FsRevision) {
     if (event.epoch !== this.scanEpoch || event.revision <= this.revision || event.storeRevision < this.storeRevision) return;
+    if (event.scope && (event.scope.epoch !== event.epoch || event.scope.root !== this.scopePath)) return;
+    const verification = event.verification;
+    if (!event.epoch && (this.scanning || (verification &&
+        (verification.ticket !== this.focusTicket || verification.path !== this.explorerPath)))) return;
+    if (verification && !event.epoch) {
+      this.verifiedTicket = verification.complete ? verification.ticket : -1;
+      this.explorerUnverified = true;
+    }
+    if (event.scope) this.observeScope(event.scope);
     this.storeRevision = event.storeRevision;
     this.observedRevision=Math.max(this.observedRevision,event.storeRevision);
     if (event.analysisStale) {
@@ -1046,7 +1141,7 @@ class AppStore {
     const gap = event.revision !== this.revision + 1;
     this.revision = event.revision;
     this.stale = event.stale;
-    if (!event.sizes.length && !event.listingChanged?.length && !event.rejected.length && !gap) return;
+    if (!verification && !event.sizes.length && !event.listingChanged?.length && !event.rejected.length && !gap) return;
     resetListings();
     resetSizes();
     this.settledChildren.clear();
@@ -1210,12 +1305,13 @@ class AppStore {
     this.explorerSelected = null;
     this.closeFilePreview();
     this.explorerRightLoading = false;
+    if (event.quality !== 'rejected') this.explorerReadError = tr(event.error);
     this.toastError(tr(event.error));
   }
 
   private handleBatch(batch: BatchUpdate) {
     // Late batch from a cancelled/replaced scan: the new tree must not see it.
-    if (batch.epoch !== this.scanEpoch) return;
+    if (batch.epoch !== this.scanEpoch || this.scanPhase === 'stopped' || this.scanPhase === 'failed') return;
 
     let visiblePaths: Set<string> | undefined;
     for (const incoming of batch.discovered) {
@@ -1297,19 +1393,23 @@ class AppStore {
 
     if (batch.permissions.length) {
       const known = new Set(this.permissionRequests.map((req) => req.id));
+      // The scan batch can arrive after a same-epoch permission refresh.
+      const denied = this.liveScope && new Set(this.liveScope.rejected);
       this.permissionRequests = [
         ...this.permissionRequests,
-        ...batch.permissions.filter((req) => !known.has(req.id))
+        ...batch.permissions.filter(req => !known.has(req.id) && (!denied || denied.has(req.path)))
       ];
     }
 
-    if (batch.progress) {
-      this.progress = batch.progress;
-      this.scannedFiles = batch.progress.files;
-      this.scannedDirs = batch.progress.dirs;
-    }
-
+    if (batch.progress && (this.scanning || this.restricted)) this.setProgress(batch.progress);
     this.rebuildCurrentEntries();
+  }
+
+  private setProgress(progress: ProgressInfo) {
+    this.hasProgress = true;
+    this.progress = progress;
+    this.scannedFiles = progress.files;
+    this.scannedDirs = progress.dirs;
   }
 
   /** Fetch the current folder's file entries live from the backend. */
@@ -1339,13 +1439,27 @@ class AppStore {
     return undefined;
   }
 
+  private focusExplorer(path: string, recursive = false) {
+    // A live update must never trigger another verification of itself.
+    this.explorerUnverified = !this.scanEpoch && !this.scanning && !this.browserMode;
+    const ticket = ++this.focusTicket;
+    void watchFs(path, recursive, this.explorerUnverified ? ticket : undefined).catch(() => undefined);
+  }
+
   /** Open a directory without requiring a scan (home when no path is given). */
   async openExplorer(path?: string, live = false, force=false) {
     const seq = ++this.explorerSeq;
     this.previewSeq++;
     const startPath = path ?? this.currentNode?.path ?? '';
-    if (startPath) void watchFs(startPath, false).catch(() => undefined);
+    if (startPath && (!live || force)) this.focusExplorer(startPath);
+    if (live && (this.explorerAi.loading || this.explorerQuality === 'rejected')) {
+      this.explorerAi = { loading: false, error: '', summary: '', items: {} };
+    }
+    this.explorerReadError = '';
     if (!live) {
+      this.explorerQuality = undefined;
+      this.explorerCursor = null;
+      this.explorerIndex.clear();
       this.explorerSelected = null;
       this.explorerPreview = null;
       this.explorerAi = { loading: false, error: '', summary: '', items: {} };
@@ -1356,11 +1470,6 @@ class AppStore {
     // publish the provisional path so the change listener can match it.
     this.explorerPath = startPath;
     this.explorerRightPath = startPath;
-    // Stop the spinner after a while even if the backend is slow, but let the
-    // request finish and fill the list when it does.
-    const spinnerWatchdog = setTimeout(() => {
-      if (seq === this.explorerSeq && this.explorerRightLoading) this.explorerRightLoading = false;
-    }, 6000);
     let resolved = startPath;
     let entries: DirEntry[] = [];
     let pending = false;
@@ -1376,18 +1485,27 @@ class AppStore {
       resolved = listing.path || startPath;
       entries = listing.entries;
       pending = listing.pending;
+      // Re-open the saved depth against the *new* snapshot. Live refreshes
+      // and deletions can change page boundaries while the user is away.
+      const wanted = this.explorerPositions.get(resolved)?.visible ?? 0;
+      while (cursor && !pending && !rejected && entries.length < wanted) {
+        if (seq !== this.explorerSeq) return;
+        const next = await listDirEntries(resolved, false, cursor).catch(() => null);
+        if (!next?.entries.length) break;
+        entries = entries.concat(next.entries);
+        cursor = next.cursor ?? null;
+      }
     } catch (error) {
       if (seq !== this.explorerSeq) return;
       this.explorerRightLoading = false;
       this.explorerTotal = null;
-      this.explorerQuality = "partial";
+      if (this.explorerQuality !== 'rejected') this.explorerQuality = 'partial';
       this.explorerSelected = null;
       this.closeFilePreview();
       const message = error instanceof Error ? error.message : String(error);
+      this.explorerReadError = tr(message);
       this.toastError(tr(message));
       return;
-    } finally {
-      clearTimeout(spinnerWatchdog);
     }
     if (seq !== this.explorerSeq) return;
     // Apply scan-tree totals before the first paint. This is the common case:
@@ -1403,7 +1521,8 @@ class AppStore {
         seedSize(entry.path, size);
       }
     }
-    if (!startPath && resolved) void watchFs(resolved, false).catch(() => undefined);
+    if (!startPath && resolved) this.focusExplorer(resolved);
+    if (!pending && this.verifiedTicket === this.focusTicket) this.explorerUnverified = false;
     this.explorerPath = resolved;
     this.explorerRightPath = resolved;
     this.explorerRight = entries;
@@ -1424,10 +1543,11 @@ class AppStore {
     this.explorerIndex=new Map(entries.map((e,i)=>[e.path,i]));
     this.explorerSummary=summary??{count:entries.length,bytes:0,unknown:0,estimated:0,rejected:0};
     if(!summary)for(const entry of entries)this.includeRow(entry,1);
-    // A pending listing is filled by the fetch queue; keep the spinner until
-    // `store://folders-changed` arrives (the watchdog still bounds it).
+    // The scan owns its subtree. Its terminal event reopens the listing
+    // after the writer releases it, without polling the busy index.
     this.explorerRightLoading = pending;
-    if (pending) {
+    const scanOwnsPath = this.scanning && this.scopePath && pathIsWithin(resolved, this.scopePath);
+    if (pending && !scanOwnsPath) {
       // The fetch may finish before the listener is registered (for example
       // when the last tab is restored during startup). Poll the Store a few
       // times instead of leaving the spinner stuck on a missed event.
@@ -1497,6 +1617,7 @@ class AppStore {
     if (!this.explorerPath) return;
     const path=this.explorerPath;
     if (force) invalidateSizeScope(path);
+    if (!force && !this.scanEpoch && !this.explorerRightLoading) this.focusExplorer(path);
     await this.openExplorer(path, true, force);
   }
 
@@ -1563,7 +1684,8 @@ class AppStore {
   /** Explain the directory currently shown. */
   async askExplorerAi() {
     const path = this.explorerPath;
-    if (!path) return;
+    if (!path || this.explorerQuality === 'rejected' || this.explorerReading || this.explorerReadError) return;
+    const seq = this.explorerSeq;
     this.explorerAi = { loading: true, error: '', summary: '', items: {} };
     const list = this.explorerRight.slice(0, 40);
     const names = list.map((entry) => entry.name);
@@ -1574,10 +1696,12 @@ class AppStore {
     );
     try {
       const result = await aiExplainDir(path, names, ages, i18n.current);
+      if (seq !== this.explorerSeq) return;
       const items: Record<string, { verdict: string; purpose: string }> = {};
       for (const item of result.items) items[item.name] = item;
       this.explorerAi = { loading: false, error: '', summary: result.summary, items };
     } catch (error) {
+      if (seq !== this.explorerSeq) return;
       this.explorerAi = { loading: false, error: tr(String(error)), summary: '', items: {} };
     }
   }
@@ -1595,7 +1719,7 @@ class AppStore {
     const dirs = entries
       .filter((entry) => entry.isDir && !entry.sizeVerified && entry.quality!=='rejected' && entry.quality!=='estimated')
       .map((entry) => entry.path);
-    if (dirs.length === 0) {
+    if (dirs.length === 0 || (!this.scanEpoch && !this.browserMode)) {
       this.explorerSizesSettled = true;
       return;
     }
@@ -1722,22 +1846,23 @@ class AppStore {
       return;
     }
     // Done event of an older scan that is no longer displayed.
-    if (event.epoch !== this.scanEpoch) return;
-
-    this.scanning = false;
-    if(event.failed){
-      this.stale=true;
-      this.toastError(event.snapshotError??t('toast.scanStartFailed',['SQLite']));
-    }
-    if (event.cancelled) {
-      // The current scope has no complete result; selecting it again must
-      // rescan rather than hit the redundant-scope early return.
-      this.rescanRequested = true;
+    if (event.epoch !== this.scanEpoch || !this.scanning) return;
+    if (event.progress) this.setProgress(event.progress);
+    // Do not reuse an in-flight pre-commit listing when the writer releases
+    // the subtree. The explorer sequence check drops the older response.
+    if (this.explorerPath) resetListings();
+    this.rescanRequested = event.failed || event.cancelled;
+    if (event.failed || event.cancelled) {
+      this.scanPhase = event.failed ? 'failed' : 'stopped';
+      this.permissionRequests = [];
+      if (this.explorerPath && this.explorerRightLoading) void this.openExplorer(this.explorerPath, true);
+      if (event.failed) {
+        this.stale = true;
+        this.toastError(event.snapshotError ?? t('home.scan.failed'));
+      }
       return;
     }
-    this.rescanRequested = false;
-    if (this.analysedScan) return;
-    this.analysedScan = true;
+    this.scanPhase = 'completed';
     if (this.currentNodePath) void this.loadChildren(this.currentNodePath, true);
     if (this.explorerPath) void this.openExplorer(this.explorerPath, true);
     await this.runAnalysis();
@@ -1749,8 +1874,7 @@ class AppStore {
    * so smart-view conclusions reflect the newly visible bytes.
    */
   private async handleRefreshed(event: RefreshedEvent) {
-    // Refresh from an older scan that is no longer displayed.
-    if (event.epoch !== this.scanEpoch) return;
+    if (event.epoch !== this.scanEpoch || this.scanPhase !== 'completed') return;
     this.rebuildCurrentEntries();
     if (this.explorerPath) void this.openExplorer(this.explorerPath, true);
     await this.runAnalysis();
@@ -1781,15 +1905,17 @@ class AppStore {
    * and the smart list both read `findings`, so any flow that finishes a
    * scan can call this and every view updates.
    */
-  async runAnalysis(quiet = false) {
-    if (this.analysisStale) return;
+  async runAnalysis() {
+    if (this.analysisStale || this.scanPhase !== 'completed') return;
     if (this.analysisRun) return this.analysisRun;
     const generation = this.generation;
+    if (this.analysisPhase !== 'ready') this.analysisPhase = 'analyzing';
     this.analysisRun = (async () => {
       try {
         const summary = await analyzeCurrent();
         if (generation !== this.generation || this.analysisStale) return;
         this.findings = summary.findings;
+        this.analysisPhase = 'ready';
         this.environment = null;
         void this.loadEnvironment();
         const suggestions = await routineSuggestions();
@@ -1802,13 +1928,12 @@ class AppStore {
         }
         this.selectedIds = next;
       } catch (error) {
-        // Startup adoption must stay silent: "no scan yet" is a normal state,
-        // not something to interrupt the first screen with. The backend also
-        // releases the scan tree once a completed analysis has no pending
-        // authorization decisions, so a later re-analysis (scheduled pass,
-        // cleanup-rule run) legitimately reports noScanYet again — that is not
-        // a user-facing failure either.
-        if (!quiet && String(error) !== 'err.noScanYet') {
+        if (generation !== this.generation || this.analysisStale) return;
+        if (this.analysisPhase !== 'ready') {
+          this.analysisPhase = String(error) === 'err.noScanYet' ? 'pending' : 'error';
+        }
+        // A released scan tree can legitimately leave no analysis available.
+        if (String(error) !== 'err.noScanYet') {
           this.toastError(t('toast.analyzeFailed', [tr(String(error))]));
         }
       } finally {
@@ -2000,7 +2125,7 @@ class AppStore {
 
   async clean(automatic = false): Promise<number> {
     const targets = this.candidates;
-    if (this.cleaning || targets.length === 0) return 0;
+    if (this.analysisStale || this.cleaning || targets.length === 0) return 0;
     this.cleaning = true;
     this.scheduledPending = null;
     this.cleanupCancelled = false;
@@ -2008,9 +2133,9 @@ class AppStore {
     const paths = targets.map((f) => f.path);
     let results: DeleteResultItem[] = [];
     try {
-      results = await cleanPaths(paths);
+      results = await cleanPaths(paths, this.scanEpoch);
     } catch (error) {
-      this.toastError(t('toast.deleteFailed', [String(error)]));
+      this.toastError(t('toast.deleteFailed', [tr(String(error))]));
       this.cleaning = false;
       return 0;
     }
@@ -2201,6 +2326,7 @@ class AppStore {
 
   /** Add a node to the deletion queue via the backend user-mark path. */
   async addManualCandidate(node: Node) {
+    if (this.analysisStale) return;
     if (!node.deletable) {
       this.toastError(t('toast.noDeletePermission', [nameOf(node.path)]));
       return;
@@ -2213,8 +2339,10 @@ class AppStore {
       this.toast(t('toast.addedToQueue', [nameOf(node.path)]));
       return;
     }
+    const generation = this.generation;
     try {
       const finding = await markPath(node.path, node.size || undefined);
+      if (generation !== this.generation || this.analysisStale) return;
       // Append the finding first; rows derive their marked state from it, so
       // the keyed row flips regardless of snapshot/rebuild timing.
       this.findings = [...this.findings, finding];
@@ -2234,6 +2362,7 @@ class AppStore {
 
   /** One-click add/remove from the Explorer (works for files and folders). */
   async toggleExplorerCandidate(entry: DirEntry) {
+    if (this.analysisStale) return;
     if (this.isProtected(entry.path) && !this.findingForPath(entry.path)) {
       this.toast(t('toast.protectedPath', [entry.name]));
       return;
@@ -2243,8 +2372,10 @@ class AppStore {
       this.toggleSelected(existing.id);
       return;
     }
+    const generation = this.generation;
     try {
       const finding = await markPath(entry.path, entry.size || undefined);
+      if (generation !== this.generation || this.analysisStale) return;
       this.findings = [...this.findings, finding];
       const next = new Set(this.selectedIds);
       next.add(finding.id);
@@ -2585,7 +2716,7 @@ function stripTrailingSlash(path: string): string {
 function pathIsWithin(path: string, ancestor: string): boolean {
   const a = stripTrailingSlash(ancestor);
   const p = stripTrailingSlash(path);
-  return p === a || p.startsWith(`${a}/`);
+  return p === a || p.startsWith(a === '/' ? '/' : `${a}/`);
 }
 
 export const store = new AppStore();

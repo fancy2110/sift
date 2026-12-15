@@ -53,6 +53,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scan indexing is faster and lighter at every tested scale (same-machine, before/after): 511 directories 32.94→22.18 ms (empty index), 9,385 directories with an existing index 138.78→112.42 ms, 50,083 directories 911.38→676.10 ms; peak memory at 50,083 directories dropped from 110.94 MiB to 84.16 MiB.
 - Scan and browse transfers are bounded: directory listings stream in pages and the engine event channel is capped by a byte budget, so slow consumers no longer let memory grow without limit.
 
+## [0.6.5] - 2026-12-15
+
+### Added
+
+- Home now reports the real scan lifecycle separately from analysis: unscanned, scanning, stopping, stopped, failed, analyzing, analysis failed, suggestions, no suggestions, partial results and stale, with the actual scan scope and labelled file, directory and size counts. A finished scan no longer reuses the previous suggestions, and a new scan keeps only the last completed summary while running.
+- Opening or re-focusing a persisted tree after a restart now runs one bounded cold verification pass: it walks up to 128 directories and 4,096 entries under a 500 ms cooperative budget (2 MiB soft threshold), skips special volumes, other devices, application-data subtrees and linked directories, and folds added, deleted or moved entries into ancestor totals bottom-up. A pass that hits its budget publishes only completely read directories and keeps a "last recorded, pending verification" note instead of claiming an exact total.
+- Permission recovery is tracked as a scope: denied directories hide empty states, counts and AI explanations; the authorization drawer follows confirmed state and ignores late batches from the same scan epoch; home shows a partial lower bound while directories remain denied and becomes exact as they recover. Smart analysis stays stale and cleanup remains disabled until a manual rescan.
+
+### Changed
+
+- Explorer returns to a directory on its original page and visible-row position (last 32 directories, up to 3,600 rows each, reset on a new scan); deleting the anchor falls back to the valid scroll range. Mixed listings count all items and keep pagination totals, and same-name replacement, live rewrites, truncation, delete, move and preview all refresh correctly.
+- Deep-path breadcrumbs measure the actual container width and keep the current segment visible on selection, preview open/close, navigation or window resize; long names ellipsize with the full title in the tooltip, and manual horizontal scrolling is not reset.
+- All eight interface languages cover the new scan states, pending-verification notes and permission counts.
+
+### Fixed
+
+- Cancelling a scan no longer stalls when a directory page is mid-flight and is not misreported as a scan failure; stopping and rescanning a large fixture completes with the full file and directory counts. Switching pages or volumes during a scan no longer attributes paths to the wrong scan or starts a duplicate scan.
+- Scanning and browsing a tree whose child listings are still arriving no longer flip an incomplete listing to an empty state; existing rows stay browsable while the full index catches up.
+- A stale analysis now shows a visible, enabled manual rescan instead of silently keeping old selections; the cleanup command re-checks the scan epoch and staleness in the backend, and no automatic rescan, analysis or cleanup is started.
+- Offline changes made while Sift was closed (create, rewrite, delete, move within or across branches) are reflected in ancestor and per-directory totals on the first focused verification, without an implicit full scan.
+- File previews verify readability before showing an empty file and surface read failures instead of silently rendering a blank preview.
+- The filesystem watcher keeps the scan subscription alive while Explorer focuses a directory outside the scan root and still reconciles changes under the root.
+
+### Performance
+
+- Same-machine independent comparison: restart-to-correct-size converged 20/20 runs (median 561 ms, P95 613 ms) versus 0/20 in the first round; a small tree adds 3 directory reads and 3 entries to the first cached listing (median +0.063 ms), while browser first contentful paint is unchanged (60 ms median / 68 ms P95).
+
 ## [Unreleased]
 
 ## [0.6.1] - 2026-11-26

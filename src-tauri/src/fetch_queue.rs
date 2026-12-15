@@ -341,6 +341,10 @@ pub(crate) fn refresh_listing(app: &AppHandle, path: &str, epoch: u64) -> Result
             folders.mark_analysis_invalid(true);
             manager.invalidate_analysis();
         }
+        let scope = root
+            .as_deref()
+            .filter(|r| target.starts_with(r))
+            .and_then(|root| state.observe_scope(&folders, root, epoch));
         let paths = target
             .ancestors()
             .take_while(|p| root.as_ref().is_none_or(|r| p.starts_with(r)))
@@ -351,6 +355,7 @@ pub(crate) fn refresh_listing(app: &AppHandle, path: &str, epoch: u64) -> Result
             serde_json::json!({
                 "epoch":epoch,"revision":state.revision.fetch_add(1,Order::AcqRel)+1,
                 "storeRevision":revision,"analysisStale":manager.analysis_stale(),
+                "scope":scope,
                 "listingChanged":if changed{vec![path]}else{vec![]},
                 "sizes":folders.sizes_batch(&paths),"rejected":rejected,
                 "stale":state.stale.load(Order::Acquire)
@@ -410,6 +415,10 @@ fn fetch_list(app: &AppHandle, queue: &FetchQueue, task: &Task) {
             let epoch = app.state::<crate::scanner::ScanManager>().epoch();
             let _ = app.emit("store://folders-changed", serde_json::json!({"revision":revision,"path":path,"resolved":listing.path,"epoch":epoch}));
             drop(guard);
+            if epoch == 0 {
+                // The focused, bounded cold audit owns these totals.
+                return;
+            }
             // The listing is cheap and already visible; child totals are the
             // expensive part. Schedule only folders the Store does not have a
             // fresh total for, at a lower priority than the visible listing.

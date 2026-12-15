@@ -470,8 +470,13 @@ pub fn set_finding_dismissed(
 #[tauri::command]
 pub async fn clean_paths(
     services: State<'_, AppServices>,
+    manager: State<'_, ScanManager>,
+    epoch: u64,
     paths: Vec<String>,
 ) -> Result<Vec<crate::cleanup::DeleteResultItem>, String> {
+    if !manager.is_current_epoch(epoch) || manager.analysis_stale() {
+        return Err("home.scan.outdated".into());
+    }
     let store = services.store();
     let last_report = services.last_report.lock().unwrap().clone();
 

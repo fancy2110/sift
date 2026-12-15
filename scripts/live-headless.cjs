@@ -5,7 +5,7 @@ const code=fs.readFileSync("src/lib/store.svelte.ts","utf8");
 const source=ts.createSourceFile("store.ts",code,ts.ScriptTarget.Latest,true);
 const klass=source.statements.find(n=>n.name?.text==="AppStore");
 const methods=["acceptVersion","currentNode","parentNodeOf","MAX_CACHED_TREE_NODES","cacheNode","touch","dropNode",
- "evictCache","rememberChildren","rebuildCurrentEntries","applyRevision","loadChildren","refreshCurrentFiles"];
+ "evictCache","rememberChildren","rebuildCurrentEntries","applyRevision","observeScope","loadChildren","refreshCurrentFiles"];
 const body=`class AppStore{
   seenPaths=new Map();observedRevision=0;scanEpoch=1;generation=1;storeRevision=0;revision=0;filesSeq=0;childSeq=0;drillRevision=0;sizeRevision=0;
   childIds=new Map();nodeByPath=new Map();cacheOrder=[];settledChildren=new Set();currentFiles=[];

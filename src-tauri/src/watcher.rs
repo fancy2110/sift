@@ -1,8 +1,8 @@
 //! One subscription per scan. Start before walking, coalesce notifications
 //! while the pump owns the tree and reconcile complete parent listings only.
-use crate::{
-    analyze::AppServices, explorer::read_entries, fetch_queue::FetchQueue, scanner::ScanManager,
-};
+#[cfg(test)]
+use crate::explorer::read_entries;
+use crate::{analyze::AppServices, fetch_queue::FetchQueue, scanner::ScanManager};
 use sift_platform::watch::{FsEvent, FsWatcherHandle};
 use sift_store::FolderIndex;
 use sift_store::{FolderEntry, ListingState};
@@ -19,6 +19,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub struct FsWatcherState {
     active: Mutex<Option<Arc<AtomicBool>>>,
     focus: Mutex<Option<PathBuf>>,
+    // A navigation (not a live listing refresh) can request one bounded
+    // verification. The ticket also disambiguates A -> B -> A.
+    cold: Mutex<Option<(PathBuf, u64)>>,
+    pub(crate) scope: Mutex<Option<ScopeStatus>>,
     audit: AtomicBool,
     dirty: Mutex<HashSet<PathBuf>>,
     root: Mutex<Option<PathBuf>>,
@@ -32,7 +36,39 @@ pub struct FsWatcherState {
     passes: std::sync::atomic::AtomicU64,
 }
 
+/// Keep live observations separate from immutable scan counters. The
+/// subscription also carries the last update in case it overtakes an event.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct ScopeStatus {
+    epoch: u64,
+    root: PathBuf,
+    bytes: Option<u64>,
+    exact: bool,
+    rejected: Vec<String>,
+}
+
 impl FsWatcherState {
+    pub(crate) fn observe_scope(
+        &self,
+        folders: &FolderIndex,
+        root: &Path,
+        epoch: u64,
+    ) -> Option<ScopeStatus> {
+        if epoch == 0 {
+            return None;
+        }
+        let size = folders.size(root.to_str()?);
+        let status = ScopeStatus {
+            epoch,
+            root: root.to_owned(),
+            bytes: size.size,
+            exact: size.exact,
+            rejected: folders.rejected_under(root),
+        };
+        *self.scope.lock().unwrap() = Some(status.clone());
+        Some(status)
+    }
+
     pub(crate) fn request_audit(&self) {
         self.audit.store(true, Ordering::Release);
     }
@@ -55,11 +91,21 @@ impl FsWatcherState {
 }
 
 #[tauri::command]
-pub fn watch_fs(app: AppHandle, state: State<'_, FsWatcherState>, root: String, recursive: bool) {
+pub fn watch_fs(
+    app: AppHandle,
+    state: State<'_, FsWatcherState>,
+    root: String,
+    recursive: bool,
+    verify: Option<u64>,
+) {
     let path = PathBuf::from(root);
     let manager = app.state::<ScanManager>();
     if manager.epoch() == 0 && path.is_absolute() {
         let _gate = manager.start_gate.lock().unwrap();
+        if manager.epoch() == 0 {
+            *state.cold.lock().unwrap() = verify.map(|id| (path.clone(), id));
+            *state.focus.lock().unwrap() = Some(path.clone());
+        }
         if manager.epoch() == 0
             && state
                 .root
@@ -70,6 +116,9 @@ pub fn watch_fs(app: AppHandle, state: State<'_, FsWatcherState>, root: String, 
         {
             subscribe(app.clone(), path.clone(), 0);
             state.audit.store(true, Ordering::Release);
+        }
+        if manager.epoch() == 0 {
+            return;
         }
     }
     *state.focus.lock().unwrap() = Some(path);
@@ -105,6 +154,7 @@ fn needs_audit(elapsed: Duration, layered: bool, focus: &AtomicBool, lost: bool)
 
 pub(crate) fn subscribe(app: AppHandle, root: PathBuf, epoch: u64) {
     *app.state::<FsWatcherState>().root.lock().unwrap() = Some(root.clone());
+    *app.state::<FsWatcherState>().scope.lock().unwrap() = None;
     let live = Arc::new(AtomicBool::new(true));
     if let Some(old) = app
         .state::<FsWatcherState>()
@@ -162,6 +212,7 @@ fn watch_job(
         let mut last = Instant::now();
         let mut secondary = None;
         let mut last_focus = None;
+        let mut checked = None;
 
         let mut stale = primary.is_none();
         let mut again = false;
@@ -182,6 +233,7 @@ fn watch_job(
             let current = identity(&root);
             if current != watched {
                 watched = current;
+                checked = None;
                 stale = true;
                 audit.clear();
                 pending.clear();
@@ -272,7 +324,19 @@ fn watch_job(
                 ms if ms != 0 && elapsed >= Duration::from_millis(ms) => Duration::from_secs(120),
                 _ => elapsed,
             };
-            let requested = needs_audit(elapsed, layered, &state.audit, stale);
+            // No persisted continuous event cursor at launch. Only explicit
+            // Explorer navigation can expand an epoch-zero audit below focus.
+            let cold = if epoch == 0 {
+                state
+                    .cold
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|(path, id)| Some(path) == focus.as_ref() && Some(*id) != checked)
+            } else {
+                None
+            };
+            let requested = needs_audit(elapsed, layered, &state.audit, stale) || cold.is_some();
             if let Some(dir) = outside.filter(|_| refresh_outside || requested) {
                 let _gate = manager.start_gate.lock().unwrap();
                 if !manager.is_current_epoch(epoch) || !live.load(Ordering::Acquire) {
@@ -296,7 +360,9 @@ fn watch_job(
                     state.passes.fetch_add(1, Ordering::Release);
                     audit.push_back(root.clone());
                 }
-                pending.insert(root.clone());
+                if epoch != 0 || focus.is_none() {
+                    pending.insert(root.clone());
+                }
                 if let Some(p) = focus.clone() {
                     pending.insert(p);
                 }
@@ -305,13 +371,18 @@ fn watch_job(
                 state.stale.store(true, Ordering::Release);
                 emit("fs://stale", epoch.into());
             }
+            if let Some((path, _)) = &cold {
+                pending.insert(path.clone());
+            }
             let mut work = Vec::new();
             if let Some(p) = focus.as_ref().and_then(|p| pending.take(p)) {
                 work.push(p);
             }
             let mut ordered = pending.iter().collect::<Vec<_>>();
             ordered.sort_unstable_by_key(|p| p.components().count());
-            work.extend(ordered.into_iter().take(64).cloned());
+            if cold.is_none() {
+                work.extend(ordered.into_iter().take(64).cloned());
+            }
             for p in &work {
                 pending.remove(p);
             }
@@ -353,8 +424,25 @@ fn watch_job(
             let mut renew = Vec::new();
             let mut bytes = 0usize;
             let slice = Instant::now();
-            for dir in work {
-                if bytes > 0
+            // A single transaction keeps siblings and ancestor sums coherent.
+            // The limits count *all* entries, including filtered mount points.
+            let mut work = VecDeque::from(work);
+            const MAX_COLD_ROWS: usize = 4096;
+            const MAX_COLD_DIRS: usize = 128;
+            let mut remaining = MAX_COLD_ROWS;
+            let mut visited = 0;
+            let mut complete = true;
+            let expired = || slice.elapsed() >= Duration::from_millis(500);
+            while let Some(dir) = work.pop_front() {
+                if cold.is_some()
+                    && (visited >= MAX_COLD_DIRS || bytes >= 2 * 1024 * 1024 || expired())
+                {
+                    complete = false;
+                    break;
+                }
+                visited += 1;
+                if cold.is_none()
+                    && bytes > 0
                     && (bytes >= 2 * 1024 * 1024 || slice.elapsed() >= Duration::from_millis(16))
                 {
                     pending.insert(dir);
@@ -362,14 +450,35 @@ fn watch_job(
                 }
                 bytes += dir.as_os_str().len() + 1;
                 if !safe_dir(&root, &dir) {
+                    if cold.is_some() {
+                        complete = false;
+                    }
                     if dir == root {
                         rejected.push(root.to_string_lossy().into_owned());
                     }
                     continue;
                 }
                 let path = dir.to_string_lossy().into_owned();
-                match read_entries(&path, &links) {
-                    Ok(listing) => {
+                let listing = crate::explorer::read_entries_while(&path, &links, || {
+                    if cold.is_none() {
+                        return true;
+                    }
+                    if remaining == 0
+                        || expired()
+                        || !live.load(Ordering::Acquire)
+                        || *state.cold.lock().unwrap() != cold
+                    {
+                        return false;
+                    }
+                    remaining -= 1;
+                    true
+                });
+                match listing {
+                    Ok(None) => {
+                        complete = false;
+                        break;
+                    }
+                    Ok(Some(listing)) => {
                         if listing.path != path
                             || listing.entries.iter().any(|e| {
                                 Path::new(&e.path).parent() != Some(dir.as_path())
@@ -392,7 +501,20 @@ fn watch_job(
                                 std::mem::size_of::<FolderEntry>() + r.path.len() + r.name.len()
                             })
                             .sum::<usize>();
-                        if epoch != 0 {
+                        if cold.is_some() {
+                            // Use actual directory entries, not cached edges:
+                            // moves and newly created directories have no edge.
+                            for row in rows.iter().filter(|r| r.is_dir) {
+                                let child = PathBuf::from(&row.path);
+                                if internal.is_some_and(|base| child.starts_with(base))
+                                    || visited + work.len() >= MAX_COLD_DIRS
+                                {
+                                    complete = false;
+                                    continue;
+                                }
+                                work.push_back(child);
+                            }
+                        } else if epoch != 0 {
                             let dirs = rows
                                 .iter()
                                 .filter(|e| e.is_dir)
@@ -414,7 +536,7 @@ fn watch_job(
                             .sum::<u64>();
                         let current = folders.size(&path);
                         let same = old == Some((signature as i64, direct));
-                        if same && current.size.is_some() {
+                        if same && current.size.is_some() && (cold.is_none() || current.verified) {
                             // An audit may visit millions of rows. Do not
                             // replace compact scan entries with full paths.
                             if focus.as_ref() == Some(&dir) {
@@ -457,6 +579,9 @@ fn watch_job(
             if !manager.is_current_epoch(epoch) || !live.load(Ordering::Acquire) {
                 break;
             }
+            if cold.is_some() && *state.cold.lock().unwrap() != cold {
+                continue;
+            }
             if identity(&root) != watched {
                 stale = true;
                 continue;
@@ -467,6 +592,11 @@ fn watch_job(
             }
 
             if queue.version() != version || folders.live_revision() != observed {
+                // A superseded, bounded cold pass is retried from focus;
+                // never promote its descendants to unbounded normal jobs.
+                if cold.is_some() {
+                    continue;
+                }
                 pending.extend(updates.into_iter().map(|u| PathBuf::from(u.0)));
                 pending.extend(renew.into_iter().map(|u| PathBuf::from(u.0)));
                 pending.extend(rejected.into_iter().map(PathBuf::from));
@@ -529,22 +659,30 @@ fn watch_job(
                     true
                 });
                 if result == Some(false) {
-                    pending.extend(changed.iter().map(PathBuf::from));
+                    if cold.is_none() {
+                        pending.extend(changed.iter().map(PathBuf::from));
+                    }
                     stale = true;
                     state.stale.store(true, Ordering::Release);
                     emit("fs://stale", epoch.into());
                     continue;
                 }
                 if result.is_none() {
+                    if cold.is_some() {
+                        continue;
+                    }
                     pending.extend(updates.into_iter().map(|(p, _)| PathBuf::from(p)));
                     pending.extend(rejected.into_iter().map(PathBuf::from));
                     continue;
                 }
             }
             if pending.is_empty() && audit.is_empty() && !again && watched.is_some() {
-                folders.mark_audit_unknown(false);
+                folders.mark_audit_unknown(!complete);
             }
             if !changed.is_empty() || audit.is_empty() {
+                if let Some((_, id)) = &cold {
+                    checked = Some(*id);
+                }
                 let sequence = state.revision.fetch_add(1, Ordering::AcqRel) + 1;
                 let sizes = folders
                     .sizes_batch(&affected)
@@ -555,8 +693,15 @@ fn watch_job(
                         (new != old).then_some(new)
                     })
                     .collect::<Vec<_>>();
+                let scope = (!changed.is_empty())
+                    .then(|| state.observe_scope(folders, &root, epoch))
+                    .flatten();
                 let payload = serde_json::json!({
                     "epoch":epoch,
+                    "scope":scope,
+                    "verification":cold.as_ref().map(|(path, ticket)| serde_json::json!({
+                        "path":path,"ticket":ticket,"complete":complete
+                    })),
                     "revision":sequence,
                     "storeRevision":folders.revision(),
                     "analysisStale":manager.analysis_stale(),
@@ -688,6 +833,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("sift-focus-{}", std::process::id()));
         let root = tmp.join("root");
         let sibling = tmp.join("peer");
+        let _ = fs::remove_dir_all(&tmp);
         for dir in [&root, &sibling] {
             fs::create_dir_all(dir).unwrap();
         }
@@ -703,21 +849,33 @@ mod tests {
         std::thread::scope(|scope| {
             let _stop = Stop(active.clone());
             scope.spawn(|| run(&manager, &state, &queue, &idx, None, &|_, _| {}));
-            fs::write(root.join("f"), [0; 20]).unwrap();
+            // Phase 1: a change under the scan root must still be reconciled
+            // while Explorer's focus is on the sibling directory. FSEvents
+            // arms asynchronously, so keep poking until the update lands.
+            let start = Instant::now();
+            while idx.size(root.to_str().unwrap()).size != Some(4096) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "root update never arrived: {:?}",
+                    idx.size(root.to_str().unwrap())
+                );
+                fs::write(root.join("f"), [0; 20]).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Phase 2: the outside focus still gets a listing refresh. No
+            // root update races this pass, so the queued task is observable
+            // (a root commit advances the queue generation and clears it).
             let start = Instant::now();
             while !queue.is_queued(
                 sibling.to_str().unwrap(),
                 crate::fetch_queue::TaskKind::List,
-            ) || idx.size(root.to_str().unwrap()).size != Some(4096)
-            {
-                assert!(start.elapsed() < Duration::from_secs(5));
+            ) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "outside focus was never refreshed"
+                );
+                fs::write(sibling.join("f"), [0; 20]).unwrap();
                 std::thread::sleep(Duration::from_millis(20));
-                if !queue.is_queued(
-                    sibling.to_str().unwrap(),
-                    crate::fetch_queue::TaskKind::List,
-                ) {
-                    fs::write(sibling.join("f"), [0; 20]).unwrap();
-                }
             }
         });
         fs::remove_dir_all(tmp).unwrap();
@@ -811,13 +969,31 @@ mod tests {
             wait(&|| size(&a) == Some(0));
             state.deleted(&b.join("moved"));
             wait(&|| size(&b) == Some(4096) && size(&root) == Some(12288));
-            fs::set_permissions(&b, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&b, fs::Permissions::from_mode(0o000)).unwrap();
             state.request_audit();
             wait(&|| idx.size(b.to_str().unwrap()).quality == sift_core::SizeQuality::Rejected);
             assert!(!idx.size(root.to_str().unwrap()).exact);
+            wait(&|| {
+                state.scope.lock().unwrap().as_ref().is_some_and(|s| {
+                    s.epoch == 7
+                        && s.root == root
+                        && !s.exact
+                        && s.rejected == [b.to_str().unwrap()]
+                })
+            });
             fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
             state.request_audit();
             wait(&|| size(&b) == Some(4096));
+            wait(&|| {
+                state.scope.lock().unwrap().as_ref().is_some_and(|s| {
+                    s.epoch == 7
+                        && s.root == root
+                        && s.exact
+                        && s.bytes == Some(12288)
+                        && s.rejected.is_empty()
+                })
+            });
+            assert!(manager.analysis_stale());
             manager.simulate_scan(8, false);
             handle.join().unwrap();
             let revision = idx.live_revision();
@@ -828,33 +1004,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    #[ignore = "isolated 4100 directory audit with real platform watcher"]
-    fn audit_cold_unchanged_then_same_size_replace() {
+    fn scan_fixture(idx: &FolderIndex, root: &Path) {
         use sift_core::{ScanEvent, ScanId, ScanRequest};
-        let tmp = std::env::temp_dir().join(format!("sift-audit-{}", std::process::id()));
-        let root = tmp.join("tree");
-        fs::create_dir_all(&root).unwrap();
-        let root = fs::canonicalize(root).unwrap();
-        for i in 0..4100 {
-            fs::create_dir(root.join(i.to_string())).unwrap();
-        }
-        let neighbors = ["foo", "foo ", "近邻", "近邻\u{3000}"].map(|name| root.join(name));
-        for (i, p) in neighbors.iter().enumerate() {
-            fs::create_dir(p).unwrap();
-            fs::write(
-                p.join(if i % 2 == 0 { "file" } else { "real" }),
-                vec![0; 4096 * (1 + i % 2)],
-            )
-            .unwrap();
-        }
-        let file = root.join("0").join("file");
-        fs::write(&file, [0; 128]).unwrap();
-        let idx = FolderIndex::default();
-        idx.enable_spilled(sift_store::folder_db::FolderDb::open(tmp.join("db")).unwrap());
         let mut w = idx.begin_scan().unwrap().unwrap();
         let h = sift_scan::ScanEngine::new()
-            .scan(ScanRequest::new(ScanId(5), root.clone()))
+            .scan(ScanRequest::new(ScanId(5), root.to_owned()))
             .unwrap();
         let mut paths = std::collections::HashMap::new();
         while let Ok(e) = h.events.recv() {
@@ -877,6 +1031,33 @@ mod tests {
         }
         h.control().shutdown();
         w.finish().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "isolated 4100 directory audit with real platform watcher"]
+    fn audit_cold_unchanged_then_same_size_replace() {
+        let tmp = std::env::temp_dir().join(format!("sift-audit-{}", std::process::id()));
+        let root = tmp.join("tree");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        for i in 0..4100 {
+            fs::create_dir(root.join(i.to_string())).unwrap();
+        }
+        let neighbors = ["foo", "foo ", "近邻", "近邻\u{3000}"].map(|name| root.join(name));
+        for (i, p) in neighbors.iter().enumerate() {
+            fs::create_dir(p).unwrap();
+            fs::write(
+                p.join(if i % 2 == 0 { "file" } else { "real" }),
+                vec![0; 4096 * (1 + i % 2)],
+            )
+            .unwrap();
+        }
+        let file = root.join("0").join("file");
+        fs::write(&file, [0; 128]).unwrap();
+        let idx = FolderIndex::default();
+        idx.enable_spilled(sift_store::folder_db::FolderDb::open(tmp.join("db")).unwrap());
+        scan_fixture(&idx, &root);
         let verify = |idx: &FolderIndex| {
             assert_eq!(idx.size(root.to_str().unwrap()).size, Some(28672));
             for (i, p) in neighbors.iter().enumerate() {
@@ -1211,5 +1392,318 @@ mod tests {
         drop(idx);
         let _ = fs::remove_file(db);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "isolated cold-start comparison"]
+    fn cold_browse_cost() {
+        let base = std::env::temp_dir().join(format!("sift-cost-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let base = fs::canonicalize(base).unwrap();
+        for sample in 0..9 {
+            let root = base.join(sample.to_string());
+            let key = root.to_str().unwrap();
+            let leaf = root.join("a/b/c");
+            fs::create_dir_all(&leaf).unwrap();
+            fs::write(root.join("file"), vec![7; 4096]).unwrap();
+            fs::write(leaf.join("file"), vec![3; 4096]).unwrap();
+            let db = base.join(format!("db-{sample}"));
+            {
+                let idx = FolderIndex::default();
+                idx.enable_spilled(sift_store::folder_db::FolderDb::open(&db).unwrap());
+                let mut signatures = std::collections::HashMap::new();
+                let rows = leaf
+                    .ancestors()
+                    .take(4)
+                    .map(|p| {
+                        let l = read_entries(p.to_str().unwrap(), &LinkOwners::default()).unwrap();
+                        signatures.insert(l.path.clone(), l.signature);
+                        (
+                            l.path,
+                            l.entries.into_iter().map(FolderEntry::from).collect(),
+                        )
+                    })
+                    .collect();
+                idx.reconcile_observed(idx.live_revision(), rows, &[], signatures)
+                    .unwrap();
+            }
+            fs::write(leaf.join("file"), vec![4; 16384]).unwrap();
+            let start = Instant::now();
+            let idx = FolderIndex::default();
+            idx.enable_spilled(sift_store::folder_db::FolderDb::open(&db).unwrap());
+            let opened = start.elapsed().as_micros();
+            let state = FsWatcherState::default();
+            let manager = ScanManager::default();
+            let active = Arc::new(AtomicBool::new(true));
+            *state.root.lock().unwrap() = Some(root.clone());
+            *state.focus.lock().unwrap() = Some(root.clone());
+            state.request_audit();
+            *state.cold.lock().unwrap() = Some((root.clone(), 1));
+            let run = watch_job(root.clone(), 0, active.clone());
+            assert_eq!(idx.list(key).entries.len(), 2);
+            assert_eq!(idx.size(key).size, Some(8192));
+            let listed = start.elapsed().as_micros();
+            crate::explorer::READS.store(0, Ordering::Relaxed);
+            crate::explorer::ROWS.store(0, Ordering::Relaxed);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let _stop = Stop(active.clone());
+                scope.spawn(|| {
+                    run(
+                        &manager,
+                        &state,
+                        &FetchQueue::default(),
+                        &idx,
+                        None,
+                        &|name, p| {
+                            if name == "fs://revision" && p["stale"] == false {
+                                let _ = tx.send(());
+                            }
+                        },
+                    )
+                });
+                rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                println!(
+                    "cost {sample} {opened} {listed} {} {} {} {}",
+                    start.elapsed().as_micros(),
+                    crate::explorer::READS.load(Ordering::Relaxed),
+                    crate::explorer::ROWS.load(Ordering::Relaxed),
+                    idx.size(key).size.unwrap()
+                );
+            });
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    // Watch the persisted tree like a freshly launched process. No platform
+    // notifications from fixture mutations can arrive after this point.
+    #[cfg(unix)]
+    fn verify_cold(root: &Path, idx: &FolderIndex, repeat: bool) -> serde_json::Value {
+        let state = FsWatcherState::default();
+        let manager = ScanManager::default();
+        let active = Arc::new(AtomicBool::new(true));
+        let run = watch_job(root.to_owned(), 0, active.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        *state.focus.lock().unwrap() = Some(root.to_owned());
+        *state.cold.lock().unwrap() = Some((root.to_owned(), 1));
+        state.request_audit();
+        std::thread::scope(|scope| {
+            let _stop = Stop(active.clone());
+            scope.spawn(|| {
+                run(
+                    &manager,
+                    &state,
+                    &FetchQueue::default(),
+                    idx,
+                    None,
+                    &|name, p| {
+                        if name == "fs://revision" && !p["verification"].is_null() {
+                            let _ = tx.send(p);
+                        }
+                    },
+                )
+            });
+            let first = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            assert_eq!(first["verification"]["ticket"], 1);
+            if repeat {
+                let rev = idx.live_revision();
+                *state.cold.lock().unwrap() = Some((root.to_owned(), 2));
+                let second = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+                assert_eq!(second["verification"]["ticket"], 2);
+                assert_eq!(second["verification"]["complete"], true);
+                assert_eq!(
+                    idx.live_revision(),
+                    rev,
+                    "unchanged focus must not rewrite the tree"
+                );
+            }
+            first
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_reopen_reconciles_all_ancestors_and_real_branches() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::env::temp_dir().join(format!("sift-reopen-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let base = fs::canonicalize(base).unwrap();
+        for (old, new) in [(24, 36), (28, 40), (60, 72)] {
+            let root = base.join(format!("Live-{old}"));
+            let db = base.join(format!("db-{old}"));
+            let open = || {
+                let idx = FolderIndex::default();
+                idx.enable_spilled(sift_store::folder_db::FolderDb::open(&db).unwrap());
+                idx
+            };
+            let leaf = |branch: &str| root.join(branch).join("二/三");
+            let write = |p: PathBuf, k: usize| {
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, vec![7; k * 1024]).unwrap();
+                assert_eq!(fs::metadata(p).unwrap().blocks() * 512, k as u64 * 1024);
+            };
+            write(leaf("grow").join("a"), 4);
+            if old == 60 {
+                write(root.join("base"), 32);
+                write(leaf("delete").join("x"), 8);
+                write(leaf("from").join("move"), 16);
+                for name in ["add", "to"] {
+                    fs::create_dir_all(leaf(name)).unwrap();
+                }
+            } else {
+                write(root.join("base"), old - 4);
+            }
+            let key = root.to_str().unwrap();
+            {
+                let idx = open();
+                scan_fixture(&idx, &root);
+                assert_eq!(idx.size(key).size, Some(old as u64 * 1024));
+            }
+            write(leaf("grow").join("a"), 16);
+            if old == 60 {
+                fs::remove_file(leaf("delete").join("x")).unwrap();
+                fs::rename(leaf("from").join("move"), leaf("to").join("move")).unwrap();
+                write(leaf("add").join("new/f"), 8);
+            }
+            let idx = open();
+            assert_eq!(idx.size(key).size, Some(old as u64 * 1024));
+            let event = verify_cold(&root, &idx, true);
+            assert_eq!(event["verification"]["complete"], true);
+            assert_eq!(idx.size(key).size, Some(new * 1024));
+            assert!(idx.size(key).exact);
+            for (name, total) in [
+                ("grow", 16),
+                ("delete", 0),
+                ("from", 0),
+                ("to", 16),
+                ("add", 8),
+            ] {
+                if old != 60 && name != "grow" {
+                    continue;
+                }
+                for p in leaf(name).ancestors().take(3) {
+                    assert_eq!(
+                        idx.size(p.to_str().unwrap()).size,
+                        Some(total * 1024),
+                        "{}",
+                        p.display()
+                    );
+                }
+            }
+            drop(idx);
+            assert_eq!(open().size(key).size, Some(new * 1024));
+            println!("offline {old} -> {new} KiB, all ancestors and reopen OK");
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_permissions_recover_independently() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("sift-perm-{}", std::process::id()));
+        let root = base.join("Denied");
+        let paths = [root.join("restricted"), root.join("second")];
+        for (i, p) in paths.iter().enumerate() {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("file"), vec![7; 8192 + i * 4096]).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(fs::read_dir(p).is_err());
+        }
+        fs::write(root.join("file"), vec![7; 4096]).unwrap();
+        let idx = FolderIndex::default();
+        idx.enable_spilled(sift_store::folder_db::FolderDb::open(base.join("db")).unwrap());
+        let state = FsWatcherState::default();
+        idx.reject(base.join("DeniedElsewhere").to_str().unwrap());
+        for (i, bytes) in [4096, 12288, 24576].into_iter().enumerate() {
+            if i > 0 {
+                fs::set_permissions(&paths[i - 1], fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            verify_cold(&root, &idx, false);
+            let s = state.observe_scope(&idx, &root, 1).unwrap();
+            assert_eq!(s.bytes, Some(bytes));
+            assert_eq!(s.exact, i == 2);
+            assert_eq!(s.rejected.len(), 2 - i);
+            if i == 1 {
+                assert_eq!(s.rejected[0], paths[1].to_str().unwrap());
+            }
+            println!(
+                "permission {bytes} bytes, exact={}, remaining={}",
+                s.exact,
+                s.rejected.len()
+            );
+        }
+        drop(idx);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_budget_does_not_publish_a_truncated_listing() {
+        let base = std::env::temp_dir().join(format!("sift-bound-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        for i in 0..4100 {
+            fs::write(base.join(i.to_string()), []).unwrap();
+        }
+        let idx = FolderIndex::default();
+        let event = verify_cold(&base, &idx, false);
+        assert_eq!(event["verification"]["complete"], false);
+        assert_eq!(
+            idx.list(base.to_str().unwrap()).state,
+            ListingState::Missing
+        );
+        assert!(event["rejected"].as_array().unwrap().is_empty());
+        fs::remove_dir_all(&base).unwrap();
+        for i in 0..150 {
+            fs::create_dir_all(base.join(i.to_string())).unwrap();
+        }
+        let event = verify_cold(&base, &idx, false);
+        assert_eq!(event["verification"]["complete"], false);
+        assert!(event["listingChanged"].as_array().unwrap().len() <= 128);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_replaced_focus_never_publishes_the_old_ticket() {
+        let root = std::env::temp_dir().join(format!("sift-tickets-{}", std::process::id()));
+        let next = root.join("next");
+        fs::create_dir_all(&next).unwrap();
+        fs::write(root.join("old"), [1; 4096]).unwrap();
+        fs::write(next.join("file"), [1; 8192]).unwrap();
+        let state = FsWatcherState::default();
+        *state.focus.lock().unwrap() = Some(root.clone());
+        *state.cold.lock().unwrap() = Some((root.clone(), 1));
+        let live = Arc::new(AtomicBool::new(true));
+        let idx = FolderIndex::default();
+        let run = watch_job(root.clone(), 0, live.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let _stop = Stop(live.clone());
+            scope.spawn(|| {
+                run(
+                    &ScanManager::default(),
+                    &state,
+                    &FetchQueue::default(),
+                    &idx,
+                    None,
+                    &|name, p| {
+                        if name == "fs://stale" {
+                            *state.focus.lock().unwrap() = Some(next.clone());
+                            *state.cold.lock().unwrap() = Some((next.clone(), 2));
+                        } else if name == "fs://revision" {
+                            let _ = tx.send(p);
+                        }
+                    },
+                )
+            });
+            let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(event["verification"]["ticket"], 2);
+            assert_eq!(event["listingChanged"], serde_json::json!([next]));
+            assert!(idx.list(root.to_str().unwrap()).entries.is_empty());
+            assert_eq!(idx.size(next.to_str().unwrap()).size, Some(8192));
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 }

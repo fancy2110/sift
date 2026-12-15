@@ -209,7 +209,13 @@ pub async fn list_dir_entries(
                 true
             }
         };
-    let mut entries = entries_with_store_sizes(&folders, view.entries, Some(&queue));
+    // Browsing a cold snapshot uses the bounded focus audit, never an
+    // implicit recursive size job for every expired or missing child.
+    let mut entries = entries_with_store_sizes(
+        &folders,
+        view.entries,
+        (manager.epoch() != 0).then_some(&queue),
+    );
     entries.sort_unstable_by(|a, b| {
         b.size
             .cmp(&a.size)
@@ -268,6 +274,18 @@ pub(crate) fn read_entries(
     path: &str,
     links: &crate::scanner::LinkOwners,
 ) -> Result<DirListingDto, String> {
+    read_entries_while(path, links, || true)?.ok_or_else(|| "listing interrupted".into())
+}
+
+/// Return None on cancellation/budget exhaustion. Never publish a prefix as
+/// a complete listing or misreport cancellation as permission denial.
+pub(crate) fn read_entries_while(
+    path: &str,
+    links: &crate::scanner::LinkOwners,
+    mut allowed: impl FnMut() -> bool,
+) -> Result<Option<DirListingDto>, String> {
+    #[cfg(test)]
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = Path::new(path);
     if !dir.is_absolute() {
         return Err("err.pathNotAbsolute".into());
@@ -287,6 +305,11 @@ pub(crate) fn read_entries(
     let mut entries = Vec::new();
     let mut signature = 0;
     for item in reader {
+        if !allowed() {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let item = item.map_err(|e| e.to_string())?;
         let name = item
             .file_name()
@@ -383,7 +406,7 @@ pub(crate) fn read_entries(
     }
 
     entries.sort_unstable_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-    Ok(DirListingDto {
+    Ok(Some(DirListingDto {
         selected: None,
         rejected: false,
         cursor: None,
@@ -392,7 +415,7 @@ pub(crate) fn read_entries(
         path: dir.to_string_lossy().into_owned(),
         entries,
         pending: false,
-    })
+    }))
 }
 
 #[tauri::command]
@@ -587,6 +610,13 @@ fn list_files(path: &str, limit: usize) -> Result<Vec<FileEntryDto>, String> {
     });
     Ok(files)
 }
+
+// Test-only counters for the isolated cold_browse_cost benchmark.
+#[cfg(test)]
+pub(crate) static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) static ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 mod tests {

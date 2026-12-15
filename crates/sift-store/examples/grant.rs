@@ -16,7 +16,7 @@ fn main() {
     let root = fs::canonicalize("grant_dir").unwrap();
     let x = root.join("a/x");
     fs::write(x.join("f"), [1; 8192]).unwrap();
-    fs::set_permissions(&x, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&x, fs::Permissions::from_mode(0o000)).unwrap();
     let h = ScanEngine::new()
         .scan(ScanRequest::new(ScanId(1), root.clone()))
         .unwrap();
