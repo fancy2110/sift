@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from '../lib/components/Icon.svelte';
-  import LocationPicker from '../lib/components/LocationPicker.svelte';
+  import CleanupReview from '../lib/components/CleanupReview.svelte';
+  import { uniqueTargets } from '../lib/review';
   import RoutineComposer from '../lib/components/RoutineComposer.svelte';
   import TaskMoreMenu from '../lib/components/TaskMoreMenu.svelte';
   import ExplorerColumns from '../lib/components/ExplorerColumns.svelte';
@@ -13,7 +14,7 @@
   import { fade, scale } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { t, tr } from '../lib/i18n.svelte';
-  import { kindTitle, reasonText, impactText, cleanupMethodText, cleanupCommandText } from '../lib/reasons';
+  import { kindTitle, reasonText, cleanupCommandText } from '../lib/reasons';
 
   onMount(() => {
     void store.loadCleanupRules();
@@ -32,7 +33,7 @@
   }
 
   function selectAllSmart() {
-    store.selectedIds = new Set(store.smartItems.map((i) => i.id));
+    store.selectedIds = new Set([...store.selectedIds, ...store.safeItems.map(i => i.id)]);
   }
   function deselectAllSmart() {
     store.selectedIds = new Set();
@@ -69,14 +70,8 @@
     }
   }
 
-  async function confirmSift() {
-    // One button: while a cleanup runs it is the stop control.
-    if (store.cleaning) {
-      await store.cancelCurrentCleanup();
-      return;
-    }
-    await store.clean(false);
-  }
+  let review: CleanupReview;
+  const queue = $derived(uniqueTargets(store.candidates));
 
   let listCtx = $state<{ x: number; y: number; node: Node; inQueue: boolean } | null>(null);
 
@@ -135,6 +130,7 @@
   }
 
   function listIn(_el: Element, { index, base = 0 }: { index: number; base?: number }) {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return { duration: 0 };
     return {
       duration: 300,
       delay: base + Math.min(index, 8) * 30,
@@ -144,12 +140,12 @@
     };
   }
 
-  const TABS: [SubTab, string, string][] = [
+  const TABS = $derived<[SubTab, string, string][]>([
     ['smart', 'spark', t('sub.tab.smart')],
     ['explorer', 'layers', t('sub.tab.explorer')],
     ['history', 'clock', t('sub.tab.history')],
     ['routines', 'routine', t('sub.tab.routines')]
-  ];
+  ]);
   const tabIndex: Record<SubTab, number> = {
     smart: 0,
     explorer: 1,
@@ -183,26 +179,17 @@
       <Icon name="chevronLeft" size={16} />
     </button>
 
-    <span class="sp-total">
-      <span class="sp-total-label">{t('sub.pending')}</span>
-      <span class="num sp-total-big">{store.analysisStale ? t('env.status.stale') : formatSize(store.selectedBytes)}</span>
+    <span class="sp-total" title={store.scopePath ?? ''}>
+      {store.scopePath ?? '—'} · {t('home.scan.' + store.scanStatus)}
     </span>
-
-    <button
-      type="button"
-      class="sp-confirm"
-      class:sp-confirm-stop={store.cleaning}
-      disabled={!store.cleaning && (store.analysisStale || store.selectedIds.size === 0)}
-      onclick={confirmSift}
-    >
-      {#if store.cleaning}
-        <Icon name="x" size={14} stroke={2.4} />
-        {t('sub.stopClean')}
-      {:else}
-        <Icon name="trash" size={14} />
-        {t('sub.confirm')}
-      {/if}
+    {#if store.receipt}
+      <button class="btn btn-quiet" onclick={e => review.open(e.currentTarget, true)}>{t('batch.result')}</button>
+    {/if}
+    <button type="button" class="sp-confirm" disabled={!store.canClean || !queue.length}
+      onclick={e => review.open(e.currentTarget)}>
+      {queue.length ? t('batch.review', [queue.length]) + ' · ≈ ' + formatSize(queue.reduce((n, f) => n + f.size, 0)) : t('sub.noSelected')}
     </button>
+    <CleanupReview bind:this={review} />
   </header>
 
   <div class="sp-tabbar">
@@ -221,6 +208,15 @@
         <button
           type="button"
           role="tab"
+          id={'tab-' + tabId}
+          tabindex={store.subTab === tabId ? 0 : -1}
+          onkeydown={e => {
+            if (!['ArrowRight','ArrowLeft'].includes(e.key)) return;
+            e.preventDefault();
+            const next = TABS[(tabIndex[tabId] + (e.key === 'ArrowLeft' ? -1 : 1) + TABS.length) % TABS.length][0];
+            store.setSubTab(next);
+            document.getElementById('tab-' + next)?.focus();
+          }}
           aria-selected={store.subTab === tabId}
           class="seg-tab"
           class:seg-tab-on={store.subTab === tabId}
@@ -236,8 +232,23 @@
   <div class="sp-body">
     <div class="pager" style="width:{TABS.length * 100}%; transform: translateX(-{pagerOffset}%)">
       <!-- SMART -->
-      <section class="pager-panel" role="tabpanel" style="width:{panelWidth}%">
+      <div class="pager-panel" role="tabpanel" aria-labelledby="tab-smart" inert={store.subTab !== 'smart'} style="width:{panelWidth}%">
         <div class="smart-scroll">
+          {#if store.scanError}<p class="sched-banner-text" role="alert">{store.scanError}</p>{/if}
+          {#if store.partialScan || store.analysisStale}
+            <div class="sched-banner">
+              <div class="sched-banner-text" role="status">
+                {store.scopePath} · {store.stale ? t('explorer.unverified') : t('batch.unread', [store.unread])}
+                <br />{t('home.scan.' + store.analysisStatus)} · {t('batch.readonly')}
+              </div>
+              {#if store.restricted}
+                <button class="sched-banner-btn" onclick={() => store.showPermissions()}>{t('permission.drawerTab')}</button>
+              {/if}
+              {#if store.smartItems.length || (!store.analysisStale && store.scanPhase === 'completed')}
+                <button class="sched-banner-btn" disabled={store.scanning} onclick={() => store.rescan()}>{t('home.scan.rescan')}</button>
+              {/if}
+            </div>
+          {/if}
           {#if store.scheduledPending}
             <div class="sched-banner">
               <span class="sched-banner-text">
@@ -255,6 +266,8 @@
                 type="button"
                 role="checkbox"
                 aria-checked={checked}
+                disabled={!store.canClean || !store.eligible(item.path)}
+                aria-label={item.path + ' · ' + (item.safety === 'safe' ? t('dash.comp.safe') : t('sub.reviewBadge'))}
                 class="check-box"
                 class:check-on={checked}
                 onclick={() => store.toggleSelected(item.id)}
@@ -276,13 +289,12 @@
                 <p class="smart-name">{kindTitle(item)}</p>
                 <p class="smart-meta num">{item.displayPath} · {formatSize(item.size)}</p>
                 <p class="smart-reason">{reasonText(item)}</p>
-                <p class="smart-impact">{impactText(item)}</p>
-                <p class="smart-clean">
-                  <span class="clean-method">{cleanupMethodText(item)}</span>
-                  {#if cleanupCommandText(item)}
+                {#if cleanupCommandText(item)}
+                  <details class="smart-clean">
+                    <summary class="clean-method">{t('batch.suggestion')}</summary>
                     <code>{cleanupCommandText(item)}</code>
-                  {/if}
-                </p>
+                  </details>
+                {/if}
               </div>
 
               <button
@@ -296,7 +308,7 @@
               </button>
 
               {#if item.safety === 'safe'}
-                <span class="ai-badge">{t('sub.aiBadge')}</span>
+                <span class="ai-badge">{t('dash.comp.safe')}</span>
               {/if}
             </article>
           {:else}
@@ -304,22 +316,22 @@
               <Icon name="info" size={24} />
               <p role="status">{smartFilter === 'selected' && store.smartItems.length
                 ? t('sub.noSelected') : t('home.scan.' + store.scanStatus)}</p>
-              {#if store.analysisStale || store.scanStatus === 'error' || store.scanStatus === 'pending'}
+              {#if store.analysisStale || store.scanStatus === 'error' || store.scanStatus === 'pending' || store.scanPhase === 'failed' || store.scanPhase === 'stopped'}
                 <button class="btn btn-primary" type="button" disabled={store.scanning || !store.scopePath}
                   onclick={() => void store.rescan()}>{t('home.scan.rescan')}</button>
               {/if}
             </div>
           {/each}
         </div>
-      </section>
+      </div>
 
       <!-- EXPLORER -->
-      <section class="pager-panel" role="tabpanel" style="width:{panelWidth}%">
+      <div class="pager-panel" role="tabpanel" aria-labelledby="tab-explorer" inert={store.subTab !== 'explorer'} style="width:{panelWidth}%">
         <ExplorerColumns />
-      </section>
+      </div>
 
       <!-- HISTORY -->
-      <section class="pager-panel" role="tabpanel" style="width:{panelWidth}%">
+      <div class="pager-panel" role="tabpanel" aria-labelledby="tab-history" inert={store.subTab !== 'history'} style="width:{panelWidth}%">
         <div class="hist-scroll">
           {#each store.history as rec, i (rec.id)}
             <article class="hist-card" in:listIn={{ index: i }}>
@@ -359,10 +371,10 @@
             </div>
           {/each}
         </div>
-      </section>
+      </div>
 
       <!-- ROUTINES -->
-      <section class="pager-panel" role="tabpanel" style="width:{panelWidth}%">
+      <div class="pager-panel" role="tabpanel" aria-labelledby="tab-routines" inert={store.subTab !== 'routines'} style="width:{panelWidth}%">
         <div class="routine-scroll">
           <div class="rt-block">
             <div class="rt-block-head">
@@ -464,14 +476,14 @@
           </div>
 
         </div>
-      </section>
+      </div>
 
     </div>
   </div>
 
   <footer class="sp-status">
     <span class="sp-status-l">
-      {t('sub.statusOrder')}
+      {#if store.subTab === 'smart' || store.subTab === 'explorer'}{t('sub.statusOrder')}{/if}
       {#if store.scanPhase === 'scanning'}
         <span class="status-progress">· {t('sub.statusScanning', [Math.min(99, Math.round(store.progress.percent))])}</span>
       {:else if store.scanStatus !== 'suggestions'}
@@ -493,7 +505,7 @@
         >
           {t('sub.onlySelected')}
         </button>
-        <button type="button" class="status-link" onclick={selectAllSmart}>{t('sub.selectAll')}</button>
+        <button type="button" class="status-link" disabled={!store.canClean || !store.safeItems.length} onclick={selectAllSmart}>{t('batch.safe')}</button>
         <button type="button" class="status-link" onclick={deselectAllSmart}>{t('sub.deselectAll')}</button>
       </span>
     {/if}
@@ -522,6 +534,7 @@
     border: 1px solid var(--color-border);
   }
   .sp-total {
+    min-width: 0; overflow: hidden;
     margin-left: auto;
     display: inline-flex;
     align-items: center;
@@ -534,11 +547,6 @@
     font-size: 12px;
     color: var(--color-faint);
     white-space: nowrap;
-  }
-  .sp-total-big {
-    font-size: 13px;
-    font-weight: 650;
-    color: var(--color-fg);
   }
   .sp-confirm {
     display: inline-flex;
@@ -561,13 +569,6 @@
   .sp-confirm:disabled {
     opacity: 0.45;
     cursor: default;
-  }
-  /* Stop role: the same button while a cleanup runs. */
-  .sp-confirm-stop {
-    gap: 6px;
-    background: color-mix(in oklch, var(--color-danger) 16%, var(--color-surface-2));
-    color: var(--color-danger);
-    box-shadow: 0 14px 30px -16px color-mix(in oklch, var(--color-danger) 60%, transparent);
   }
   .sp-tabbar {
     padding: 0 clamp(14px, 2.6vw, 32px);
@@ -610,13 +611,14 @@
   }
   .seg-tab-on,
   .seg-tab-on:hover {
-    color: oklch(0.92 0.04 300);
+    color: var(--color-fg);
   }
   .sp-body {
     flex: 1;
     min-height: 0;
     margin: 14px clamp(14px, 2.6vw, 32px) 0;
-    overflow: hidden;
+    /* Keyboard focus during the slide must not scroll the pager itself. */
+    overflow: clip;
     border-radius: 16px;
     border: 1px solid var(--color-border);
     background: color-mix(in oklch, var(--color-surface) 40%, transparent);
@@ -626,6 +628,9 @@
     height: 100%;
     width: 400%;
     transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pager, .segmented-thumb { transition: none; }
   }
   .pager-panel {
     width: calc(100% / 4);
@@ -645,6 +650,7 @@
     background: color-mix(in oklch, var(--color-violet) 10%, transparent);
   }
   .sched-banner-text {
+    overflow-wrap: anywhere;
     font-size: 11.5px;
     color: var(--color-fg);
   }
@@ -799,11 +805,6 @@
     font-size: 11px;
     color: var(--color-muted);
   }
-  .smart-impact {
-    margin: 2px 0 0;
-    font-size: 11px;
-    color: var(--color-faint);
-  }
   .smart-clean {
     display: flex;
     align-items: center;
@@ -813,6 +814,7 @@
     color: var(--color-faint);
   }
   .smart-clean code {
+    overflow-wrap: anywhere;
     padding: 1px 6px;
     border-radius: 6px;
     background: color-mix(in srgb, var(--color-text) 8%, transparent);

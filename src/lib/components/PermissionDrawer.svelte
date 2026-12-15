@@ -15,19 +15,17 @@
   // Floating panel on the right edge so the permission list never reflows the
   // home layout. It stays collapsed by default — only the tab with the count
   // badge is visible; the user opens it on demand.
-  let open = $state(false);
-
-  function toggle() {
-    open = !open;
-  }
+  let panel = $state<HTMLDialogElement>();
+  $effect(() => {
+    if (store.permissionsOpen && panel) panel.showModal();
+  });
 </script>
 
-{#if store.permissionRequests.length}
-  {#if !open}
+{#if store.permissionRequests.length && store.view === 'home'}
     <button
       type="button"
       class="drawer-tab"
-      onclick={toggle}
+      onclick={() => store.showPermissions()}
       in:fly={{ x: 80, duration: 260, easing: cubicOut }}
     >
       <span class="tab-badge">{store.permissionRequests.length}</span>
@@ -37,8 +35,8 @@
     </button>
   {/if}
 
-  {#if open}
-    <aside
+  {#if store.permissionsOpen}
+    <dialog bind:this={panel} aria-label={t('permission.drawerTab')} onclose={() => store.permissionsOpen = false}
       class="drawer"
       in:fly={{ x: 380, duration: 300, easing: cubicOut }}
       out:fly={{ x: 380, duration: 220, easing: cubicOut }}
@@ -55,7 +53,7 @@
             type="button"
             class="head-icon"
             aria-label={t('permission.collapse')}
-            onclick={toggle}
+            onclick={() => panel?.close()}
           >
             <Icon name="chevronRight" size={15} />
           </button>
@@ -63,6 +61,16 @@
       </header>
 
       <div class="drawer-scroll">
+        {#if store.permissionError}<p class="ro-foot" role="alert">{store.permissionError}</p>{/if}
+        <p class="ro-foot">{t('batch.unread', [store.unread])} · {t('batch.readonly')}</p>
+        {#if store.permissionTarget}<p class="ro-foot">{store.permissionTarget}</p>{/if}
+        {#if (!store.permissionRequests.length && store.unread) || (store.permissionTarget && !grantable.some(req => req.path === store.permissionTarget))}
+          <p class="ro-foot">{t('permission.systemFoot')}</p>
+        {/if}
+        {#if store.analysisStale}
+          <p class="ro-foot" role="status">{t('home.scan.outdated')} · {store.scopePath}</p>
+          <button class="perm-btn primary" onclick={() => { panel?.close(); void store.rescan(); }}>{t('home.scan.rescan')}</button>
+        {/if}
         {#if grantable.length}
           <p class="group-label">{t('permission.groupGrantable', [grantable.length])}</p>
           {#each grantable as req (req.id)}
@@ -71,6 +79,7 @@
                 <span class="perm-tag">{t('permission.tccTag')}</span>
                 <span class="perm-name">{req.name}</span>
               </p>
+              <p class="perm-msg">{req.path}</p>
               <p class="perm-msg">{t('permission.message', [req.name])}</p>
               <div class="perm-actions">
                 <button
@@ -103,9 +112,8 @@
           <p class="ro-foot">{t('permission.systemFoot')}</p>
         {/if}
       </div>
-    </aside>
+    </dialog>
   {/if}
-{/if}
 
 <style>
   .drawer-tab {
@@ -152,6 +160,7 @@
 
   .drawer {
     position: fixed;
+    margin: 0; left: auto; color: var(--color-fg); height: calc(100vh - 134px); overflow-wrap: anywhere;
     top: 104px;
     right: 14px;
     bottom: 30px;

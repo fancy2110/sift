@@ -1,3 +1,4 @@
+import { recyclable, uniqueTargets, receiptMatches, type Review, type Receipt } from './review';
 import { pickDirectory } from './dialog';
 import { isTauri } from './runtime';
 import {
@@ -8,6 +9,7 @@ import {
   cancelCleanup,
   cancelScan,
   cleanPaths,
+  onReviewRequested,
   setFindingDismissed,
   listCleanupRules as apiListCleanupRules,
   saveCleanupRule as apiSaveCleanupRule,
@@ -218,6 +220,7 @@ class AppStore {
   private folderChangedDuringLoad = false;
   private pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingRetries = 0;
+  previewNotice = $state('');
   explorerSelected = $state<DirEntry | null>(null);
   /** Recursive total of the current directory; null while it is computed. */
   explorerTotal = $state<number | null>(null);
@@ -258,11 +261,11 @@ class AppStore {
 
   get restricted() {
     if (this.liveScope) return this.liveScope.rejected.length > 0 || this.permissionRequests.length > 0;
-    return this.progress.awaiting > 0 || !!this.progress.denied || this.permissionRequests.length > 0;
+    return this.skippedPaths.length > 0 || this.progress.awaiting > 0 || !!this.progress.denied || this.permissionRequests.length > 0;
   }
 
   get partialScan() {
-    return this.restricted || this.stale;
+    return this.restricted || this.stale || this.liveScope?.exact === false || this.explorerUnverified;
   }
 
   get scanStatus() {
@@ -288,6 +291,25 @@ class AppStore {
     trackedNodes: 0
   });
   /** Directories parked pending a macOS authorization decision. */
+  permissionsOpen = $state(false);
+  permissionError = $state('');
+  private skippedPaths = $state<string[]>([]);
+  permissionTarget = $state('');
+  showPermissions(path = '') {
+    this.permissionTarget = path;
+    this.permissionError = '';
+    this.permissionsOpen = true;
+  }
+  get unread() {
+    return this.liveScope?.rejected.length ?? Math.max(this.permissionRequests.length + this.skippedPaths.length,
+      this.progress.awaiting + (this.progress.denied ?? 0));
+  }
+  get analysisStatus() {
+    if (this.analysisStale) return 'outdated';
+    if (this.analysisPhase !== 'ready') return this.analysisPhase;
+    return this.hasFindings ? 'suggestions' : 'empty';
+  }
+  scanError = $state('');
   permissionRequests = $state<PermissionRequest[]>([]);
 
   toasts = $state<Toast[]>([]);
@@ -329,6 +351,40 @@ class AppStore {
   /** Selected finding ids (deletion candidates). */
   selectedIds = $state<Set<string>>(new Set());
   cleaning = $state(false);
+  receipt = $state.raw<Receipt | null>(null);
+  runningPermanent = $state(false);
+  private uncertainEpoch = $state<number | null>(null);
+
+  get canClean() {
+    return this.scanPhase === 'completed' && !!this.scanEpoch && !!this.scopePath &&
+      this.analysisPhase === 'ready' && !this.analysisStale && !this.partialScan &&
+      this.uncertainEpoch !== this.scanEpoch && !this.cleaning;
+  }
+
+  eligible(path: string) {
+    const root = this.scopePath;
+    if (!root || root === path || !pathIsWithin(path, root)) return false;
+    return !this.volumes.some(v => v.mountPoint !== root && pathIsWithin(v.mountPoint, root)
+        && pathIsWithin(path, v.mountPoint)) &&
+      !this.isProtected(path) && !this.protectedPaths.some(root => pathIsWithin(root, path));
+  }
+
+  get safeItems() {
+    return this.smartItems.filter(item => item.safety === 'safe' && recyclable(item) && this.eligible(item.path));
+  }
+
+  review(): Review | null {
+    const candidates = this.candidates;
+    if (!this.canClean || !candidates.length || candidates.some(item => !this.eligible(item.path))) return null;
+    const items = uniqueTargets(candidates);
+    return { epoch: this.scanEpoch, revision: this.revision, setting: this.cleanupMethod,
+      root: this.scopePath!, items: $state.snapshot(items), merged: candidates.length - items.length };
+  }
+
+  matches(review: Review) {
+    return JSON.stringify(this.review()) === JSON.stringify(review);
+  }
+
   /** Set while the user asked a running cleanup to stop. */
   cleanupCancelled = $state(false);
 
@@ -347,9 +403,9 @@ class AppStore {
    * Epoch id of the scan whose events may touch the current tree. Zero while a
    * new scan is starting, so late events from the previous scan are dropped.
    */
-  private scanEpoch = 0;
+  private scanEpoch = $state(0);
   private generation = 0;
-  private revision = 0;
+  private revision = $state(0);
   private storeRevision = 0;
   private seenPaths = new Map<string,number>();
   private snapshotSeq=0;
@@ -364,12 +420,6 @@ class AppStore {
   private early: BatchUpdate[] | null = null;
   private earlyDone: ScanDoneEvent[] = [];
   stale = $state(false);
-  /**
-   * Set when the current scope's scan was cancelled (or never completed).
-   * Selecting the same disk then starts a fresh scan instead of being treated
-   * as a redundant scope switch and no-op-ing. Cleared when a scan starts.
-   */
-  private rescanRequested = true;
   /** Resolvers waiting for a specific scan's done event during a scope switch. */
   private scanStopWaiters = new Map<number, () => void>();
 
@@ -642,6 +692,10 @@ class AppStore {
 
   private observeScope(scope: import('./ipc').ScopeStatus) {
     if (scope.epoch !== this.scanEpoch || scope.root !== this.scopePath || !scope.epoch) return;
+    if (this.scanPhase === 'completed' && this.liveScope?.rejected.some(path => !scope.rejected.includes(path))) {
+      this.analysisStale = true;
+      this.selectedIds = new Set();
+    }
     this.liveScope = scope;
     const rejected = new Set(scope.rejected);
     this.permissionRequests = this.permissionRequests.filter(req => rejected.has(req.path));
@@ -726,6 +780,7 @@ class AppStore {
     this.buffered=[];
     const receive = (fn: () => void) => this.receiveEvent(fn);
     await Promise.all([
+      onReviewRequested(() => this.goSub('smart')),
       onScanStarted(()=>receive(()=>void this.syncSubscription(true))),
       onScanBatch(batch=>receive(()=>{if(this.early)this.early.push(batch);else this.handleBatch(batch)})),
       onFsRevision(event=>receive(()=>this.applyRevision(event))),
@@ -795,26 +850,46 @@ class AppStore {
 
   // ---- scope selection ----
 
+  scanPrompt = $state<{ id: string | null; root: string; old: string | null; epoch: number; stop: boolean } | null>(null);
+  switching = $state(false);
+
   async selectDisk(id: string) {
-    await this.startScope(id);
+    const root = this.volumes.find(v => v.id === id)?.mountPoint;
+    if (root) await this.requestScan(id, root);
   }
 
   async rescan() {
-    if (this.scanning || !this.scopePath) return;
-    await this.startScope(this.scopeId, this.scopePath);
+    if (!this.scanning && this.scopePath) await this.requestScan(this.scopeId, this.scopePath);
   }
 
-  private async startScope(id: string | null, explicitRoot?: string) {
-    // Same scope already fully scanned and idle, with no rescan pending:
-    // nothing to do. A cancelled scan sets rescanRequested, so re-selecting
-    // the same disk (or pressing the home CTA) starts a fresh scan instead of
-    // being treated as a redundant scope switch and no-op-ing.
-    if (!explicitRoot && id === this.scopeId && this.rootId && !this.scanning && !this.rescanRequested) {
+  private async requestScan(id: string | null, root: string) {
+    if (this.scanPrompt || this.switching || this.cleaning || this.scanPhase === 'cancelling' ||
+        (this.scanning && this.scopePath === root)) return;
+    if (this.scanning || this.selectedIds.size) {
+      this.scanPrompt = { id, root, old: this.scopePath, epoch: this.scanEpoch, stop: this.scanning };
       return;
     }
-    const root = explicitRoot ?? this.volumes.find(v => v.id === id)?.mountPoint;
-    if (!root) return;
-    this.rescanRequested = false;
+    await this.startScope(id, root);
+  }
+
+  async confirmScan() {
+    const prompt = this.scanPrompt;
+    this.scanPrompt = null;
+    if (!prompt || this.switching || this.cleaning || prompt.old !== this.scopePath ||
+        (prompt.epoch && prompt.epoch !== this.scanEpoch) || this.scanning !== prompt.stop) return;
+    await this.startScope(prompt.id, prompt.root);
+  }
+
+  private async startScope(id: string | null, root: string) {
+    this.switching = true;
+    try {
+      await this.switchScope(id, root);
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  private async switchScope(id: string | null, root: string) {
     // A switch during the start IPC must wait for the old epoch before
     // targeting cancellation. Epoch zero cannot cancel a running scan.
     if (this.starting) await this.starting.catch(() => null);
@@ -823,12 +898,13 @@ class AppStore {
     // concurrent start with "scan already running", and late batches from the
     // old scan could otherwise repopulate the reset tree (the first
     // parentId===null entry wins the root slot).
-    const generation = ++this.generation;
+    const priorGeneration = this.generation;
     if (this.scanning) {
       this.scanPhase = 'cancelling';
-      await this.cancelForSwitch();
+      if (!await this.cancelForSwitch()) return;
     }
-    if (generation !== this.generation) return;
+    if (priorGeneration !== this.generation) return;
+    const generation = ++this.generation;
 
     // resetScanState clears scanEpoch to 0; no real scan carries epoch 0, so
     // every straggler event from the previous scan is rejected until the new
@@ -847,13 +923,14 @@ class AppStore {
       if (generation !== this.generation) return;
       this.early = null;
       this.scanPhase = 'failed';
-      this.rescanRequested = true;
-      this.toastError(t('toast.scanStartFailed', [tr(String(error))]));
+      this.scanError = tr(String(error));
+      this.toastError(t('toast.scanStartFailed', [this.scanError]));
       return;
     } finally {
       this.starting = null;
     }
     this.lastEpoch = this.scanEpoch = epoch;
+    if (this.explorerPath === root) void this.openExplorer(root);
     const buffered = this.early;
     this.early = null;
     for (const batch of buffered) this.handleBatch(batch);
@@ -873,22 +950,26 @@ class AppStore {
    * new start is attempted. A timeout bounds the wait in case the done event
    * is missed.
    */
-  private async cancelForSwitch(): Promise<void> {
+  private async cancelForSwitch(): Promise<boolean> {
     const oldEpoch = this.scanEpoch;
-    const stopped = new Promise<void>((resolve) => {
-      this.scanStopWaiters.set(oldEpoch, resolve);
+    const stopped = new Promise<boolean>(resolve => {
+      this.scanStopWaiters.set(oldEpoch, () => resolve(true));
     });
     try {
       await cancelScan(oldEpoch);
-    } catch {
-      // If the cancel itself fails, try the start anyway and surface its
-      // error rather than blocking the switch.
+      const done = await Promise.race([stopped, new Promise<boolean>(resolve =>
+        setTimeout(() => resolve(false), 3000))]);
+      if (!done) throw t('err.scanNotReady');
+      return true;
+    } catch (error) {
+      if (this.scanEpoch === oldEpoch && this.scanning) {
+        this.scanPhase = 'scanning';
+        this.toastError(t('toast.scanCancelFailed', [tr(String(error))]));
+      }
+      return false;
+    } finally {
+      this.scanStopWaiters.delete(oldEpoch);
     }
-    await Promise.race([
-      stopped,
-      new Promise((resolve) => setTimeout(resolve, 3000)),
-    ]);
-    this.scanStopWaiters.delete(oldEpoch);
   }
 
   /** Cancel the running scan from the UI. */
@@ -915,6 +996,7 @@ class AppStore {
       this.previousScan = { root: this.scopePath, files, bytes, partial: this.partialScan };
     }
     this.scanPhase = 'scanning';
+    this.scanError = '';
     this.scanStartedAt = performance.now();
     this.hasProgress = false;
     this.analysisPhase = 'pending';
@@ -958,6 +1040,9 @@ class AppStore {
       trackedNodes: 0
     };
     this.permissionRequests = [];
+    this.skippedPaths = [];
+    this.permissionsOpen = false;
+    this.previewNotice = '';
     this.scanEpoch = 0;
     this.treeVersion += 1;
   }
@@ -1457,6 +1542,7 @@ class AppStore {
     }
     this.explorerReadError = '';
     if (!live) {
+      this.previewNotice = '';
       this.explorerQuality = undefined;
       this.explorerCursor = null;
       this.explorerIndex.clear();
@@ -1533,8 +1619,17 @@ class AppStore {
       if (!rejected && row && !row.isDir && row.path === prior.path &&
           prior.inode && prior.inode === row.inode) {
         this.explorerSelected = row;
-        if (this.explorerPreview) void this.openFilePreview(row);
+        if (this.explorerPreview) {
+          const changed = prior.modifiedMs !== row.modifiedMs || prior.size !== row.size;
+          void this.openFilePreview(row);
+          if (changed) this.previewNotice = t('batch.reread');
+        }
       } else {
+        if (this.explorerPreview) this.previewNotice = row ? t('batch.changed') : t('batch.gone');
+        if (this.findingForPath(prior.path)) {
+          this.selectedIds = new Set();
+          this.analysisStale = true;
+        }
         this.explorerSelected = null;
         this.closeFilePreview();
       }
@@ -1642,6 +1737,7 @@ class AppStore {
   /** Open the preview overlay for one file. */
   async openFilePreview(entry: DirEntry) {
     if (entry.isDir) return;
+    this.previewNotice = '';
     const request = ++this.previewSeq;
     const epoch = this.scanEpoch;
     const current = () => request === this.previewSeq && epoch === this.scanEpoch &&
@@ -1775,19 +1871,22 @@ class AppStore {
    * The panel opens pointed at the requested path, then the engine re-walks.
    */
   async grantPermission(req: PermissionRequest) {
+    this.permissionError = '';
     const epoch = this.scanEpoch;
     let picked: string | null;
     try {
       picked = await pickDirectory(req.path);
     } catch (error) {
-      this.toastError(t('toast.settingsFailed', [String(error)]));
+      this.permissionError = tr(String(error));
+      this.toastError(this.permissionError);
       return;
     }
     // Panel cancelled: stay parked.
     if (!picked || epoch !== this.scanEpoch) return;
 
     if (!pathIsWithin(req.path, picked)) {
-      this.toastError(t('permission.mismatch'));
+      this.permissionError = t('permission.mismatch') + ' · ' + req.path;
+      this.toastError(this.permissionError);
       return;
     }
 
@@ -1797,8 +1896,13 @@ class AppStore {
       await resolvePermission(req.id, true, picked, epoch);
       if (epoch !== this.scanEpoch) return;
     } catch (error) {
-      this.toastError(t('toast.settingsFailed', [String(error)]));
+      this.permissionError = tr(String(error));
+      this.toastError(this.permissionError);
       return;
+    }
+    if (this.scanPhase === 'completed') {
+      this.analysisStale = true;
+      this.selectedIds = new Set();
     }
     const covered = this.permissionRequests.filter((other) =>
       pathIsWithin(other.path, picked));
@@ -1814,9 +1918,11 @@ class AppStore {
       await resolvePermission(req.id, false, undefined, epoch);
       if (epoch !== this.scanEpoch) return;
     } catch (error) {
-      this.toastError(t('toast.settingsFailed', [String(error)]));
+      this.permissionError = tr(String(error));
+      this.toastError(this.permissionError);
       return;
     }
+    this.skippedPaths.push(req.path);
     this.removePermissionRequest(req.id);
   }
 
@@ -1829,9 +1935,11 @@ class AppStore {
       try {
         await resolvePermission(req.id, false, undefined, epoch);
         if (epoch !== this.scanEpoch) return;
+        this.skippedPaths.push(req.path);
         this.removePermissionRequest(req.id);
       } catch (error) {
-        this.toastError(t('toast.settingsFailed', [String(error)]));
+        this.permissionError = tr(String(error));
+        this.toastError(this.permissionError);
         return;
       }
     }
@@ -1851,14 +1959,14 @@ class AppStore {
     // Do not reuse an in-flight pre-commit listing when the writer releases
     // the subtree. The explorer sequence check drops the older response.
     if (this.explorerPath) resetListings();
-    this.rescanRequested = event.failed || event.cancelled;
     if (event.failed || event.cancelled) {
       this.scanPhase = event.failed ? 'failed' : 'stopped';
       this.permissionRequests = [];
       if (this.explorerPath && this.explorerRightLoading) void this.openExplorer(this.explorerPath, true);
       if (event.failed) {
         this.stale = true;
-        this.toastError(event.snapshotError ?? t('home.scan.failed'));
+        this.scanError = event.snapshotError ?? t('home.scan.failed');
+        this.toastError(this.scanError);
       }
       return;
     }
@@ -1870,14 +1978,14 @@ class AppStore {
 
   /**
    * A post-completion authorization finished its refresh walk. Sized batches
-   * already patched the records; re-render the open folder and re-run analysis
-   * so smart-view conclusions reflect the newly visible bytes.
+   * already patched the records. Suggestions require an explicit full rescan.
    */
   private async handleRefreshed(event: RefreshedEvent) {
     if (event.epoch !== this.scanEpoch || this.scanPhase !== 'completed') return;
+    this.analysisStale = true;
+    this.selectedIds = new Set();
     this.rebuildCurrentEntries();
     if (this.explorerPath) void this.openExplorer(this.explorerPath, true);
-    await this.runAnalysis();
   }
 
   /** Scheduled analysis finished: show the smart list and wait for confirmation. */
@@ -1906,7 +2014,7 @@ class AppStore {
    * scan can call this and every view updates.
    */
   async runAnalysis() {
-    if (this.analysisStale || this.scanPhase !== 'completed') return;
+    if (this.cleaning || this.analysisStale || this.scanPhase !== 'completed') return;
     if (this.analysisRun) return this.analysisRun;
     const generation = this.generation;
     if (this.analysisPhase !== 'ready') this.analysisPhase = 'analyzing';
@@ -1916,17 +2024,13 @@ class AppStore {
         if (generation !== this.generation || this.analysisStale) return;
         this.findings = summary.findings;
         this.analysisPhase = 'ready';
+        this.selectedIds = new Set(this.canClean && this.cleanupMethod === 'trash'
+          ? this.safeItems.map(item => item.id) : []);
         this.environment = null;
         void this.loadEnvironment();
         const suggestions = await routineSuggestions();
         if (generation !== this.generation || this.analysisStale) return;
         this.routineSuggestions = suggestions;
-
-        const next = new Set(this.selectedIds);
-        for (const finding of summary.findings) {
-          if (finding.safety === 'safe') next.add(finding.id);
-        }
-        this.selectedIds = next;
       } catch (error) {
         if (generation !== this.generation || this.analysisStale) return;
         if (this.analysisPhase !== 'ready') {
@@ -1934,7 +2038,8 @@ class AppStore {
         }
         // A released scan tree can legitimately leave no analysis available.
         if (String(error) !== 'err.noScanYet') {
-          this.toastError(t('toast.analyzeFailed', [tr(String(error))]));
+          this.scanError = tr(String(error));
+          this.toastError(t('toast.analyzeFailed', [this.scanError]));
         }
       } finally {
         if (generation === this.generation) this.analysisRun = null;
@@ -2123,29 +2228,39 @@ class AppStore {
 
   // ---- deletion ----
 
-  async clean(automatic = false): Promise<number> {
-    const targets = this.candidates;
-    if (this.analysisStale || this.cleaning || targets.length === 0) return 0;
+  async clean(review: Review, permanent: boolean) {
+    if (!review || !this.matches(review) || (permanent && review.setting !== 'delete') ||
+        (!permanent && review.items.some(item => !recyclable(item)))) return;
+    const targets = review.items;
+    const method = permanent ? 'delete' : 'trash';
     this.cleaning = true;
+    this.runningPermanent = permanent;
     this.scheduledPending = null;
     this.cleanupCancelled = false;
-
-    const paths = targets.map((f) => f.path);
-    let results: DeleteResultItem[] = [];
+    let results: DeleteResultItem[];
     try {
-      results = await cleanPaths(paths, this.scanEpoch);
+      const response = await cleanPaths(review, permanent);
+      results = response.results;
+      if (response.method !== method || !receiptMatches(targets, results)) throw 'err.cleanupInterrupted';
     } catch (error) {
-      this.toastError(t('toast.deleteFailed', [tr(String(error))]));
+      this.receipt = { review, method, results: [], bytes: 0, unknown: tr(String(error)) || t('err.cleanupInterrupted') };
+      this.uncertainEpoch = review.epoch;
+      if (review.epoch === this.scanEpoch) {
+        this.analysisStale = true;
+        this.selectedIds = new Set();
+      }
       this.cleaning = false;
-      return 0;
+      this.cleanupCancelled = false;
+      return;
     }
 
+    const byPath = new Map(targets.map(item => [item.path, item]));
     const removed = new Set<string>();
     const cancelledPaths = new Set<string>();
     let bytes = 0;
     for (const result of results) {
       if (result.ok) {
-        const target = targets.find((f) => f.path === result.path);
+        const target = byPath.get(result.path);
         if (target) {
           // `removed` holds paths: pruneIds and the size bookkeeping below
           // operate on the path-keyed scan tree.
@@ -2156,9 +2271,17 @@ class AppStore {
         // Stopped before the attempt: leave the row (and its selection)
         // exactly as it was; it is neither a success nor a failure.
         cancelledPaths.add(result.path);
-      } else {
-        this.toastError(t('toast.cannotDelete', [result.path, tr(result.error ?? '')]));
       }
+    }
+    this.receipt = { review, method, results, bytes };
+    this.cleaning = false;
+    this.cleanupCancelled = false;
+    void this.loadHistory();
+    void this.loadRoutines();
+    if (removed.size) void this.refreshVolumes();
+    if (review.epoch !== this.scanEpoch) return;
+    if (results.some(row => row.error === 'err.fingerprintChanged' || row.error === 'err.scanNotReady')) {
+      this.analysisStale = true;
     }
 
     // A removed file is not a tree node, so debiting its bytes from the
@@ -2176,7 +2299,7 @@ class AppStore {
     }
 
     this.pruneIds(removed);
-    this.findings = this.findings.filter((f) => !removed.has(f.path));
+    this.findings = this.findings.filter(f => !removed.has(f.path) && !removedDirs.some(dir => f.path.startsWith(dir)));
     if (removed.size > 0) {
       // Update the shared scan data in place: subtract each removed item from
       // its cached ancestors instead of throwing the whole cache away.
@@ -2189,45 +2312,18 @@ class AppStore {
       }
       void dirSizeDebit(debits);
     }
-    const wasCancelled = this.cleanupCancelled || cancelledPaths.size > 0;
-    // Keep selection only for items that were not attempted, so pressing
-    // "clean" again resumes with the remainder. Build from the original
-    // targets (which still exist as findings) instead of the filtered list.
-    const keptSelected = new Set<string>();
-    for (const target of targets) {
-      if (!removed.has(target.path) && cancelledPaths.has(target.path)) {
-        keptSelected.add(target.id);
-      }
-    }
-    this.selectedIds = keptSelected;
-
-    this.cleaning = false;
-    this.cleanupCancelled = false;
-    await this.loadHistory();
-    await this.loadRoutines();
-    if (bytes > 0) await this.refreshVolumes();
-    if (wasCancelled) {
-      this.toast(
-        t('toast.cleanCancelled', [formatSize(bytes), String(cancelledPaths.size)]),
-        'info'
-      );
-    } else {
-      this.toast(
-        automatic
-          ? t('toast.autoCleanDone', [formatSize(bytes)])
-          : t('toast.cleanDone', [formatSize(bytes)])
-      );
-    }
-    return bytes;
+    this.selectedIds = new Set(this.canClean ? targets.filter(item => cancelledPaths.has(item.path))
+      .map(item => item.id) : []);
   }
 
   /** Stop the running interactive cleanup after its current item. */
   async cancelCurrentCleanup() {
-    if (!this.cleaning) return;
+    if (!this.cleaning || this.runningPermanent || this.cleanupCancelled) return;
     this.cleanupCancelled = true;
     try {
-      await cancelCleanup();
+      if (!await cancelCleanup()) this.cleanupCancelled = false;
     } catch {
+      this.cleanupCancelled = false;
       // The batch may finish between the click and the call; the await on
       // cleanPaths resolves normally either way.
     }
@@ -2326,7 +2422,7 @@ class AppStore {
 
   /** Add a node to the deletion queue via the backend user-mark path. */
   async addManualCandidate(node: Node) {
-    if (this.analysisStale) return;
+    if (!this.canClean || !this.eligible(node.path)) return;
     if (!node.deletable) {
       this.toastError(t('toast.noDeletePermission', [nameOf(node.path)]));
       return;
@@ -2362,11 +2458,7 @@ class AppStore {
 
   /** One-click add/remove from the Explorer (works for files and folders). */
   async toggleExplorerCandidate(entry: DirEntry) {
-    if (this.analysisStale) return;
-    if (this.isProtected(entry.path) && !this.findingForPath(entry.path)) {
-      this.toast(t('toast.protectedPath', [entry.name]));
-      return;
-    }
+    if (!this.canClean || !this.eligible(entry.path) || entry.quality === 'rejected') return;
     const existing = this.findingForPath(entry.path);
     if (existing) {
       this.toggleSelected(existing.id);
@@ -2375,7 +2467,7 @@ class AppStore {
     const generation = this.generation;
     try {
       const finding = await markPath(entry.path, entry.size || undefined);
-      if (generation !== this.generation || this.analysisStale) return;
+      if (generation !== this.generation || !this.canClean || this.findingForPath(finding.path)) return;
       this.findings = [...this.findings, finding];
       const next = new Set(this.selectedIds);
       next.add(finding.id);
@@ -2387,6 +2479,7 @@ class AppStore {
   }
 
   toggleSelected(id: string) {
+    if (!this.canClean) return;
     const next = new Set(this.selectedIds);
     const wasSelected = next.has(id);
     if (wasSelected) next.delete(id);
@@ -2616,7 +2709,9 @@ class AppStore {
       this.scheduledHour = status.scheduledHour;
       this.scheduledAutoExecute = status.scheduledAutoExecute;
       this.protectedPaths = status.protectedPaths ?? [];
-      this.cleanupMethod = status.cleanupMethod === 'delete' ? 'delete' : 'trash';
+      const method = status.cleanupMethod === 'delete' ? 'delete' : 'trash';
+      if (method !== this.cleanupMethod) this.selectedIds = new Set();
+      this.cleanupMethod = method;
     } catch {
       // Status is best-effort.
     }
@@ -2632,10 +2727,12 @@ class AppStore {
     }
   }
 
-  async saveCleanupMethod(method: 'trash' | 'delete') {
+  async saveCleanupMethod(requested: 'trash' | 'delete') {
     try {
-      const status = await setCleanupMethod(method);
-      this.cleanupMethod = status.cleanupMethod === 'delete' ? 'delete' : 'trash';
+      const status = await setCleanupMethod(requested);
+      const method = status.cleanupMethod === 'delete' ? 'delete' : 'trash';
+      if (method !== this.cleanupMethod) this.selectedIds = new Set();
+      this.cleanupMethod = method;
     } catch (error) {
       this.toastError(tr(String(error)));
     }

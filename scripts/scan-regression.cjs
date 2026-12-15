@@ -7,8 +7,9 @@ const file = ts.createSourceFile('store.ts', read('store.svelte.ts'), ts.ScriptT
 const klass = file.statements.find(n => n.name?.text === 'AppStore');
 const methods = ['currentNode', 'parentNodeOf', 'MAX_CACHED_TREE_NODES', 'cacheNode', 'touch',
   'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries',
-  'handleBatch', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'clean'];
+  'handleBatch', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'isProtected'];
 const src = `class Store {
+  progress={}; skippedPaths=[]; permissionRequests=[]; protectedPaths=[]; scopePath='/Synthetic/Large';
   nodeByPath=new Map();cacheOrder=[];childIds=new Map();settledChildren=new Set();
   scanEpoch=1;currentFiles=[];scanStopWaiters=new Map();generation=1;childSeq=0;
   volumes=[{id:'new',mountPoint:'/'}];refreshCurrentFiles(){} watchCurrentDir(){}
@@ -19,12 +20,23 @@ const src = `class Store {
 }
 return Store;`;
 const compile = s=>ts.transpile(s,{target:ts.ScriptTarget.ES2022});
+const {uniqueTargets,receiptMatches,recyclable} = new Function(compile(
+  read('review.ts').replace(/import[^;]*;/g,'').replaceAll('export ', '')+'\nreturn {uniqueTargets,receiptMatches,recyclable};'))();
+const dir = {path:'/a',isDir:true};
+const sibling = {path:'/ab'};
+assert.deepEqual(uniqueTargets([dir,{path:'/a/b'},sibling,dir]),[dir,sibling]);
+assert(!recyclable({kind:'trash'}));
+const ok = {ok:true,cancelled:false,path:'/a'};
+assert(!receiptMatches([dir,sibling],[ok,ok]));
+assert(!receiptMatches([dir],[{...ok,cancelled:true}]));
+assert(!receiptMatches([dir],[{...ok,error:'err.cleanupInterrupted'}]));
 const deferred = () => Promise.withResolvers();
 const calls=[];
 const picked=deferred(), starter=deferred();
 let grants=0;
-const Store = new Function('parentPathOf','scanChildren','pickDirectory','resolvePermission','startScan','scanSubscription',
+const Store = new Function('$state','uniqueTargets','pathIsWithin','parentPathOf','scanChildren','pickDirectory','resolvePermission','startScan','scanSubscription',
   compile(src.replaceAll('AppStore.', 'Store.')))(
+  {snapshot:structuredClone},uniqueTargets,(p,root)=>p.startsWith(root),
   p => p==='/' ? null : '/', () => {const r=deferred();calls.push(r);return r.promise},
   ()=>picked.promise,()=>grants++,()=>starter.promise,async()=>({epoch:42,running:false,cancelled:false}));
 function rows(n){
@@ -44,13 +56,20 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
   }
   // Exercise the execution guard independently of disabled UI / cleared IDs.
   const stale = new Store();
-  stale.analysisStale = true;
-  stale.candidates = [{ path: '/Synthetic/Large/sample.tmp', size: 4096 }];
-  for (const automatic of [false, true]) {
-    assert.equal(await stale.clean(automatic), 0);
-    assert(!stale.cleaning);
+  Object.assign(stale,{scanPhase:'completed',analysisPhase:'ready',cleanupMethod:'delete',
+    candidates:[{path:'/Synthetic/Large/sample.tmp',size:4096,fingerprint:'1:10'}]});
+  const plan = stale.review();
+  assert(plan && stale.matches(plan));
+  for (const change of [{analysisStale:true},{stale:true},{explorerUnverified:true},
+    {progress:{denied:1}},{liveScope:{rejected:[],exact:false}},{permissionRequests:[{}]},
+    {scanEpoch:2},{revision:1},{cleanupMethod:'trash'},{analysisPhase:'error'},
+    {candidates:[{...plan.items[0],fingerprint:'1:11'}]}]) {
+    const changed = Object.assign(new Store(),stale,change);
+    assert(!changed.matches(plan));
+    await changed.clean(plan,true);
+    assert(!changed.cleaning && !changed.receipt);
   }
-  console.log('stale manual and automatic cleaning blocked with a nonempty queue');
+  console.log('partial, stale, unverified, changed batch and method blocked');
   const s=new Store();
   s.handleBatch(batch(rows(2)));
   const first=s.loadChildren('/',true), second=s.loadChildren('/',true);
@@ -63,7 +82,7 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
   assert.equal(grants,0);
   s.handleBatch(batch(rows(3)));assert.equal(s.listEntries.length,0);
   const fast=new Store();
-  const request=fast.startScope('new');
+  const request=fast.startScope('new','/');
   fast.early.push(batch(rows(0),[],42));
   starter.resolve(42);await request;
   assert.equal(fast.analyzed,true);

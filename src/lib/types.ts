@@ -35,6 +35,7 @@ export interface WireNode extends Node {
 
 /** One analyzed candidate, exactly the backend FindingDto shape. */
 export interface Finding {
+  fingerprint?: string;
   id: string;
   name: string;
   path: string;

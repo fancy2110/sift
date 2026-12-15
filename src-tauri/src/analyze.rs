@@ -33,6 +33,8 @@ use crate::scanner::ScanManager;
 /// What the front end needs to know about one item from the last analysis.
 #[derive(Debug, Clone)]
 struct ReportItem {
+    epoch: u64,
+    identity: Option<String>,
     key: sift_core::NodeKey,
     name: String,
     display_path: String,
@@ -125,6 +127,7 @@ impl Default for AppServices {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FindingDto {
+    pub fingerprint: String,
     pub id: String,
     pub name: String,
     pub path: String,
@@ -327,7 +330,7 @@ pub(crate) fn analyze_current_with(
     let _ = services.store.flush_if_dirty();
 
     let cleanable = services.store.cleanable();
-    {
+    let findings = {
         // Merge the fresh report into the remembered path map instead of
         // replacing it. Clearing first made every item that disappeared from
         // one analysis (a different focus subtree, a transient enumeration
@@ -341,6 +344,8 @@ pub(crate) fn analyze_current_with(
             last_report.insert(
                 item.candidate.path.clone(),
                 ReportItem {
+                    epoch,
+                    identity: object_identity(&item.candidate.path),
                     key: item.candidate.key,
                     name: item.candidate.name.clone(),
                     display_path: item.candidate.display_path.clone(),
@@ -353,12 +358,18 @@ pub(crate) fn analyze_current_with(
                 },
             );
         }
-    }
-    let findings: Vec<FindingDto> = report
-        .sorted_by_size()
-        .into_iter()
-        .map(|item| finding_dto(item, &cleanable))
-        .collect();
+        report
+            .sorted_by_size()
+            .into_iter()
+            .map(|item| {
+                finding_dto(
+                    item,
+                    &cleanable,
+                    last_report[&item.candidate.path].fingerprint(),
+                )
+            })
+            .collect()
+    };
 
     Ok(AnalysisSummaryDto {
         findings,
@@ -385,6 +396,7 @@ pub fn list_cleanable(
         .entries()
         .iter()
         .map(|entry| FindingDto {
+            fingerprint: format!("{}:{}", entry.fingerprint.size, entry.fingerprint.mtime_ms),
             id: entry.key().to_string(),
             name: entry.name.clone(),
             path: entry.path.to_string_lossy().into_owned(),
@@ -461,36 +473,182 @@ pub fn set_finding_dismissed(
     Ok(())
 }
 
-/// Send paths to the trash and record the decisions.
-///
-/// Async and off-loaded to a blocking-task thread on purpose: the macOS remover
-/// talks to Finder over a synchronous Apple Event that can take seconds (a
-/// network volume, a Finder copy dialog), and running that on the async runtime
-/// or the main thread freezes the UI. Per-item results are unchanged.
-#[tauri::command]
-pub async fn clean_paths(
-    services: State<'_, AppServices>,
-    manager: State<'_, ScanManager>,
-    epoch: u64,
-    paths: Vec<String>,
-) -> Result<Vec<crate::cleanup::DeleteResultItem>, String> {
-    if !manager.is_current_epoch(epoch) || manager.analysis_stale() {
-        return Err("home.scan.outdated".into());
+// Supplement the existing size/mtime guard so an inode replacement cannot
+// inherit approval on Unix even when the timestamps and size are identical.
+fn object_identity(path: &std::path::Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        ))
     }
-    let store = services.store();
-    let last_report = services.last_report.lock().unwrap().clone();
+    #[cfg(not(unix))]
+    {
+        metadata.created().ok().map(|time| format!("{time:?}"))
+    }
+}
 
-    // Install a fresh cancel token for this interactive run, replacing any
-    // stale one from a previous completed cleanup.
-    let cancel = sift_platform::trash::TrashCancel::new();
-    *services.cleanup_cancel.lock().unwrap() = Some(cancel.clone());
+impl ReportItem {
+    fn fingerprint(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.fingerprint_size,
+            self.mtime_ms,
+            self.identity.as_deref().unwrap_or_default()
+        )
+    }
+}
 
-    let results =
-        cleanup_off_thread(store, last_report, paths, false, Some(Arc::new(cancel))).await;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewedItem {
+    path: String,
+    fingerprint: String,
+    size: u64,
+    is_dir: bool,
+    safety: String,
+}
 
-    // Clear the token only if it is still ours.
-    services.cleanup_cancel.lock().unwrap().take();
-    Ok(results)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewedBatch {
+    revision: u64,
+    epoch: u64,
+    root: PathBuf,
+    setting: String,
+    permanent: bool,
+    items: Vec<ReviewedItem>,
+}
+
+#[derive(Serialize)]
+pub struct CleanupReceipt {
+    method: String,
+    results: Vec<crate::cleanup::DeleteResultItem>,
+}
+
+impl ReviewedBatch {
+    fn validate(
+        &self,
+        report: &HashMap<PathBuf, ReportItem>,
+        setting: &str,
+        protected: &[String],
+    ) -> Result<Vec<String>, String> {
+        if self.items.is_empty()
+            || setting != self.setting
+            || (self.permanent && setting != "delete")
+        {
+            return Err("err.deleteNotConfirmed".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for reviewed in &self.items {
+            let path = std::path::Path::new(&reviewed.path);
+            let item = report.get(path).ok_or("err.deleteNotConfirmed")?;
+            if !path.is_absolute()
+                || !path.starts_with(&self.root)
+                || path == self.root
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                || !seen.insert(path)
+                || protected
+                    .iter()
+                    .any(|dir| path.starts_with(dir) || std::path::Path::new(dir).starts_with(path))
+                || item.safety == Safety::Keep
+                || safety_token(item.safety) != reviewed.safety
+                || item.size != reviewed.size
+                || item.is_dir != reviewed.is_dir
+                || item.epoch != self.epoch
+                || item.identity.is_none()
+                || reviewed.fingerprint != item.fingerprint()
+                || (item.kind_token == "trash" && !self.permanent)
+            {
+                return Err("err.deleteNotConfirmed".into());
+            }
+        }
+        if seen
+            .iter()
+            .any(|path| path.ancestors().skip(1).any(|parent| seen.contains(parent)))
+        {
+            return Err("err.deleteNotConfirmed".into());
+        }
+        Ok(self.items.iter().map(|item| item.path.clone()).collect())
+    }
+}
+
+struct CleanupGuard<'a>(&'a Mutex<Option<sift_platform::trash::TrashCancel>>);
+
+impl Drop for CleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().take();
+    }
+}
+
+/// Admit a reviewed snapshot on the blocking worker. Never re-read the
+/// removal method or substitute a remembered verdict after admission.
+#[tauri::command]
+pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<CleanupReceipt, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let services = app.state::<AppServices>();
+        let manager = app.state::<ScanManager>();
+        let watch = app.state::<crate::watcher::FsWatcherState>();
+        let store = services.store();
+        let cancel = sift_platform::trash::TrashCancel::new();
+        let (report, paths) = {
+            let _gate = manager.start_gate.lock().unwrap();
+            if !manager.cleanup_ready(batch.epoch)
+                || manager.last_root().as_ref() != Some(&batch.root)
+                || watch.stale.load(Ordering::Acquire)
+                || watch.revision.load(Ordering::Acquire) != batch.revision
+                || !store
+                    .folders()
+                    .size(batch.root.to_str().ok_or("err.deleteNotConfirmed")?)
+                    .exact
+                || !store.folders().rejected_under(&batch.root).is_empty()
+                || store.folders().analysis_blocked()
+            {
+                return Err("home.scan.outdated".into());
+            }
+            let settings = store.settings().monitor;
+            let report = services.last_report.lock().unwrap();
+            let paths =
+                batch.validate(&report, &settings.cleanup_method, &settings.protected_paths)?;
+            let mut active = services.cleanup_cancel.lock().unwrap();
+            if active.is_some() {
+                return Err("err.deleteNotConfirmed".into());
+            }
+            *active = Some(cancel.clone());
+            let selected = paths
+                .iter()
+                .map(|text| {
+                    let path = PathBuf::from(text);
+                    let item = report[&path].clone();
+                    (path, item)
+                })
+                .collect();
+            (selected, paths)
+        };
+        let _guard = CleanupGuard(&services.cleanup_cancel);
+        let results = perform_cleanup_with(
+            &store,
+            &report,
+            &paths,
+            false,
+            (!batch.permanent).then_some(&cancel),
+            Some(batch.permanent),
+        );
+        Ok(CleanupReceipt {
+            method: if batch.permanent { "delete" } else { "trash" }.into(),
+            results,
+        })
+    })
+    .await
+    .map_err(|_| "err.cleanupInterrupted".to_string())?
 }
 
 /// Ask the running interactive cleanup to stop after its current item.
@@ -521,7 +679,7 @@ async fn cleanup_off_thread(
     // Kept for the panic fallback: the closure takes ownership of `paths`.
     let requested = paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        perform_cleanup_with(&store, &last_report, &paths, automatic, cancel.as_deref())
+        perform_cleanup_with(&store, &last_report, &paths, automatic, cancel.as_deref(), None)
     })
     .await
     .unwrap_or_else(|_| {
@@ -552,7 +710,7 @@ pub(crate) fn perform_cleanup(
     let last_report = services.last_report.lock().unwrap();
     // Only interactive invocations install a token; automatic runs pass None
     // and run to completion (the user is not waiting on them).
-    perform_cleanup_with(&store, &last_report, paths, automatic, None)
+    perform_cleanup_with(&store, &last_report, paths, automatic, None, None)
 }
 
 /// Does the filesystem object at `path` still match what was analysed?
@@ -580,6 +738,7 @@ fn perform_cleanup_with(
     paths: &[String],
     automatic: bool,
     cancel: Option<&sift_platform::trash::TrashCancel>,
+    reviewed_method: Option<bool>,
 ) -> Vec<crate::cleanup::DeleteResultItem> {
     if store.folders().analysis_blocked() {
         return paths.iter().map(|path|crate::cleanup::DeleteResultItem{path:path.clone(),ok:false,error:Some("err.scanNotReady".into()),cancelled:false}).collect();
@@ -613,8 +772,10 @@ fn perform_cleanup_with(
         let path = PathBuf::from(text);
         let on_cleanable = cleanable.entries().iter().find(|entry| entry.path == path);
 
-        let item = if let Some(entry) = on_cleanable {
+        let item = if let Some(entry) = on_cleanable.filter(|_| reviewed_method.is_none()) {
             ReportItem {
+                epoch: 0,
+                identity: None,
                 key: entry.key(),
                 name: entry.name.clone(),
                 display_path: entry.display_path.clone(),
@@ -653,7 +814,11 @@ fn perform_cleanup_with(
         // described the object as analysed. A replacement or rewrite since then
         // is skipped, not deleted. Compare the *logical* size: the guard stats
         // the path and reads `st_size`, never the allocated blocks.
-        if !still_describes_report_item(&item, &path) {
+        if !still_describes_report_item(&item, &path)
+            || (reviewed_method.is_some()
+                && (object_identity(&path) != item.identity
+                    || !sift_core::deletable::classify_with_permissions(&path).is_yes()))
+        {
             results.push(crate::cleanup::DeleteResultItem {
                 path: text.clone(),
                 ok: false,
@@ -669,12 +834,39 @@ fn perform_cleanup_with(
         });
     }
 
+    // A changed object invalidates the whole review before any removal.
+    if reviewed_method.is_some() && results.iter().any(|r| !r.cancelled) {
+        results.extend(
+            allowed
+                .into_iter()
+                .map(|entry| crate::cleanup::DeleteResultItem {
+                    path: entry.path.to_string_lossy().into_owned(),
+                    ok: false,
+                    error: Some("err.deleteNotConfirmed".into()),
+                    cancelled: false,
+                }),
+        );
+        return results;
+    }
     let as_paths: Vec<PathBuf> = allowed.iter().map(|entry| entry.path.clone()).collect();
-    let permanent = store.settings().monitor.cleanup_method == "delete";
+    let permanent =
+        reviewed_method.unwrap_or_else(|| store.settings().monitor.cleanup_method == "delete");
     let trash_results = if permanent {
         as_paths
             .iter()
             .map(|path| {
+                if reviewed_method.is_some() {
+                    let item = &last_report[path];
+                    if object_identity(path) != item.identity
+                        || !still_describes_report_item(item, path)
+                    {
+                        return sift_platform::trash::TrashResult::direct(
+                            path.clone(),
+                            false,
+                            Some("err.fingerprintChanged".into()),
+                        );
+                    }
+                }
                 let result = if path.is_dir() {
                     std::fs::remove_dir_all(path)
                 } else {
@@ -880,6 +1072,7 @@ pub fn set_auto_clean_mode(services: State<'_, AppServices>, mode: String) -> Re
 /// becomes a standing `Safe` approval.
 #[tauri::command]
 pub fn mark_path(
+    manager: State<'_, ScanManager>,
     services: State<'_, AppServices>,
     path: String,
     bytes: Option<u64>,
@@ -931,6 +1124,8 @@ pub fn mark_path(
     let display = redact_path(&as_path, home.as_deref(), None);
 
     let item = ReportItem {
+        epoch: manager.epoch(),
+        identity: object_identity(&as_path),
         key,
         name: name.clone(),
         display_path: display.clone(),
@@ -950,6 +1145,7 @@ pub fn mark_path(
     }
 
     Ok(FindingDto {
+        fingerprint: item.fingerprint(),
         id: key.to_string(),
         name,
         path,
@@ -1717,10 +1913,12 @@ fn remote_configured_without_consent(services: &AppServices) -> bool {
 fn finding_dto(
     item: &sift_analyze::AnalyzedItem,
     cleanable: &sift_store::CleanableList,
+    fingerprint: String,
 ) -> FindingDto {
     let key = item.candidate.key;
     let remembered = cleanable.get(key);
     FindingDto {
+        fingerprint,
         id: key.to_string(),
         name: item.candidate.name.clone(),
         path: item.candidate.path.to_string_lossy().into_owned(),
@@ -2310,6 +2508,93 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_batch_binds_method_epoch_scope_and_object() {
+        let path = std::env::temp_dir().join(format!("sift-review-{}", std::process::id()));
+        let item = ReportItem {
+            epoch: 7,
+            identity: Some("a".into()),
+            key: sift_core::NodeKey::from_path(&path),
+            name: "a".into(),
+            display_path: "a".into(),
+            is_dir: false,
+            size: 12,
+            fingerprint_size: 12,
+            mtime_ms: 42,
+            kind_token: "userMarked".into(),
+            safety: Safety::Review,
+        };
+        let mut batch = ReviewedBatch {
+            revision: 0,
+            epoch: 7,
+            root: std::env::temp_dir(),
+            setting: "trash".into(),
+            permanent: false,
+            items: vec![ReviewedItem {
+                path: path.to_string_lossy().into_owned(),
+                fingerprint: item.fingerprint(),
+                size: 12,
+                is_dir: false,
+                safety: "review".into(),
+            }],
+        };
+        let report = HashMap::from([(path.clone(), item)]);
+        assert!(batch.validate(&report, "trash", &[]).is_ok());
+        assert!(batch.validate(&report, "delete", &[]).is_err());
+        batch.permanent = true;
+        assert!(batch.validate(&report, "trash", &[]).is_err());
+        batch.setting = "delete".into();
+        assert!(batch.validate(&report, "delete", &[]).is_ok());
+        assert!(batch
+            .validate(&report, "delete", &[path.to_string_lossy().into_owned()])
+            .is_err());
+        batch.epoch += 1;
+        assert!(batch.validate(&report, "delete", &[]).is_err());
+        batch.epoch -= 1;
+        batch.items[0].fingerprint.push('x');
+        assert!(batch.validate(&report, "delete", &[]).is_err());
+    }
+
+    #[test]
+    fn reviewed_permanent_batch_preflights_all_objects_and_uses_bound_method() {
+        let store = Arc::new(Store::in_memory());
+        let root =
+            std::env::temp_dir().join(format!("sift-batch-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir(&root).unwrap();
+        let mut report = HashMap::new();
+        let mut paths = Vec::new();
+        for name in ["a", "b"] {
+            let path = root.join(name);
+            std::fs::write(&path, b"fixture").unwrap();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+            report.insert(
+                path.clone(),
+                ReportItem {
+                    epoch: 1,
+                    identity: object_identity(&path),
+                    key: sift_core::NodeKey::from_path(&path),
+                    name: name.into(),
+                    display_path: name.into(),
+                    is_dir: false,
+                    size: meta.len(),
+                    fingerprint_size: meta.len(),
+                    mtime_ms: meta_mtime_ms(&meta),
+                    kind_token: "userMarked".into(),
+                    safety: Safety::Review,
+                },
+            );
+        }
+        std::fs::write(root.join("b"), b"different").unwrap();
+        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(true));
+        assert!(results.iter().all(|r| !r.ok));
+        assert!(root.join("a").exists() && root.join("b").exists());
+        let results = perform_cleanup_with(&store, &report, &paths[..1], false, None, Some(true));
+        assert!(results[0].ok, "{results:?}");
+        assert!(!root.join("a").exists() && root.join("b").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn perform_cleanup_skips_items_whose_fingerprint_changed() {
         let services = test_services();
         let dir = std::env::temp_dir().join(format!("sift-cleanup-fp-{:?}", std::process::id()));
@@ -2322,6 +2607,8 @@ mod tests {
 
         // Register the item in the last report with its ORIGINAL fingerprint.
         let item = ReportItem {
+            epoch: 1,
+            identity: object_identity(&path),
             key: sift_core::NodeKey::from_bytes(b"stale"),
             name: "stale.bin".into(),
             display_path: "~/tmp/stale.bin".into(),
@@ -2374,6 +2661,8 @@ mod tests {
         let physical = meta.len();
 
         let item = ReportItem {
+            epoch: 1,
+            identity: object_identity(&path),
             key: sift_core::NodeKey::from_path(&path),
             name: "download.apk".into(),
             display_path: "~/Downloads/download.apk".into(),
@@ -2422,6 +2711,8 @@ mod tests {
         let physical = meta.len();
 
         let item = ReportItem {
+            epoch: 1,
+            identity: object_identity(&path),
             key: sift_core::NodeKey::from_path(&path),
             name: "download.apk".into(),
             display_path: "~/Downloads/download.apk".into(),

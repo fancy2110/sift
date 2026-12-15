@@ -5,23 +5,21 @@
   import { formatSize } from '../format';
   import { t } from '../i18n.svelte';
 
-  let { onselect }: { onselect?: (id: string) => void } = $props();
+  let { onselect, volume }: { onselect: (id: string) => void; volume: typeof store.currentVolume } = $props();
   let open = $state(false);
   let panel: HTMLElement;
+  let trigger: HTMLButtonElement;
 
   function pickDisk(id: string) {
-    // Re-selecting the preselected volume during cold browsing is a
-    // navigation to its root. Only an explicit scan should start the engine.
-    if (!onselect || store.scanPhase !== 'idle' || id !== store.scopeId) void store.selectDisk(id);
-    onselect?.(id);
+    onselect(id);
     open = false;
+    trigger.focus();
   }
-
 </script>
 
 <svelte:window
   onkeydown={(event) => {
-    if (event.key === 'Escape' && open) open = false;
+    if (event.key === 'Escape' && open) { event.preventDefault(); open = false; trigger.focus(); }
   }}
 />
 
@@ -31,14 +29,15 @@
     class="btn btn-quiet btn-sm h-[30px]"
     style="color: var(--color-fg)"
     onclick={() => (open = !open)}
+    bind:this={trigger}
     aria-expanded={open}
     aria-haspopup="menu"
   >
-    <Icon name={store.currentVolume?.isRemovable ? 'externalDrive' : 'hardDrive'} size={14} />
-    <span class="max-w-[130px] truncate font-[550]">{store.currentVolume?.name ?? t('common.disk')}</span>
-    {#if store.currentVolume}
+    <Icon name={volume?.isRemovable ? 'externalDrive' : 'hardDrive'} size={14} />
+    <span class="max-w-[130px] truncate font-[550]">{volume?.name ?? t('common.disk')}</span>
+    {#if volume}
       <span class="num text-[11px]" style="color: var(--color-faint)">
-        {formatSize(store.currentVolume.availableBytes, 0)}
+        {formatSize(volume.availableBytes, 0)}
       </span>
     {/if}
     <Icon name="chevronUp" size={12} class="transition-transform duration-200" style={open ? '' : 'transform: rotate(180deg)'} />
@@ -65,9 +64,9 @@
             <button
               type="button"
               role="menuitemradio"
-              aria-checked={vol.id === store.scopeId}
+              aria-checked={vol.id === volume?.id}
               class="loc-item flex w-full items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-left text-[12.5px] transition-colors"
-              style={vol.id === store.scopeId
+              style={vol.id === volume?.id
                 ? 'background: color-mix(in oklch, var(--color-accent) 16%, var(--color-surface)); color: var(--color-fg)'
                 : 'color: var(--color-fg)'}
               onclick={() => pickDisk(vol.id)}
@@ -75,7 +74,7 @@
               <Icon
                 name={vol.isRemovable ? 'externalDrive' : 'hardDrive'}
                 size={15}
-                class={vol.id === store.scopeId
+                class={vol.id === volume?.id
                   ? 'text-[var(--color-accent)]'
                   : 'text-[var(--color-muted)]'}
               />
@@ -85,7 +84,7 @@
                   {t('location.available', [formatSize(vol.availableBytes, 0)])}
                 </span>
               </span>
-              {#if vol.id === store.scopeId}
+              {#if vol.id === volume?.id}
                 <Icon name="check" size={13} class="text-[var(--color-accent)]" stroke={2.2} />
               {/if}
             </button>

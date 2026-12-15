@@ -437,8 +437,16 @@ export function runCleanupRule(id: string): Promise<RuleRun> {
   return call('run_cleanup_rule', { id });
 }
 
-export function cleanPaths(paths: string[], epoch: number): Promise<DeleteResultItem[]> {
-  return call('clean_paths', { paths, epoch });
+export function onReviewRequested(cb: () => void) {
+  return subscribe('cleanup://review', cb);
+}
+
+export function cleanPaths(review: import('./review').Review, permanent: boolean):
+    Promise<{ method: import('./review').Method; results: DeleteResultItem[] }> {
+  const { epoch, revision, root, setting } = review;
+  const items = review.items.map(({ path, fingerprint, size, isDir, safety }) =>
+    ({ path, fingerprint, size, isDir, safety }));
+  return call('clean_paths', { batch: { epoch, revision, root, setting, items, permanent } });
 }
 
 /** Ask a running interactive cleanup to stop after its current item. */

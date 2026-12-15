@@ -73,6 +73,7 @@
     Math.min(1, (Math.min(centerW, centerH) - 8) / desiredW)
   );
 
+  let scope: HTMLDialogElement;
   const primary = $derived(
     store.volumes.find((volume) => !volume.isRemovable) ?? store.volumes[0] ?? null
   );
@@ -83,8 +84,16 @@
   const measured = $derived(idle || store.scanning || store.hasProgress);
   const previous = $derived(store.scanPhase === 'completed' ? null : store.previousScan);
 
+  const suggestions = $derived(ready && store.hasFindings);
+  const browseFirst = $derived(!store.analysisStale && !store.partialScan && store.scanPhase === 'completed' &&
+    (store.analysisPhase === 'analyzing' || (ready && !store.hasFindings)));
+
   async function handleCta() {
     if (store.scanning) await store.cancelCurrentScan();
+    else if (!target) await store.refreshVolumes();
+    else if (suggestions) store.goSub('smart');
+    else if (store.restricted && store.scanPhase === 'completed') store.showPermissions();
+    else if (browseFirst) browse();
     else if (store.scopePath) await store.rescan();
     else if (primary) await store.selectDisk(primary.id);
   }
@@ -158,8 +167,7 @@
     data-tauri-drag-region
     in:fly={intro({ y: -8, duration: 420, delay: 60 })}
   >
-    <span class="engine-dot"></span>
-    {t('home.engineActive')}
+    {#if store.scanning}<span class="engine-dot"></span>{t('home.scan.scanning')}{/if}
     <button
       type="button"
       class="hub-settings-btn"
@@ -171,6 +179,11 @@
     </button>
   </div>
 
+  <button class="hub-scope" title={target} onclick={() => scope.showModal()}>{t('home.scan.scope', [target ?? '—'])}</button>
+  <dialog bind:this={scope} class="m-auto max-w-md rounded-2xl p-6" style="background:var(--color-surface);color:var(--color-fg);overflow-wrap:anywhere">
+    <p>{t('home.scan.scope', [target ?? '—'])}</p>
+    <button class="btn btn-quiet" onclick={() => scope.close()}>{t('common.close')}</button>
+  </dialog>
   <!-- center stage -->
   <div class="hub-center" bind:this={centerEl}>
    <div
@@ -243,7 +256,6 @@
       class="hub-stack"
       bind:this={stackEl}
     >
-      <p class="hub-scope" title={target}>{t('home.scan.scope', [target ?? '—'])}</p>
       <p class="hub-eyebrow" role="status"
         class:problem={store.scanPhase === 'failed' || store.scanStatus === 'error'}
         class:warning={store.scanStatus === 'partial' || store.scanPhase === 'stopped'}>
@@ -251,45 +263,28 @@
       </p>
       {#if store.scanning}
         <h1 class="hub-total num">{Math.round(shownPercent)}<span class="hub-pct">%</span></h1>
-      {:else if measured}
+      {:else if measured && target}
         {@const main = formatSizeParts(heroBytes)}
-        <h1 class="hub-total num">{#if live?.bytes != null && !live.exact}<span class="hub-unit">≥ </span>{/if}{main.value}<span class="hub-unit">{main.unit}</span></h1>
-        <p class="hub-detail">{idle ? t('home.rootSize') : live?.bytes != null ? t('home.scan.currentSpace') : store.analysisStale ? t('home.scan.previous') : t('home.scan.space')}</p>
-      {/if}
-      {#if !idle && measured}
-        <div class="hub-stats">
-          {#if live || store.analysisStale}<span>{t('home.scan.previous')}</span>{/if}
-          <span>{t('home.scan.files', [store.progress.files.toLocaleString()])}</span>
-          <span>{t('home.scan.dirs', [store.progress.dirs.toLocaleString()])}</span>
-        </div>
-      {/if}
-      {#if store.scanning}
-        <p class="hub-detail">{t('home.scan.space')} {formatSize(store.progress.bytes)} · {elapsedLabel}</p>
-      {/if}
-      {#if store.restricted}
-        <p class="hub-detail warning">{t('home.awaitingAuth')}</p>
-      {/if}
-      {#if previous}
-        <p class="hub-previous" title={previous.root}>
-          {t('home.scan.previous')} · {t('home.scan.files', [previous.files.toLocaleString()])}
-          · {formatSize(previous.bytes)}
-          {#if previous.partial} · {t('home.scan.partial')}{/if}
-          {#if previous.root !== target}<br />{previous.root}{/if}
-        </p>
+        <h1 class="hub-total num">{#if (live?.bytes != null && !live.exact) || store.restricted}<span class="hub-unit">≥ </span>{/if}{main.value}<span class="hub-unit">{main.unit}</span></h1>
+        <p class="hub-detail">{idle ? t('batch.volumeUsed') : live?.bytes != null ? t('home.scan.currentSpace') : store.analysisStale ? t('home.scan.previous') : t('home.scan.space')}</p>
       {/if}
       <div class="hub-actions">
         <button class="hub-cta" class:hub-cta-stop={store.scanning}
           type="button" onclick={handleCta}
-          disabled={store.scanPhase === 'cancelling' || (!store.scanning && !target)}
+          disabled={store.scanPhase === 'cancelling'}
           in:scale={intro({ duration: 480, delay: 380, easing: cubicOut })}>
           {#if store.scanning}
             <Icon name="x" size={15} stroke={2.4} />
             {store.scanPhase === 'cancelling' ? status : t('home.stopScan')}
           {:else}
-            {idle ? t('home.ctaScan') : t('home.scan.rescan')}
+            {!target ? t('env.refresh') : idle ? t('home.ctaScan') : suggestions ? t('batch.view', [store.smartItems.length])
+              : store.restricted && store.scanPhase === 'completed' ? t('permission.drawerTab')
+              : browseFirst ? t('home.browse') : t('home.scan.rescan')}
           {/if}
         </button>
-        {#if !idle && !store.scanning}
+        {#if suggestions || (browseFirst && ready)}
+          <button class="hub-cta secondary" type="button" onclick={() => store.rescan()}>{t('home.scan.rescan')}</button>
+        {:else if !idle && !store.scanning && !browseFirst}
           <button class="hub-cta secondary" type="button" onclick={browse}>{t('home.browse')}</button>
         {/if}
       </div>
@@ -297,6 +292,28 @@
    </div>
   </div>
 
+  {#if !idle && measured}
+    <div class="hub-stats">
+      {#if live || store.analysisStale}<span>{t('home.scan.previous')}</span>{/if}
+      <span>{t('home.scan.files', [store.progress.files.toLocaleString()])}</span>
+      <span>{t('home.scan.dirs', [store.progress.dirs.toLocaleString()])}</span>
+    </div>
+  {/if}
+  {#if store.scanning}
+    <p class="hub-detail">{t('home.scan.space')} {formatSize(store.progress.bytes)} · {elapsedLabel}</p>
+  {/if}
+  {#if store.scanError}<p class="hub-previous" title={store.scanError}>{store.scanError}</p>{/if}
+  {#if store.partialScan && store.scanPhase === 'completed'}
+    <p class="hub-detail">{store.stale ? t('explorer.unverified') : t('batch.unread', [store.unread])} · {t('home.scan.' + store.analysisStatus)} · {t('batch.readonly')}</p>
+  {/if}
+  {#if previous}
+    <p class="hub-previous" title={previous.root}>
+      {t('home.scan.previous')} · {t('home.scan.files', [previous.files.toLocaleString()])}
+      · {formatSize(previous.bytes)}
+      {#if previous.partial} · {t('home.scan.partial')}{/if}
+      · {previous.root}
+    </p>
+  {/if}
   <!-- entry cards -->
   <div class="hub-cards">
     <button class="hub-card" onclick={() => store.go('dashboard')} in:fly={intro({ y: 26, duration: 520, delay: 420, easing: cubicOut })}>
@@ -329,7 +346,7 @@
       <span class="card-title">{t('home.card.smart')}</span>
       <span class="card-big num">{ready && (!store.partialScan || store.hasFindings) ? formatSize(store.totalReclaimable) : '—'}</span>
       <span class="card-sub">{ready && store.hasFindings
-        ? t('home.scan.count', [store.smartItems.length])
+        ? (store.partialScan ? t('home.scan.partial') + ' · ' : '') + t('home.scan.count', [store.smartItems.length])
         : store.scanStatus === 'partial' && !ready
           ? t('home.scan.' + (store.analysisStale ? 'outdated' : store.analysisPhase))
           : status}</span>
@@ -385,7 +402,7 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 74px 56px 34px;
+    padding: 60px 56px 26px;
     overflow: hidden;
   }
 
@@ -593,6 +610,7 @@
     color: var(--color-fg);
   }
   .problem { color: var(--color-danger); }
+  .hub > .hub-detail, .hub > .hub-stats { font-size: 12px; text-align: center; }
   .hub-stack .warning { color: var(--color-warn); }
   .hub-stats, .hub-detail {
     margin: 6px 0 0;
@@ -679,6 +697,7 @@
   }
 
   .hub-cards {
+    margin-top: 12px;
     flex-shrink: 0;
     width: 100%;
     display: grid;

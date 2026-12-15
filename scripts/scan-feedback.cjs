@@ -136,7 +136,9 @@ if (require.main === module) (async () => {
     };
     const start = async (mode = '') => {
       await page.evaluate(m => test.mode = m, mode);
-      await click('.hub-cta');
+      const rescan = page.getByRole('button', { name: '重新扫描', exact: true });
+      if (await rescan.count()) await rescan.click();
+      else await click('.hub-cta');
     };
     async function checkStaleRescan(root, label, mode) {
       await page.bringToFront();
@@ -218,8 +220,11 @@ if (require.main === module) (async () => {
     assert.match(await page.locator('.hub-stats').innerText(), /49,688/);
     await act(() => test.finish());
     await status('正在分析', 'analyzing');
+    assert.equal(await page.locator('.hub-cta').innerText(), '浏览');
+    await act(() => test.resolve({ findings: [] }));
+    await status('暂无整理建议');
     await start('findings');
-    await act(() => { test.resolve({ findings: [] }); test.finish(); });
+    await act(() => test.finish());
     await status('有整理建议', 'suggestions');
     await checkStaleRescan('/Synthetic/Small', 'stale', 'hold');
     await act(() => test.finish());
@@ -244,7 +249,12 @@ if (require.main === module) (async () => {
     await start();
     await act(() => test.finish({ progress: { ...test.progress, denied: 1 } }));
     await status('部分结果');
-    await start();
+    await click('.hub-cta');
+    await page.locator('.drawer .ro-foot').first().waitFor();
+    await page.keyboard.press('Escape');
+    await click('.hub-card:nth-child(2)');
+    await click('.smart-scroll .sched-banner-btn:last-child');
+    await click('.sp-back');
     await act(() => {
       test.batch({ permissions: [{ id: 'x', path: '/Synthetic/Small/restricted', name: 'restricted', tcc: false }] });
       test.finish({ progress: { ...test.progress, awaiting: 1 } });
@@ -271,7 +281,12 @@ if (require.main === module) (async () => {
     await shot('paged');
     await act(() => test.mode = 'large');
     await click('.fx-bar [aria-haspopup=menu]');
+    const beforeSwitch = await act(() => test.starts.length);
     await page.getByRole('menuitemradio', { name: /Large/ }).click();
+    await meta.filter({ hasText: '80 项' }).waitFor();
+    assert.equal(await act(() => test.starts.length), beforeSwitch);
+    await click('.scan-volume');
+    await page.waitForFunction(n => test.starts.length === n + 1, beforeSwitch);
     await act(() => test.batch({ progress: { ...test.progress, percent: 10.992739702103242 } }));
     await meta.filter({ hasText: '正在读取' }).waitFor();
     assert.doesNotMatch(await page.locator('.fx').innerText(), /0 项|没有可整理/);
