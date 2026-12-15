@@ -17,6 +17,7 @@
 
 - [软件说明（中文）](docs/product/description.zh.md) · [English](docs/product/description.en.md)
 - [v0.1.0 发布说明](docs/release/v0.1.0/release-notes.zh.md) · [English](docs/release/v0.1.0/release-notes.en.md)
+- [发布与状态自动检查](docs/release/verification.md)
 - [变更日志](CHANGELOG.md)
 
 ## 快速开始
@@ -38,6 +39,8 @@ cargo run --release -p sift-scan --example scan_bench -- / --workers 8
 cargo test                      # 单元 + 集成测试
 cargo clippy --all-targets
 pnpm check                      # Svelte 类型检查
+python3 scripts/check-release.py readiness   # 发布就绪检查（版本/CHANGELOG/release notes）
+python3 -m unittest discover -s scripts/tests -p 'test_*.py'  # 发布检查脚本离线自测
 cargo run --release -p sift-scan --example scan_bench -- <path>
 ```
 

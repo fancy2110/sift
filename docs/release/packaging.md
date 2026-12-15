@@ -6,6 +6,10 @@
 配套 CI：[`.github/workflows/release.yml`](../../.github/workflows/release.yml)，
 推送 `v*` tag 后自动三平台并行构建并挂到 GitHub Release（草稿）。
 
+自动化核验（版本一致性、PR check、Release/资产/checksum 校验）见
+[verification.md](./verification.md)；本地与 CI 都用
+`scripts/check-release.py` 做确定性检查。
+
 发版前的整体准备（版本/更新日志、签名账号、质量门禁、分发渠道、回滚）见
 [preparation.md](./preparation.md)；本文只讲构建与签名本身。
 
@@ -256,6 +260,10 @@ certutil -hashfile setup.exe SHA256  # Windows
 
 ### 5.3 release checklist（发布前人工核对）
 
+- [ ] `python3 scripts/check-release.py readiness` 通过；
+- [ ] PR 的 `python3 scripts/check-release.py checks --pr <N>` 通过（含 `build` 与 `release-readiness`）；
+- [ ] 推送 tag 后 `release.yml` 的 `preflight` / `verify` 全绿；Publish 后
+      `python3 scripts/check-release.py release --tag vX.Y.Z` 返回 0；
 - [ ] 三处版本号一致且 tag 为同一 `vX.Y.Z`；
 - [ ] `cargo test --workspace` 全绿；`cargo clippy --workspace --all-targets` 无新增警告；
 - [ ] `pnpm check` 0 错误；`pnpm build` 成功；
