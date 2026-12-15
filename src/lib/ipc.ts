@@ -111,8 +111,8 @@ export function startScan(root: string, focus: string): Promise<number> {
   return call<number>('start_scan', { root, focus });
 }
 
-export function cancelScan(): Promise<void> {
-  return call('cancel_scan');
+export function cancelScan(epoch: number): Promise<void> {
+  return call('cancel_scan', { epoch });
 }
 
 export function setScanFocus(focus: string): Promise<void> {
@@ -377,8 +377,8 @@ export interface DeleteResultItem {
   cancelled?: boolean;
 }
 
-export function watchFs(root: string, recursive: boolean): Promise<void> {
-  return call('watch_fs', { root, recursive });
+export function watchFs(root: string, recursive: boolean, verify?: number): Promise<void> {
+  return call('watch_fs', { root, recursive, verify });
 }
 
 export function unwatchFs(): Promise<void> {
@@ -437,8 +437,8 @@ export function runCleanupRule(id: string): Promise<RuleRun> {
   return call('run_cleanup_rule', { id });
 }
 
-export function cleanPaths(paths: string[]): Promise<DeleteResultItem[]> {
-  return call('clean_paths', { paths });
+export function cleanPaths(paths: string[], epoch: number): Promise<DeleteResultItem[]> {
+  return call('clean_paths', { paths, epoch });
 }
 
 /** Ask a running interactive cleanup to stop after its current item. */
@@ -635,6 +635,7 @@ export interface ProgressInfo {
   percent: number;
   rateBytesPerSec: number;
   awaiting: number;
+  denied?: number;
   trackedNodes: number;
 }
 
@@ -663,6 +664,7 @@ export interface BatchUpdate {
 }
 
 export interface ScanDoneEvent {
+  progress?: ProgressInfo | null;
   failed?:boolean; snapshotError?:string|null;
   epoch: number;
   cancelled: boolean;
@@ -695,7 +697,17 @@ export function scanCompletion() {
   return call<[number, boolean] | null>('scan_completion');
 }
 
+export interface ScopeStatus {
+  epoch: number;
+  root: string;
+  bytes: number | null;
+  exact: boolean;
+  rejected: string[];
+}
+
 export interface FsRevision {
+  verification?: { path: string; ticket: number; complete: boolean } | null;
+  scope?: ScopeStatus | null;
   listingChanged?: string[];
   storeRevision: number;
   analysisStale: boolean;
@@ -730,14 +742,15 @@ export function onMonitorEvent(cb: (e: unknown) => void): Promise<UnlistenFn> {
 }
 
 export interface ScanSubscription {
+  scope?: ScopeStatus | null;
+  progress?: ProgressInfo | null;
   epoch:number; root:string|null; running:boolean; revision:number; storeRevision:number;
   stale:boolean; analysisStale:boolean; cancelled:boolean; failed?:boolean; snapshotError?:string|null;
 }
 export async function scanSubscription():Promise<ScanSubscription> {
-  if (isTauri()) {
-    const snap = await call<ScanSubscription>('scan_subscription').catch(()=>null);
-    if (snap && typeof snap.epoch === 'number') return snap;
-  }
+  // A failed IPC is retried by the store. The older two-field completion
+  // response cannot distinguish a storage failure from a user stop.
+  if (isTauri()) return call<ScanSubscription>('scan_subscription');
   const running=await scanRunning();
   const completion=await scanCompletion().catch(()=>null);
   return {epoch: running ?? completion?.[0] ?? 0,root:null,running:running!=null,

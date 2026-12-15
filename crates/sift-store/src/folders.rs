@@ -364,6 +364,19 @@ impl FolderIndex {
         self.invalidate(path);
         self.rejected.lock().unwrap().insert(path.to_owned());
     }
+    /// Permission state for the current scan only. Prefix lookalikes and
+    /// sibling volumes must not leak into the active scope.
+    pub fn rejected_under(&self, root: &std::path::Path) -> Vec<String> {
+        let _view = self.visibility.read().unwrap();
+        self.rejected
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| std::path::Path::new(path).starts_with(root))
+            .cloned()
+            .collect()
+    }
+
     fn unknown(&self, p: &str) -> SizeQuality {
         if self.rejected.lock().unwrap().contains(p) {
             SizeQuality::Rejected
@@ -441,7 +454,9 @@ impl FolderIndex {
                 tree.children_ticks.remove(p);
                 listings.remove(p);
             }
+            let mut denied = self.rejected.lock().unwrap();
             for p in removed {
+                denied.remove(&p);
                 tree.nodes.remove(&p);
                 tree.node_ticks.remove(&p);
             }

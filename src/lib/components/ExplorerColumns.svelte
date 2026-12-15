@@ -9,19 +9,67 @@
   import { store } from '../store.svelte';
   import { formatSize } from '../format';
   import { t } from '../i18n.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
 
   let pathBar = $state<HTMLElement>();
   /** Rendered rows; the rest appear on demand so huge folders stay smooth. */
   let visibleCount = $state(300);
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+  let files: HTMLElement;
+  let restorePath = $state('');
+
+  function rememberPosition() {
+    const path = store.explorerPath;
+    if (!path || !files || !store.explorerRight.length) return;
+    const top = files.getBoundingClientRect().top;
+    const anchor = Array.from(files.querySelectorAll<HTMLElement>('.fx-file'))
+      .find(row => row.getBoundingClientRect().bottom > top);
+    const positions = store.explorerPositions;
+    positions.delete(path);
+    if (positions.size >= 32) positions.delete(positions.keys().next().value!);
+    positions.set(path, {
+      visible: Math.min(visibleCount, 3600), anchor: anchor?.title,
+      offset: anchor ? anchor.getBoundingClientRect().top - top : 0, scroll: files.scrollTop
+    });
+  }
+
+  function navigate(path: string) {
+    if (hoverTimer) clearTimeout(hoverTimer);
+    rememberPosition();
+    void store.explorerAt(path);
+  }
+
+  async function showMore() {
+    const path = store.explorerPath;
+    if (visibleCount >= sortedEntries.length) await store.moreExplorer();
+    if (path !== store.explorerPath) return;
+    visibleCount += 300;
+    rememberPosition();
+  }
+
   $effect(() => {
-    store.explorerPath;
-    visibleCount = 300;
+    const path = store.explorerPath;
+    visibleCount = store.explorerPositions.get(path)?.visible ?? 300;
+    restorePath = path;
+  });
+
+  $effect(() => {
+    const path = restorePath;
+    if (!path || store.explorerReading || path !== store.explorerPath) return;
+    const saved = store.explorerPositions.get(path);
+    void tick().then(() => {
+      if (!files || path !== store.explorerPath || store.explorerReading) return;
+      const anchor = saved?.anchor && Array.from(files.querySelectorAll<HTMLElement>('.fx-file'))
+        .find(row => row.title === saved.anchor);
+      // The browser clamps the fallback if a deletion shortened the list.
+      if (anchor) files.scrollTop += anchor.getBoundingClientRect().top - files.getBoundingClientRect().top - saved.offset;
+      else files.scrollTop = saved?.scroll ?? 0;
+      restorePath = '';
+    });
   });
 
   onMount(() => {
-    if (!store.explorerPath) void store.openExplorer();
+    if (!store.explorerPath) void store.openExplorer(store.scopePath ?? undefined);
   });
 
   // Re-read the directory whenever the tab becomes active, so sizes and the
@@ -35,10 +83,37 @@
     wasActive = active;
   });
 
-  // Keep the current (last) segment visible when the path is long.
+  // A refresh can replace a row without changing the selection. Only
+  // navigation, preview toggles and actual layout changes should reveal it.
+  const selectedPath = $derived(store.explorerSelected?.path);
+  const previewOpen = $derived(!!store.explorerPreview);
   $effect(() => {
+    const bar = pathBar;
     const path = store.explorerPath;
-    if (path && pathBar) pathBar.scrollLeft = pathBar.scrollWidth;
+    const selection = selectedPath;
+    const preview = previewOpen;
+    if (!bar || !path) return;
+    // The selected-file label changes the available width without changing
+    // the directory. Observe layout, never scroll events or listing updates.
+    let frame = 0;
+    const reveal = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (bar !== pathBar || path !== store.explorerPath ||
+            selection !== selectedPath || preview !== previewOpen) return;
+        const last = bar.querySelector<HTMLElement>('.fx-seg-on');
+        if (!last) return;
+        const bounds = bar.getBoundingClientRect();
+        const rect = last.getBoundingClientRect();
+        if (rect.right > bounds.right || rect.left < bounds.left) {
+          bar.scrollLeft = bar.scrollWidth - bar.clientWidth;
+        }
+      });
+    };
+    const observer = new ResizeObserver(reveal);
+    observer.observe(bar);
+    reveal();
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   });
 
   const currentName = $derived(
@@ -65,8 +140,9 @@
     }
     return out;
   });
+  const denied = $derived(store.explorerQuality === 'rejected');
   const sortedEntries = $derived(
-    [...store.explorerRight].sort(
+    [...store.explorerRows].sort(
       (a, b) => b.size - a.size || Number(b.isDir) - Number(a.isDir)
     )
   );
@@ -106,7 +182,7 @@
           class:fx-seg-first={i === 0}
           class:fx-seg-on={i === crumbs.length - 1}
           title={crumb.path}
-          onclick={() => void store.explorerAt(crumb.path)}
+          onclick={() => navigate(crumb.path)}
         >
           {crumb.label}
         </button>
@@ -114,7 +190,7 @@
     </div>
     {#if store.explorerSelected}
       <span class="fx-selected">
-        {store.explorerSelected.name}
+        <span class="fx-selected-name" title={store.explorerSelected.name}>{store.explorerSelected.name}</span>
         <span class="fx-selected-size">{formatSize(store.explorerSelected.size)}</span>
       </span>
     {/if}
@@ -125,41 +201,52 @@
       <div class="fx-main-title">
         <p class="fx-folder-name">{currentName}</p>
         <p class="fx-folder-meta">
-          {#if store.stale}<span role="status">{t('explorer.loading')}</span>{/if}
-          {t('explorer.filesSummary', [
-            String(store.explorerCount),
-            quantity(store.explorerTotal,store.explorerQuality)
-          ])}
+          {#if store.explorerReading}
+            {t('explorer.loading')}
+          {:else if denied || store.explorerReadError}
+            {denied ? t('ctx.noPermission') : store.explorerReadError}
+          {:else}
+            {#if store.explorerUnverified}{t('explorer.unverified')} · {/if}
+            {t('explorer.itemsSummary', [
+              String(store.explorerCount),
+              quantity(store.explorerTotal, store.explorerQuality)
+            ])}
+          {/if}
         </p>
-        {#if store.explorerAi.summary}
+        {#if !denied && store.explorerAi.summary}
           <p class="fx-purpose" title={store.explorerAi.summary}>{store.explorerAi.summary}</p>
         {/if}
       </div>
-      <button
-        type="button"
-        class="fx-ai"
-        disabled={store.explorerAi.loading}
-        onclick={async () => {
-          await store.refreshExplorer(true);
-          await store.askExplorerAi();
-        }}
-      >
-        <span class="fx-spin-wrap" class:fx-spin={store.explorerAi.loading}>
-          <Icon name={store.explorerAi.loading ? 'refresh' : 'spark'} size={12} />
-        </span>
-        {store.explorerAi.loading ? t('explorer.aiReading') : t('explorer.aiButton')}
-      </button>
+      {#if denied || store.explorerReadError}
+        <button type="button" class="fx-ai" disabled={store.explorerRightLoading}
+          onclick={() => void store.refreshExplorer(true)}>{t('env.refresh')}</button>
+      {:else if !store.explorerReading}
+        <button
+          type="button"
+          class="fx-ai"
+          disabled={store.explorerAi.loading || store.explorerRightLoading}
+          onclick={async () => {
+            await store.refreshExplorer(true);
+            await store.askExplorerAi();
+          }}
+        >
+          <span class="fx-spin-wrap" class:fx-spin={store.explorerAi.loading}>
+            <Icon name={store.explorerAi.loading ? 'refresh' : 'spark'} size={12} />
+          </span>
+          {store.explorerAi.loading ? t('explorer.aiReading') : t('explorer.aiButton')}
+        </button>
+      {/if}
     </div>
 
-    {#if store.explorerAi.error}
+    {#if !denied && store.explorerAi.error}
       <div class="fx-ai-card fx-ai-error">
         <p class="fx-ai-text">{store.explorerAi.error}</p>
       </div>
     {/if}
 
-    <div class="fx-files">
-      {#if store.explorerRightLoading}
-        <p class="fx-hint">{t('explorer.loading')}</p>
+    <div class="fx-files" bind:this={files}>
+      {#if denied || store.explorerReadError}
+        <p class="fx-hint" role="status">{denied ? t('explorer.deniedHint') : store.explorerReadError}</p>
       {:else}
         {#each visibleEntries as entry (entry.path)}
           {@const finding = store.findingForPath(entry.path)}
@@ -181,14 +268,13 @@
               if (hoverTimer) clearTimeout(hoverTimer);
             }}
             onclick={() => {
-              if (hoverTimer) clearTimeout(hoverTimer);
-              if (entry.isDir) void store.enterExplorerFolder(entry);
+              if (entry.isDir) navigate(entry.path);
               else void store.openFilePreview(entry);
             }}
             onkeydown={(event) => {
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault();
-                if (entry.isDir) void store.enterExplorerFolder(entry);
+                if (entry.isDir) navigate(entry.path);
                 else void store.openFilePreview(entry);
               }
             }}
@@ -222,6 +308,7 @@
             <button
               type="button"
               class="fx-act"
+              disabled={store.analysisStale || store.explorerReading || entry.quality === 'rejected'}
               class:fx-act-on={isQueued}
               title={isQueued ? t('sub.remove') : t('sub.add')}
               aria-label={`${isQueued ? t('sub.remove') : t('sub.add')} ${entry.name}`}
@@ -234,16 +321,16 @@
             </button>
           </div>
         {:else}
-          <p class="fx-hint">{t('list.folderEmpty')}</p>
+          <p class="fx-hint">{store.explorerReading ? t('explorer.loading') : t('list.folderEmpty')}</p>
         {/each}
         {#if sortedEntries.length > visibleCount || store.explorerCursor}
           <button
             type="button"
             class="fx-more"
-            onclick={async () => {if(visibleCount>=sortedEntries.length)await store.moreExplorer();visibleCount+=300;}}
+            onclick={showMore}
           >
             {t('explorer.showMore', [
-              String(Math.max(0,store.explorerCount - visibleCount))
+              String(Math.max(0, Math.max(sortedEntries.length, store.explorerCount) - visibleCount))
             ])}
           </button>
         {/if}
@@ -271,7 +358,9 @@
         {:else if preview.error}
           <p class="fx-hint">{preview.error}</p>
         {:else if preview.data}
-          {#if preview.data.kind === 'text'}
+          {#if preview.data.size === 0}
+            <p class="fx-preview-note">{t('explorer.emptyFile')} · {formatSize(0)}</p>
+          {:else if preview.data.kind === 'text'}
             <pre class="fx-preview-text">{preview.data.text}</pre>
             {#if preview.data.truncated}
               <p class="fx-preview-note">{t('explorer.previewTruncated')}</p>
@@ -313,7 +402,7 @@
   /* Finder-style path bar: interlocking chevron segments. */
   .fx-path {
     flex: 1;
-    min-width: 0;
+    min-width: min(220px, 40%);
     display: flex;
     align-items: center;
     gap: 0;
@@ -375,7 +464,9 @@
     font-weight: 640;
   }
   .fx-selected {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 35%;
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -383,7 +474,12 @@
     color: var(--color-muted);
     white-space: nowrap;
   }
+  .fx-selected-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .fx-selected-size {
+    flex: none;
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--color-faint);

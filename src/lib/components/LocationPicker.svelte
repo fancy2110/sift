@@ -10,7 +10,9 @@
   let panel: HTMLElement;
 
   function pickDisk(id: string) {
-    store.selectDisk(id);
+    // Re-selecting the preselected volume during cold browsing is a
+    // navigation to its root. Only an explicit scan should start the engine.
+    if (!onselect || store.scanPhase !== 'idle' || id !== store.scopeId) void store.selectDisk(id);
     onselect?.(id);
     open = false;
   }

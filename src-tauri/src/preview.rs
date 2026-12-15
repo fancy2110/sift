@@ -164,8 +164,31 @@ mod tests {
     }
 
     #[test]
+    fn empty_file_must_still_be_readable() {
+        let path =
+            std::env::temp_dir().join(format!("sift-preview-{}-empty.txt", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let dto = preview_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(dto.size, 0);
+        assert_eq!(dto.text.as_deref(), Some(""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&path).is_err() {
+                assert_eq!(
+                    preview_file(path.to_str().unwrap()).unwrap_err(),
+                    "err.previewRead"
+                );
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn detects_png_by_magic_not_extension() {
-        let path = std::env::temp_dir().join(format!("sift-preview-{}-img.bin", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("sift-preview-{}-img.bin", std::process::id()));
         let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         bytes.extend_from_slice(&[0u8; 32]);
         std::fs::write(&path, &bytes).unwrap();
@@ -217,21 +240,20 @@ fn preview_file(path: &str) -> Result<FilePreviewDto, String> {
     };
 
     // Read the head once: it identifies images and text, whatever the name.
-    let mut head = Vec::new();
-    if let Ok(mut reader) = std::fs::File::open(file) {
-        use std::io::Read;
-        let mut buffer = [0u8; 8192];
-        if let Ok(read) = reader.read(&mut buffer) {
-            head.extend_from_slice(&buffer[..read]);
-        }
-    }
+    use std::io::Read;
+    let mut reader = std::fs::File::open(file).map_err(|_| "err.previewRead".to_string())?;
+    let mut buffer = [0u8; 8192];
+    let read = reader
+        .read(&mut buffer)
+        .map_err(|_| "err.previewRead".to_string())?;
+    let head = &buffer[..read];
     if size == 0 {
         dto.kind = "text".to_string();
         dto.text = Some(String::new());
         return Ok(dto);
     }
 
-    let image = sniff_image(&head).or_else(|| mime_for(file));
+    let image = sniff_image(head).or_else(|| mime_for(file));
     if let Some(mime) = image {
         if size > MAX_IMAGE_BYTES {
             return Ok(dto);
@@ -246,7 +268,7 @@ fn preview_file(path: &str) -> Result<FilePreviewDto, String> {
 
     let text_sized = size <= 8 * 1024 * 1024;
     let text_named = is_text_extension(file);
-    if text_sized && (text_named || looks_like_text(&head)) {
+    if text_sized && (text_named || looks_like_text(head)) {
         let bytes = std::fs::read(file).map_err(|_| "err.previewRead".to_string())?;
         let truncated = bytes.len() > MAX_TEXT_BYTES;
         let slice = &bytes[..bytes.len().min(MAX_TEXT_BYTES)];

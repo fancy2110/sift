@@ -7,11 +7,13 @@ const file = ts.createSourceFile('store.ts', read('store.svelte.ts'), ts.ScriptT
 const klass = file.statements.find(n => n.name?.text === 'AppStore');
 const methods = ['currentNode', 'parentNodeOf', 'MAX_CACHED_TREE_NODES', 'cacheNode', 'touch',
   'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries',
-  'handleBatch', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope'];
+  'handleBatch', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'clean'];
 const src = `class Store {
   nodeByPath=new Map();cacheOrder=[];childIds=new Map();settledChildren=new Set();
   scanEpoch=1;currentFiles=[];scanStopWaiters=new Map();generation=1;childSeq=0;
-  scopePath='/';refreshCurrentFiles(){} watchCurrentDir(){} resetScanState(){this.scanning=true}
+  volumes=[{id:'new',mountPoint:'/'}];refreshCurrentFiles(){} watchCurrentDir(){}
+  resetScanState(){this.scanPhase='scanning'}
+  snapshotSeq=0;revision=0;observedRevision=0;
   async runAnalysis(){this.analyzed=true}
   ${methods.map(m => klass.members.find(n=>n.name?.text===m).getText(file)).join('\n')}
 }
@@ -21,10 +23,10 @@ const deferred = () => Promise.withResolvers();
 const calls=[];
 const picked=deferred(), starter=deferred();
 let grants=0;
-const Store = new Function('parentPathOf','scanChildren','pickDirectory','resolvePermission','startScan','scanCompletion',
+const Store = new Function('parentPathOf','scanChildren','pickDirectory','resolvePermission','startScan','scanSubscription',
   compile(src.replaceAll('AppStore.', 'Store.')))(
   p => p==='/' ? null : '/', () => {const r=deferred();calls.push(r);return r.promise},
-  ()=>picked.promise,()=>grants++,()=>starter.promise,async()=>[42,false]);
+  ()=>picked.promise,()=>grants++,()=>starter.promise,async()=>({epoch:42,running:false,cancelled:false}));
 function rows(n){
   return Array.from({length:n+1},(_,i)=>({id:'i'+i,parentId:i?'i0':null,path:i?'/'+i:'/',isDir:true,size:1,status:'ok',pending:false}));
 }
@@ -40,6 +42,15 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
     assert.equal(store.listEntries.at(-1).size,0);
     console.log(n,'children OK');
   }
+  // Exercise the execution guard independently of disabled UI / cleared IDs.
+  const stale = new Store();
+  stale.analysisStale = true;
+  stale.candidates = [{ path: '/Synthetic/Large/sample.tmp', size: 4096 }];
+  for (const automatic of [false, true]) {
+    assert.equal(await stale.clean(automatic), 0);
+    assert(!stale.cleaning);
+  }
+  console.log('stale manual and automatic cleaning blocked with a nonempty queue');
   const s=new Store();
   s.handleBatch(batch(rows(2)));
   const first=s.loadChildren('/',true), second=s.loadChildren('/',true);

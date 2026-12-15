@@ -9,8 +9,6 @@
   import { t } from '../lib/i18n.svelte';
   import { firstBoot } from '../lib/startup';
 
-  let reviewRequested = $state(false);
-
   // Cold-start perceived speed: the staggered intro (last card animates in at
   // 620 ms + 520 ms) delays the fully visible home screen by over a second.
   // On the first mount of the process every intro plays instantly; later
@@ -75,35 +73,31 @@
     Math.min(1, (Math.min(centerW, centerH) - 8) / desiredW)
   );
 
-  // Once a review-triggered scan finishes and produces findings, enter smart.
-  $effect(() => {
-    if (reviewRequested && !store.scanning && store.hasFindings) {
-      reviewRequested = false;
-      store.goSub('smart');
-    }
-  });
+  const primary = $derived(
+    store.volumes.find((volume) => !volume.isRemovable) ?? store.volumes[0] ?? null
+  );
+  const idle = $derived(store.scanPhase === 'idle');
+  const status = $derived(t('home.scan.' + store.scanStatus));
+  const ready = $derived(store.analysisPhase === 'ready' && !store.analysisStale);
+  const target = $derived(store.scopePath ?? primary?.mountPoint);
+  const measured = $derived(idle || store.scanning || store.hasProgress);
+  const previous = $derived(store.scanPhase === 'completed' ? null : store.previousScan);
 
   async function handleCta() {
-    // One button: stop while scanning; otherwise review existing findings or
-    // start a fresh scan of the preferred disk.
-    if (store.scanning) {
-      await store.cancelCurrentScan();
-      return;
-    }
-    if (store.hasFindings) {
-      store.goSub('smart');
-      return;
-    }
-    reviewRequested = true;
-    const preferred = store.volumes.find((v) => !v.isRemovable) ?? store.volumes[0];
-    if (preferred) await store.selectDisk(preferred.id);
+    if (store.scanning) await store.cancelCurrentScan();
+    else if (store.scopePath) await store.rescan();
+    else if (primary) await store.selectDisk(primary.id);
+  }
+
+  function browse() {
+    if (target) void store.openExplorer(target);
+    store.goSub('explorer');
   }
 
   // r = 92 → circumference of the progress ring.
   const RING_C = 2 * Math.PI * 92;
   // While scanning, clamp to 99 so the ring and number can never read 100%
-  // before the backend's Finished event; the scan-completion state (when
-  // scanning flips false after the done event) shows a full ring/100.
+  // before the backend's Finished event.
   const shownPercent = $derived(
     store.scanning ? Math.min(99, Math.max(0, store.progress.percent)) : 100
   );
@@ -111,41 +105,30 @@
 
   // Elapsed-time counter inside the ring: starts with the scan and ticks until
   // it ends (including while parked on a permission request).
-  let scanStartedAt = $state(0);
   let scanNow = $state(0);
   $effect(() => {
     if (!store.scanning) return;
-    scanStartedAt = performance.now();
-    scanNow = scanStartedAt;
+    scanNow = performance.now();
     const timer = setInterval(() => (scanNow = performance.now()), 250);
     return () => clearInterval(timer);
   });
   let elapsedLabel = $derived.by(() => {
-    const secs = Math.max(0, Math.floor((scanNow - scanStartedAt) / 1000));
+    const secs = Math.max(0, Math.floor((scanNow - store.scanStartedAt) / 1000));
     const mins = Math.floor(secs / 60);
     const rest = (secs % 60).toString().padStart(2, '0');
     return `${mins}:${rest}`;
   });
 
-  // Transitions were configured during component init; clear the one-shot
-  // flag after mount so navigating back to Home later plays the real intro.
-  const primary = $derived(
-    store.volumes.find((volume) => !volume.isRemovable) ?? store.volumes[0] ?? null
-  );
   const freeRatio = $derived(
     primary && primary.totalBytes > 0 ? primary.availableBytes / primary.totalBytes : 0
   );
   const rootUsed = $derived(
     primary ? primary.totalBytes - primary.availableBytes : 0
   );
-  const heroBytes = $derived(
-    store.totalReclaimable > 0
-      ? store.totalReclaimable
-      : primary
-        ? (store.dirSize(primary.mountPoint) ?? rootUsed)
-        : 0
-  );
-  const showingRoot = $derived(store.totalReclaimable === 0 && heroBytes > 0);
+  const live = $derived(store.scanPhase === 'completed' ? store.liveScope : null);
+  const heroBytes = $derived(idle && primary
+    ? (store.dirSize(primary.mountPoint) ?? rootUsed)
+    : live?.bytes ?? store.progress.bytes);
   const health = $derived(
     freeRatio >= 0.2 ? 'good' : freeRatio >= 0.08 ? 'warn' : 'critical'
   );
@@ -260,54 +243,56 @@
       class="hub-stack"
       bind:this={stackEl}
     >
-    <p class="hub-eyebrow" in:fade={intro({ duration: 480, delay: 120 })}>
-      {store.scanning
-        ? (store.progress.awaiting > 0
-            ? t('home.awaitingAuth')
-            : t('home.scanning'))
-        : showingRoot
-          ? t('home.rootSize')
-          : t('home.total')}
-    </p>
-    {#if store.scanning}
-      <h1 class="hub-total num">
-        {Math.round(shownPercent)}<span class="hub-pct">%</span>
-      </h1>
-    {:else}
-      {@const main = formatSizeParts(heroBytes)}
-      <h1 class="hub-total num" in:fly={intro({ y: 16, duration: 620, delay: 180, easing: cubicOut })}>
-        {main.value}<span class="hub-unit">{main.unit}</span>
-      </h1>
-    {/if}
-    {#if store.scanning}
-      {@const p = store.progress}
-      {@const bytes = formatSizeParts(p.bytes)}
-      <p class="hub-state hub-scan-stats state-scanning">
-        <span class="state-dot"></span>
-        {p.files.toLocaleString()} {t('home.itemsUnit')} · {p.dirs.toLocaleString()} · {bytes.value}{bytes.unit}
+      <p class="hub-scope" title={target}>{t('home.scan.scope', [target ?? '—'])}</p>
+      <p class="hub-eyebrow" role="status"
+        class:problem={store.scanPhase === 'failed' || store.scanStatus === 'error'}
+        class:warning={store.scanStatus === 'partial' || store.scanPhase === 'stopped'}>
+        {status}
       </p>
-      <p class="hub-scan-time num">{elapsedLabel}</p>
-    {:else}
-      <p class="hub-state">
-        <span class="state-dot"></span>
-        {t('home.stateReady')}
-      </p>
-    {/if}
-
-    <button
-      class="hub-cta"
-      class:hub-cta-stop={store.scanning}
-      type="button"
-      onclick={handleCta}
-      in:scale={intro({ duration: 480, delay: 380, easing: cubicOut })}
-    >
       {#if store.scanning}
-        <Icon name="x" size={15} stroke={2.4} />
-        {t('home.stopScan')}
-      {:else}
-        {t('home.ctaScan')}
+        <h1 class="hub-total num">{Math.round(shownPercent)}<span class="hub-pct">%</span></h1>
+      {:else if measured}
+        {@const main = formatSizeParts(heroBytes)}
+        <h1 class="hub-total num">{#if live?.bytes != null && !live.exact}<span class="hub-unit">≥ </span>{/if}{main.value}<span class="hub-unit">{main.unit}</span></h1>
+        <p class="hub-detail">{idle ? t('home.rootSize') : live?.bytes != null ? t('home.scan.currentSpace') : store.analysisStale ? t('home.scan.previous') : t('home.scan.space')}</p>
       {/if}
-    </button>
+      {#if !idle && measured}
+        <div class="hub-stats">
+          {#if live || store.analysisStale}<span>{t('home.scan.previous')}</span>{/if}
+          <span>{t('home.scan.files', [store.progress.files.toLocaleString()])}</span>
+          <span>{t('home.scan.dirs', [store.progress.dirs.toLocaleString()])}</span>
+        </div>
+      {/if}
+      {#if store.scanning}
+        <p class="hub-detail">{t('home.scan.space')} {formatSize(store.progress.bytes)} · {elapsedLabel}</p>
+      {/if}
+      {#if store.restricted}
+        <p class="hub-detail warning">{t('home.awaitingAuth')}</p>
+      {/if}
+      {#if previous}
+        <p class="hub-previous" title={previous.root}>
+          {t('home.scan.previous')} · {t('home.scan.files', [previous.files.toLocaleString()])}
+          · {formatSize(previous.bytes)}
+          {#if previous.partial} · {t('home.scan.partial')}{/if}
+          {#if previous.root !== target}<br />{previous.root}{/if}
+        </p>
+      {/if}
+      <div class="hub-actions">
+        <button class="hub-cta" class:hub-cta-stop={store.scanning}
+          type="button" onclick={handleCta}
+          disabled={store.scanPhase === 'cancelling' || (!store.scanning && !target)}
+          in:scale={intro({ duration: 480, delay: 380, easing: cubicOut })}>
+          {#if store.scanning}
+            <Icon name="x" size={15} stroke={2.4} />
+            {store.scanPhase === 'cancelling' ? status : t('home.stopScan')}
+          {:else}
+            {idle ? t('home.ctaScan') : t('home.scan.rescan')}
+          {/if}
+        </button>
+        {#if !idle && !store.scanning}
+          <button class="hub-cta secondary" type="button" onclick={browse}>{t('home.browse')}</button>
+        {/if}
+      </div>
     </div>
    </div>
   </div>
@@ -317,22 +302,7 @@
     <button class="hub-card" onclick={() => store.go('dashboard')} in:fly={intro({ y: 26, duration: 520, delay: 420, easing: cubicOut })}>
       <span class="card-glyph glyph-blue"><Icon name="gauge" size={19} /></span>
       <span class="card-title">
-        {t('home.card.dashboard')}
-        {#if primary}
-          <span
-            class="card-pill"
-            class:card-pill-warn={health === 'warn'}
-            class:card-pill-critical={health === 'critical'}
-          >
-            {t(
-              health === 'good'
-                ? 'home.healthGood'
-                : health === 'warn'
-                  ? 'home.healthWarn'
-                  : 'home.healthCritical'
-            )}
-          </span>
-        {/if}
+        {t('home.card.dashboard')}{#if primary} · {primary.name}{/if}
       </span>
       {#if primary}
         <span class="card-big num">{Math.round(freeRatio * 100)}%</span>
@@ -357,11 +327,15 @@
     <button class="hub-card" onclick={() => store.goSub('smart')} in:fly={intro({ y: 26, duration: 520, delay: 480, easing: cubicOut })}>
       <span class="card-glyph glyph-violet"><Icon name="brain" size={19} /></span>
       <span class="card-title">{t('home.card.smart')}</span>
-      <span class="card-big num">{store.analysisStale ? t('env.status.stale') : formatSize(store.safeReclaimable)}</span>
-      <span class="card-sub">{store.analysisStale ? t('tray.scan') : t('home.card.smartSub', [store.pendingReviewCount])}</span>
+      <span class="card-big num">{ready && (!store.partialScan || store.hasFindings) ? formatSize(store.totalReclaimable) : '—'}</span>
+      <span class="card-sub">{ready && store.hasFindings
+        ? t('home.scan.count', [store.smartItems.length])
+        : store.scanStatus === 'partial' && !ready
+          ? t('home.scan.' + (store.analysisStale ? 'outdated' : store.analysisPhase))
+          : status}</span>
     </button>
 
-    <button class="hub-card" onclick={() => store.goSub('explorer')} in:fly={intro({ y: 26, duration: 520, delay: 540, easing: cubicOut })}>
+    <button class="hub-card" onclick={browse} in:fly={intro({ y: 26, duration: 520, delay: 540, easing: cubicOut })}>
       <span class="card-glyph glyph-blue"><Icon name="layers" size={19} /></span>
       <span class="card-title">{t('home.card.explorer')}</span>
       <span class="card-big">{t('home.browse')}</span>
@@ -383,24 +357,6 @@
 </div>
 
 <style>
-  .card-pill {
-    margin-left: 6px;
-    padding: 0 6px;
-    border-radius: 999px;
-    border: 1px solid color-mix(in oklch, var(--color-ok) 45%, transparent);
-    color: var(--color-ok);
-    font-size: 9.5px;
-    font-weight: 600;
-    vertical-align: 1px;
-  }
-  .card-pill-warn {
-    color: var(--color-warn);
-    border-color: color-mix(in oklch, var(--color-warn) 50%, transparent);
-  }
-  .card-pill-critical {
-    color: var(--color-danger);
-    border-color: color-mix(in oklch, var(--color-danger) 55%, transparent);
-  }
   .card-bar {
     display: block;
     width: 100%;
@@ -582,19 +538,6 @@
     font-weight: 600;
     color: var(--color-faint);
   }
-  .state-scanning {
-    color: var(--color-violet);
-  }
-  .state-scanning .state-dot {
-    background: var(--color-violet);
-    box-shadow: 0 0 8px var(--color-violet);
-    animation: state-pulse 1.1s ease-in-out infinite;
-  }
-  @keyframes state-pulse {
-    50% {
-      opacity: 0.45;
-    }
-  }
   @keyframes ring-spin {
     to {
       transform: rotate(360deg);
@@ -624,18 +567,56 @@
     align-items: center;
     transform: translate(-50%, -50%);
     transform-origin: 50% 50%;
+    width: 320px;
+    text-align: center;
+  }
+  .hub-scope, .hub-previous {
+    margin: 0;
+    max-width: 85%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--color-muted);
+    font-size: 14px;
+  }
+  .hub-previous {
+    margin-top: 8px;
+    max-width: 96%;
+    font-size: 13px;
   }
   .hub-eyebrow {
-    margin: 0 0 14px;
-    font-family: var(--font-mono);
-    font-size: 11px;
+    margin: 6px 0 10px;
+    max-width: 94%;
+    font-size: 21px;
+    line-height: 1.25;
     font-weight: 600;
-    letter-spacing: 0.32em;
-    color: var(--color-faint);
+    color: var(--color-fg);
+  }
+  .problem { color: var(--color-danger); }
+  .hub-stack .warning { color: var(--color-warn); }
+  .hub-stats, .hub-detail {
+    margin: 6px 0 0;
+    color: var(--color-muted);
+    font-size: 15px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.35;
+  }
+  .hub-stats, .hub-actions {
+    display: flex;
+    gap: 14px;
+    justify-content: center;
+    flex-wrap: wrap;
+  }
+  .hub-actions { margin-top: 18px; gap: 10px; max-width: 84%; }
+  .hub-cta.secondary {
+    padding: 0 20px;
+    color: var(--color-fg);
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-border-strong);
   }
   .hub-total {
     margin: 0;
-    font-size: clamp(76px, 9vw, 128px);
+    font-size: 78px;
     font-weight: 650;
     line-height: 1;
     letter-spacing: -0.04em;
@@ -649,25 +630,6 @@
     background-clip: text;
     color: transparent;
   }
-  .hub-state {
-    margin: 20px 0 36px;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 12.5px;
-    font-weight: 550;
-    color: var(--color-ok);
-    font-family: var(--font-mono);
-    letter-spacing: 0.04em;
-  }
-  .state-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--color-ok);
-    box-shadow: 0 0 8px var(--color-ok);
-  }
-
   .hub-cta {
     display: inline-flex;
     align-items: center;
@@ -833,22 +795,6 @@
   .card-sub {
     font-size: 12px;
     color: var(--color-muted);
-  }
-
-  .hub-scan-stats {
-    margin-bottom: 8px;
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-  }
-  .hub-scan-time {
-    margin: 0 0 36px;
-    font-family: var(--font-mono);
-    font-size: 12px;
-    font-weight: 500;
-    letter-spacing: 0.08em;
-    color: var(--color-faint);
-    font-variant-numeric: tabular-nums;
   }
 
 </style>

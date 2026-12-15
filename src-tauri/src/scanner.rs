@@ -75,6 +75,7 @@ pub struct ProgressInfo {
     pub rate_bytes_per_sec: f64,
     /// Directories parked pending an authorization decision.
     pub awaiting: u64,
+    pub denied: u64,
     pub tracked_nodes: usize,
 }
 
@@ -143,6 +144,7 @@ pub struct ScanManager {
     statuses: Mutex<std::collections::HashMap<String, NodeStatus>>,
     pub(crate) visible: Mutex<PathBuf>,
     completed: Mutex<Option<(u64, bool)>>,
+    final_progress: Mutex<Option<ProgressInfo>>,
     failed: AtomicBool,
     snapshot_error: Mutex<Option<String>>,
     /// Directories of the current scan parked pending an authorization
@@ -503,6 +505,9 @@ pub fn start_scan_with(
         root_path.clone()
     };
     *manager.completed.lock().unwrap() = None;
+    *manager.final_progress.lock().unwrap() = None;
+    *manager.last_root.lock().unwrap() = Some(root_path.clone());
+    *manager.last_tree.lock().unwrap() = None;
     manager.failed.store(false, Ordering::Release);
     *manager.snapshot_error.lock().unwrap() = None;
     crate::watcher::subscribe(app.clone(), root_path.clone(), epoch);
@@ -510,12 +515,23 @@ pub fn start_scan_with(
         request = request.with_volume_used_bytes(volume_used);
     }
 
-    let handle = match manager.journal() {
-        Some(journal) => engine
-            .scan_with_journal(request, journal as Arc<dyn sift_scan::ScanJournal>)
-            .map_err(|err| err.to_string())?,
-        None => engine.scan(request).map_err(|err| err.to_string())?,
+    // Once we publish the new epoch a failed start must also be terminal
+    // in scan_subscription. Otherwise polling can resurrect the prior tree.
+    let start_failed = |message: String| {
+        manager.running.store(false, Ordering::SeqCst);
+        manager.failed.store(true, Ordering::Release);
+        *manager.completed.lock().unwrap() = Some((epoch, true));
+        *manager.snapshot_error.lock().unwrap() = Some(message.clone());
+        crate::watcher::unwatch_fs(app.state());
+        message
     };
+    let handle = match manager.journal() {
+        Some(journal) => {
+            engine.scan_with_journal(request, journal as Arc<dyn sift_scan::ScanJournal>)
+        }
+        None => engine.scan(request),
+    }
+    .map_err(|err| start_failed(err.to_string()))?;
     let control = handle.control();
 
     {
@@ -525,10 +541,6 @@ pub fn start_scan_with(
     {
         let mut slot = manager.last_tree.lock().unwrap();
         *slot = Some(Arc::clone(&handle.tree));
-    }
-    {
-        let mut slot = manager.last_root.lock().unwrap();
-        *slot = Some(root_path.clone());
     }
     manager.running.store(true, Ordering::SeqCst);
     let _ = app.emit("scan://started", epoch);
@@ -543,7 +555,12 @@ pub fn start_scan_with(
             // `start_scan_with`.
             pump_events(app_for_pump, handle, root_path, volume_used);
         })
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| {
+            if let Some(control) = manager.control.lock().unwrap().take() {
+                control.shutdown();
+            }
+            start_failed(err.to_string())
+        })?;
 
     Ok(epoch)
 }
@@ -559,9 +576,13 @@ pub fn set_scan_focus(manager: State<'_, ScanManager>, focus: String) {
 
 /// Cancel the running scan; a `scan://done` with `cancelled: true` follows.
 #[tauri::command]
-pub fn cancel_scan(manager: State<'_, ScanManager>) {
+pub fn cancel_scan(manager: State<'_, ScanManager>, epoch: Option<u64>) {
+    // Match and cancel the same control without waiting for a scan commit
+    // on the main thread or cancelling a replacement scan.
     if let Some(control) = manager.control.lock().unwrap().as_ref() {
-        control.cancel();
+        if epoch.is_none_or(|id| control.scan_id().0 == id) {
+            control.cancel();
+        }
     }
 }
 
@@ -611,6 +632,8 @@ pub fn scan_subscription(
         "root":manager.last_root(),"epoch":manager.epoch(),"running":manager.is_running(),
         "storeRevision":services.store.folders().revision(),"revision":watch.revision.load(Ordering::Acquire),
         "stale":watch.stale.load(Ordering::Acquire),"analysisStale":manager.analysis_stale(),
+        "progress":manager.final_progress.lock().unwrap().clone(),
+        "scope":watch.scope.lock().unwrap().clone(),
         "failed":manager.failed.load(Ordering::Acquire),
         "snapshotError":manager.snapshot_error.lock().unwrap().clone(),
         "cancelled":manager.completed.lock().unwrap().as_ref().is_some_and(|(_,c)|*c)
@@ -1113,6 +1136,13 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
             }
             ScanEvent::Progress { progress, .. } => {
                 latest = progress;
+                if done_emitted {
+                    // A permission decision after the walk changes both the
+                    // counters and the number of unreadable directories.
+                    let info = build_progress(&handle, latest, volume_used);
+                    *manager.final_progress.lock().unwrap() = Some(info);
+                    progress_due = true;
+                }
                 if let Some(manager) = app.try_state::<ScanManager>() {
                     manager.set_file_count(progress.files);
                 }
@@ -1213,11 +1243,14 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 // done so the UI presents results; the coordinator stays alive
                 // for post-completion grants, so the loop keeps pumping the
                 // refresh events that follow.
-                let mut outcome = if stream_failed || !pages.is_empty() {
-                    ScanOutcome::Failed
-                } else {
-                    finished
-                };
+                // A stop may cut a directory page short. Only a nominal
+                // completion with missing pages is a failed scan.
+                let mut outcome =
+                    if stream_failed || (finished == ScanOutcome::Completed && !pages.is_empty()) {
+                        ScanOutcome::Failed
+                    } else {
+                        finished
+                    };
                 latest = final_progress;
                 progress_due = false;
                 // A completed scan is 100% by definition: coverage counts
@@ -1231,9 +1264,10 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     &mut discovered,
                     &mut sized,
                     &mut permissions,
-                    Some(final_info),
+                    Some(final_info.clone()),
                     &mut last_flush,
                 );
+                *manager.final_progress.lock().unwrap() = Some(final_info.clone());
                 let mut snapshot_error = None;
                 if outcome == ScanOutcome::Completed {
                     let services = app.state::<AppServices>();
@@ -1272,6 +1306,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     "scan://done",
                     serde_json::json!({
                         "epoch": epoch,
+                        "progress": final_info,
                         "failed":outcome==ScanOutcome::Failed,"snapshotError":snapshot_error,
                         "cancelled": outcome != ScanOutcome::Completed,
                         "root": root_text,
@@ -1345,6 +1380,8 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
         if !manager.is_current_epoch(epoch) {
             return;
         }
+        *manager.final_progress.lock().unwrap() =
+            Some(build_progress(&handle, latest, volume_used));
         manager.running.store(false, Ordering::SeqCst);
         manager.failed.store(true, Ordering::Release);
         app.state::<crate::watcher::FsWatcherState>()
@@ -1383,6 +1420,7 @@ fn build_progress(
         percent: progress.coverage * 100.0,
         rate_bytes_per_sec: progress.bytes_per_sec(),
         awaiting: progress.awaiting,
+        denied: progress.denied,
         tracked_nodes: tracked,
     }
 }
@@ -1582,6 +1620,62 @@ pub(crate) async fn list_dir_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "creates 120080 temporary files"]
+    fn stop_then_rescan_large_fixture() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("sift-feedback-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for i in 0..12008 {
+            let dir = root.join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            for j in 0..10 {
+                fs::write(
+                    dir.join(j.to_string()),
+                    if j == 0 { b"x".as_slice() } else { b"" },
+                )
+                .unwrap();
+            }
+        }
+        for epoch in [1, 2] {
+            let scan = ScanEngine::with_workers(2)
+                .scan(
+                    ScanRequest::new(ScanId(epoch), root.clone())
+                        .with_policy(ScanPolicy::thorough()),
+                )
+                .unwrap();
+            loop {
+                match scan
+                    .events
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .unwrap()
+                {
+                    ScanEvent::Progress { progress, .. } if epoch == 1 && progress.files > 0 => {
+                        scan.cancel()
+                    }
+                    ScanEvent::Finished {
+                        outcome, progress, ..
+                    } => {
+                        let info = build_progress(&scan, progress, 0);
+                        println!("epoch={epoch} {outcome:?} {info:?}");
+                        if epoch == 1 {
+                            assert_eq!(outcome, ScanOutcome::Cancelled);
+                            assert!(info.files < 120080);
+                        } else {
+                            assert_eq!(outcome, ScanOutcome::Completed);
+                            assert_eq!((info.files, info.dirs), (120080, 12009));
+                            assert_eq!((info.denied, info.awaiting), (0, 0));
+                            assert!(info.bytes > 0);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn node_ids_are_stable_and_path_derived() {
@@ -1813,7 +1907,12 @@ mod tests {
                         manager.note_permission_resolved();
                     }
                 }
-                Ok(ScanEvent::Finished { .. }) => break 'pump,
+                Ok(ScanEvent::Finished { progress, .. }) => {
+                    let info = build_progress(&handle, progress, 0);
+                    assert_eq!(info.awaiting, 1);
+                    assert_eq!(info.files, 1);
+                    break 'pump;
+                }
                 Ok(_) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

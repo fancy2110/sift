@@ -26,11 +26,10 @@
     });
   });
 
-  // The permission drawer is only relevant during an active scan; lazy load it
-  // together with scan state instead of bundling it into the first paint.
+  // A fast scan can finish before the first render with permission requests.
   let PermissionDrawer = $state<Component | null>(null);
   $effect(() => {
-    if (store.view === 'home' && store.scanning && !PermissionDrawer) {
+    if (store.view === 'home' && store.permissionRequests.length && !PermissionDrawer) {
       import('./lib/components/PermissionDrawer.svelte').then((module) => {
         PermissionDrawer = module.default;
       });

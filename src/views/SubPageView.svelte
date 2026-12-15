@@ -192,7 +192,7 @@
       type="button"
       class="sp-confirm"
       class:sp-confirm-stop={store.cleaning}
-      disabled={!store.cleaning && store.selectedIds.size === 0}
+      disabled={!store.cleaning && (store.analysisStale || store.selectedIds.size === 0)}
       onclick={confirmSift}
     >
       {#if store.cleaning}
@@ -301,8 +301,13 @@
             </article>
           {:else}
             <div class="panel-empty" in:fade={{ duration: 300 }}>
-              <Icon name="check" size={24} style="color: var(--color-ok)" />
-              <p>{smartFilter === 'selected' ? t('sub.noSelected') : t('sub.smartEmpty')}</p>
+              <Icon name="info" size={24} />
+              <p role="status">{smartFilter === 'selected' && store.smartItems.length
+                ? t('sub.noSelected') : t('home.scan.' + store.scanStatus)}</p>
+              {#if store.analysisStale || store.scanStatus === 'error' || store.scanStatus === 'pending'}
+                <button class="btn btn-primary" type="button" disabled={store.scanning || !store.scopePath}
+                  onclick={() => void store.rescan()}>{t('home.scan.rescan')}</button>
+              {/if}
             </div>
           {/each}
         </div>
@@ -466,11 +471,11 @@
 
   <footer class="sp-status">
     <span class="sp-status-l">
-      {t('sub.statusOrder')}<span class="status-dot"></span>{t('sub.statusConfidence')}
-      {#if store.scanning}
-        <span class="status-progress">· {t('sub.statusScanning', [String(store.progress.percent)])}</span>
-      {:else if store.analysisStale}
-        <span class="status-progress">· {t('env.status.stale')}</span>
+      {t('sub.statusOrder')}
+      {#if store.scanPhase === 'scanning'}
+        <span class="status-progress">· {t('sub.statusScanning', [Math.min(99, Math.round(store.progress.percent))])}</span>
+      {:else if store.scanStatus !== 'suggestions'}
+        <span class="status-progress">· {t('home.scan.' + store.scanStatus)}</span>
       {:else}
         <span class="status-progress">· {t('sub.statusAnalysed', [String(store.findings.length)])}</span>
       {/if}
@@ -674,12 +679,6 @@
     font-size: 10.5px;
     letter-spacing: 0.08em;
     color: var(--color-faint);
-  }
-  .status-dot {
-    width: 3px;
-    height: 3px;
-    border-radius: 50%;
-    background: var(--color-border-strong);
   }
   .sp-status-r {
     margin-left: auto;
