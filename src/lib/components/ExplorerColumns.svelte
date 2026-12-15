@@ -10,6 +10,8 @@
   import { formatSize } from '../format';
   import { t } from '../i18n.svelte';
   import { onMount, tick } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
+  const narrow = new MediaQuery('(max-width: 1080px)');
 
   let pathBar = $state<HTMLElement>();
   /** Rendered rows; the rest appear on demand so huge folders stay smooth. */
@@ -84,14 +86,13 @@
   });
 
   // A refresh can replace a row without changing the selection. Only
-  // navigation, preview toggles and actual layout changes should reveal it.
+  // navigation, selection and actual layout changes should reveal it.
   const selectedPath = $derived(store.explorerSelected?.path);
   const previewOpen = $derived(!!store.explorerPreview);
   $effect(() => {
     const bar = pathBar;
     const path = store.explorerPath;
     const selection = selectedPath;
-    const preview = previewOpen;
     if (!bar || !path) return;
     // The selected-file label changes the available width without changing
     // the directory. Observe layout, never scroll events or listing updates.
@@ -100,7 +101,7 @@
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         if (bar !== pathBar || path !== store.explorerPath ||
-            selection !== selectedPath || preview !== previewOpen) return;
+            selection !== selectedPath) return;
         const last = bar.querySelector<HTMLElement>('.fx-seg-on');
         if (!last) return;
         const bounds = bar.getBoundingClientRect();
@@ -121,7 +122,8 @@
   );
   const volume = $derived(
     [...store.volumes]
-      .filter((item) => store.explorerPath.startsWith(item.mountPoint))
+      .filter((item) => store.explorerPath === item.mountPoint ||
+        store.explorerPath.startsWith(item.mountPoint.replace(/\/$/, '') + '/'))
       .sort((a, b) => b.mountPoint.length - a.mountPoint.length)[0] ?? null
   );
   const crumbs = $derived.by(() => {
@@ -156,7 +158,7 @@
 
   function openDisk(id: string) {
     const volume = store.volumes.find((item) => item.id === id);
-    if (volume) void store.openExplorer(volume.mountPoint);
+    if (volume) navigate(volume.mountPoint);
   }
 
   function ageDays(entry: { modifiedMs?: number | null }): number | null {
@@ -165,15 +167,59 @@
       : null;
   }
 
-  function queued(entry: { path: string }): boolean {
-    const finding = store.findingForPath(entry.path);
-    return finding ? store.isSelected(finding.id) : false;
+  let dismissed = $state('');
+  let previousIndex = 0;
+  let previewTrigger: HTMLElement | null = null;
+  let closeButton = $state<HTMLButtonElement>();
+
+  function returnToRow() {
+    const row = previewTrigger;
+    previewTrigger = null;
+    if (!row || store.subTab !== 'explorer') return;
+    const rows = files.querySelectorAll<HTMLElement>('.fx-open');
+    (row.isConnected ? row : rows[Math.min(previousIndex, rows.length - 1)] ??
+      pathBar?.querySelector<HTMLElement>('.fx-seg-on'))?.focus();
+  }
+
+  $effect(() => {
+    if (!previewOpen && previewTrigger) returnToRow();
+    else if (closeButton && previewTrigger) closeButton.focus();
+  });
+
+  // Anchor the first visible path across live re-sorts within this folder.
+  let previousPath = '';
+  $effect.pre(() => {
+    const path = store.explorerPath;
+    const rows = visibleEntries;
+    const same = previousPath === path;
+    previousPath = path;
+    if (!same || !files || !files.scrollTop || !rows.length || restorePath || store.subTab !== 'explorer') return;
+    const top = files.getBoundingClientRect().top;
+    const anchor = Array.from(files.querySelectorAll<HTMLElement>('.fx-file'))
+      .find(row => row.getBoundingClientRect().bottom > top);
+    if (!anchor) return;
+    const offset = anchor.getBoundingClientRect().top;
+    void tick().then(() => {
+      if (anchor.isConnected && path === store.explorerPath) files.scrollTop += anchor.getBoundingClientRect().top - offset;
+    });
+  });
+
+  function closePreview() {
+    store.closeFilePreview();
+    store.previewNotice = '';
   }
 </script>
 
+<svelte:window onkeydown={e => {
+  if (e.key === 'Escape' && !e.defaultPrevented && previewOpen && store.subTab === 'explorer' &&
+      !document.querySelector('dialog[open], [role=menu]')) closePreview();
+}} />
+
 <div class="fx">
   <div class="fx-bar">
-    <LocationPicker onselect={openDisk} />
+    <LocationPicker onselect={openDisk} {volume} />
+    <button class="btn btn-quiet btn-sm" aria-label={t('batch.up')} disabled={crumbs.length < 2}
+      onclick={() => navigate(crumbs[crumbs.length - 2].path)}><Icon name="chevronUp" size={14} /></button>
     <div class="fx-path" bind:this={pathBar}>
       {#each crumbs as crumb, i (crumb.path)}
         <button
@@ -194,10 +240,32 @@
         <span class="fx-selected-size">{formatSize(store.explorerSelected.size)}</span>
       </span>
     {/if}
+    {#if volume}
+      <button class="btn btn-quiet btn-sm scan-volume" disabled={store.switching || store.scanPhase === 'cancelling' ||
+        (store.scanning && volume.mountPoint === store.scopePath)}
+        onclick={() => volume && store.selectDisk(volume.id)}>{t('batch.scan')}</button>
+    {/if}
   </div>
+  {#if store.previewNotice}<p class="notice" role="status">{store.previewNotice}</p>{/if}
+  {#if store.analysisStale || store.partialScan || denied}
+    {@const state = store.scopePath + ':' + store.scanStatus}
+    <div class="notice">
+      <span>{store.analysisStale ? t('home.scan.outdated') : store.stale || store.explorerUnverified ?
+        t('explorer.unverified') : t('batch.readonly')}</span>
+      {#if denied || store.restricted}
+        <button class="btn btn-quiet btn-sm" onclick={() => store.showPermissions(denied ? store.explorerPath : '')}>{t('permission.drawerTab')}</button>
+      {/if}
+      {#if store.explorerUnverified}
+        <button class="btn btn-quiet btn-sm" onclick={() => store.refreshExplorer(true)}>{t('env.refresh')}</button>
+      {:else if store.analysisStale && dismissed !== state}
+        <button class="btn btn-quiet btn-sm" onclick={() => store.rescan()}>{t('home.scan.rescan')} · {store.scopePath}</button>
+        <button class="btn btn-quiet btn-sm" onclick={() => dismissed = state}>{t('batch.continue')}</button>
+      {/if}
+    </div>
+  {/if}
 
   <div class="fx-main">
-    <div class="fx-main-head">
+    <div class="fx-main-head" inert={previewOpen && narrow.current}>
       <div class="fx-main-title">
         <p class="fx-folder-name">{currentName}</p>
         <p class="fx-folder-meta">
@@ -244,7 +312,7 @@
       </div>
     {/if}
 
-    <div class="fx-files" bind:this={files}>
+    <div class="fx-files" bind:this={files} inert={previewOpen && narrow.current}>
       {#if denied || store.explorerReadError}
         <p class="fx-hint" role="status">{denied ? t('explorer.deniedHint') : store.explorerReadError}</p>
       {:else}
@@ -256,68 +324,74 @@
           <div
             class="fx-file"
             class:fx-file-on={store.explorerSelected?.path === entry.path}
-            role="button"
-            tabindex="0"
             title={entry.path}
-            onmouseenter={() => {
-              if (!entry.isDir) return;
-              // Give the pointer a moment, then warm the next folder's cache.
-              hoverTimer = setTimeout(() => store.prefetchDir(entry.path), 120);
-            }}
-            onmouseleave={() => {
-              if (hoverTimer) clearTimeout(hoverTimer);
-            }}
-            onclick={() => {
-              if (entry.isDir) navigate(entry.path);
-              else void store.openFilePreview(entry);
-            }}
-            onkeydown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                if (entry.isDir) navigate(entry.path);
-                else void store.openFilePreview(entry);
-              }
-            }}
           >
-            <Icon name={entry.isDir ? 'folder' : 'file'} size={14} />
-            <span class="fx-file-name">{entry.name}</span>
-            <span class="fx-file-dir">
-              {entry.isDir ? t('explorer.folderBadge') : ''}
-              {#if entry.special}
-                · {t('explorer.independentVolume')}
-              {/if}
-              {#if entry.isDir && (ageDays(entry) ?? 0) >= 180}
-                · {t('explorer.unusedDays', [String(ageDays(entry) ?? 0)])}
-              {/if}
-            </span>
-            {#if verdict}
-              <span
-                class="fx-verdict"
-                class:fx-verdict-safe={verdict.verdict === 'safe'}
-                class:fx-verdict-keep={verdict.verdict === 'keep'}
-                title={verdict.purpose}
-              >
-                {verdict.verdict === 'safe'
-                  ? t('explorer.verdictSafe')
-                  : verdict.verdict === 'keep'
-                    ? t('explorer.verdictKeep')
-                    : t('explorer.verdictCaution')}
+            <button
+              class="fx-open" type="button" title={entry.path}
+              onmouseenter={() => {
+                if (!entry.isDir) return;
+                // Give the pointer a moment, then warm the next folder's cache.
+                hoverTimer = setTimeout(() => store.prefetchDir(entry.path), 120);
+              }}
+              onmouseleave={() => {
+                if (hoverTimer) clearTimeout(hoverTimer);
+              }}
+              onclick={event => {
+                if (entry.isDir) navigate(entry.path);
+                else {
+                  previewTrigger = event.currentTarget;
+                  previousIndex = visibleEntries.indexOf(entry);
+                  void store.openFilePreview(entry);
+                }
+              }}
+              onkeydown={event => {
+                if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+                event.preventDefault();
+                const row = event.currentTarget.parentElement;
+                const next = event.key === 'ArrowDown' ? row?.nextElementSibling : row?.previousElementSibling;
+                next?.querySelector<HTMLElement>('.fx-open')?.focus();
+              }}
+            >
+              <Icon name={entry.isDir ? 'folder' : 'file'} size={14} />
+              <span class="fx-file-name">{entry.name}</span>
+              <span class="fx-file-dir">
+                {entry.isDir ? t('explorer.folderBadge') : ''}
+                {#if entry.special}
+                  · {t('explorer.independentVolume')}
+                {/if}
+                {#if entry.isDir && (ageDays(entry) ?? 0) >= 180}
+                  · {t('explorer.unusedDays', [String(ageDays(entry) ?? 0)])}
+                {/if}
               </span>
-            {/if}
-            <span class="fx-size">{quantity(size,entry.quality)}</span>
+              {#if verdict}
+                <span
+                  class="fx-verdict"
+                  class:fx-verdict-safe={verdict.verdict === 'safe'}
+                  class:fx-verdict-keep={verdict.verdict === 'keep'}
+                  title={verdict.purpose}
+                >
+                  {verdict.verdict === 'safe'
+                    ? t('explorer.verdictSafe')
+                    : verdict.verdict === 'keep'
+                      ? t('explorer.verdictKeep')
+                      : t('explorer.verdictCaution')}
+                </span>
+              {/if}
+              <span class="fx-size">{quantity(size,entry.quality)}</span>
+            </button>
             <button
               type="button"
               class="fx-act"
-              disabled={store.analysisStale || store.explorerReading || entry.quality === 'rejected'}
+              disabled={!store.canClean || !store.eligible(entry.path) || store.explorerReading || entry.quality === 'rejected'}
               class:fx-act-on={isQueued}
-              title={isQueued ? t('sub.remove') : t('sub.add')}
-              aria-label={`${isQueued ? t('sub.remove') : t('sub.add')} ${entry.name}`}
+              title={!store.canClean || !store.eligible(entry.path) ? t('batch.readonly') : isQueued ? t('sub.remove') : t('batch.add')}
+              aria-label={`${isQueued ? t('sub.remove') : t('batch.add')} ${entry.name}`}
               onclick={(event) => {
                 event.stopPropagation();
                 void store.toggleExplorerCandidate(entry);
               }}
             >
-              <Icon name={isQueued ? 'undo' : 'trash'} size={11} />
+              {isQueued ? '−' : '+'}
             </button>
           </div>
         {:else}
@@ -346,9 +420,9 @@
           </span>
           <button
             type="button"
-            class="fx-preview-close"
+            class="fx-preview-close" bind:this={closeButton}
             aria-label={t('common.close')}
-            onclick={() => store.closeFilePreview()}
+            onclick={closePreview}
           >
             <Icon name="x" size={12} />
           </button>
@@ -357,6 +431,7 @@
           <p class="fx-hint">{t('explorer.loading')}</p>
         {:else if preview.error}
           <p class="fx-hint">{preview.error}</p>
+          <button class="btn btn-quiet" onclick={() => store.explorerSelected && store.openFilePreview(store.explorerSelected)}>{t('env.refresh')}</button>
         {:else if preview.data}
           {#if preview.data.size === 0}
             <p class="fx-preview-note">{t('explorer.emptyFile')} · {formatSize(0)}</p>
@@ -503,6 +578,12 @@
     background: color-mix(in oklch, var(--color-surface) 92%, transparent);
     backdrop-filter: blur(14px);
     z-index: 5;
+  }
+  @media (min-width: 1081px) {
+    .fx-main:has(.fx-preview) > :is(.fx-main-head, .fx-files) { width: 50%; }
+  }
+  @media (max-width: 1080px) {
+    .fx-preview { width: 100%; background: var(--color-surface); }
   }
   .fx-preview-head {
     flex: none;
@@ -663,6 +744,10 @@
     color: var(--color-fg);
     cursor: pointer;
   }
+  .fx-open { display: flex; flex: 1; align-items: center; min-width: 0; gap: 9px;
+    text-align: left; min-height: 36px; cursor: pointer; }
+  .notice { display: flex; align-items: center; gap: 8px; padding: 6px 14px;
+    color: var(--color-warn); font-size: 12px; overflow-wrap: anywhere; }
   .fx-file:hover {
     background: color-mix(in oklch, var(--color-surface-2) 70%, transparent);
   }
@@ -726,7 +811,7 @@
     background: transparent;
     color: var(--color-faint);
     cursor: pointer;
-    opacity: 0;
+    opacity: 0.75;
     transition: opacity 0.12s ease;
   }
   .fx-file:hover .fx-act,
@@ -738,6 +823,7 @@
     color: var(--color-violet);
     border-color: color-mix(in oklch, var(--color-violet) 45%, transparent);
   }
+  .fx-act:disabled { opacity: .35; cursor: default; }
   .fx-act:hover {
     color: var(--color-fg);
   }

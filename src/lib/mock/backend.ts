@@ -913,7 +913,8 @@ export function createMockBackend(bus: EventBus): MockBackend {
           break;
         }
         case 'clean_paths': {
-          const paths = (args.paths as string[]) ?? [];
+          const batch = args.batch as import('../review').Review & { permanent: boolean };
+          const paths = batch.items.map(item => item.path);
           const results = paths.map((path) => {
             // The mock cancel flag is only true for the batch that follows a
             // cancel_cleanup call; emulate stop-before-attempt.
@@ -932,7 +933,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
             return { path, ok: true, error: null, cancelled: false };
           });
           state.cleanupCancelled = false;
-          resolve(results as unknown as T);
+          resolve({ results, method: batch.permanent ? 'delete' : 'trash' } as unknown as T);
           break;
         }
         case 'cancel_cleanup':

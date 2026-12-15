@@ -26,10 +26,16 @@
     });
   });
 
+  let confirmation: HTMLDialogElement;
+  $effect(() => {
+    if (store.scanPrompt) confirmation.showModal();
+    else confirmation.close();
+  });
+
   // A fast scan can finish before the first render with permission requests.
   let PermissionDrawer = $state<Component | null>(null);
   $effect(() => {
-    if (store.view === 'home' && store.permissionRequests.length && !PermissionDrawer) {
+    if ((store.permissionRequests.length || store.permissionsOpen) && !PermissionDrawer) {
       import('./lib/components/PermissionDrawer.svelte').then((module) => {
         PermissionDrawer = module.default;
       });
@@ -79,8 +85,20 @@
   </main>
 </div>
 
+<dialog bind:this={confirmation} oncancel={() => store.scanPrompt = null}
+  aria-labelledby="scan-question" class="m-auto max-w-md rounded-2xl p-6"
+  style="background:var(--color-surface);color:var(--color-fg);overflow-wrap:anywhere">
+  {#if store.scanPrompt}
+    {@const prompt = store.scanPrompt}
+    <p id="scan-question">{prompt.stop ? t('batch.switch', [prompt.old ?? '', prompt.root]) : t('batch.reset', [prompt.root])}</p>
+    <div class="mt-5 flex justify-end gap-3">
+      <button class="btn btn-quiet" onclick={() => store.scanPrompt = null}>{t('common.cancel')}</button>
+      <button class="btn btn-primary" onclick={() => store.confirmScan()}>{prompt.stop ? t('batch.restart') : t('home.scan.rescan')}</button>
+    </div>
+  {/if}
+</dialog>
 <Toasts />
-{#if store.view === 'home' && PermissionDrawer}
+{#if PermissionDrawer}
   {@const Drawer = PermissionDrawer}
   <Drawer />
 {/if}

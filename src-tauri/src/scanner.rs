@@ -324,6 +324,22 @@ impl ScanManager {
             self.last_tree.lock().unwrap().clone()
         }
     }
+    pub(crate) fn cleanup_ready(&self, epoch: u64) -> bool {
+        epoch != 0
+            && self.is_current_epoch(epoch)
+            && !self.is_running()
+            && !self.analysis_stale()
+            && !self.failed.load(Ordering::Acquire)
+            && self.pending_permissions() == 0
+            && *self.completed.lock().unwrap() == Some((epoch, false))
+            && self
+                .final_progress
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.awaiting == 0 && p.denied == 0)
+    }
+
     pub(crate) fn analysis_stale(&self) -> bool {
         self.analysis_stale.load(Ordering::Acquire)
     }
@@ -1737,6 +1753,32 @@ mod tests {
         }
         retained.granted("b");
         assert!(!retained.contains("root"));
+    }
+
+    #[test]
+    fn cleanup_requires_complete_current_readable_scan() {
+        let m = ScanManager::new();
+        m.simulate_scan(7, false);
+        assert!(!m.cleanup_ready(7));
+        *m.completed.lock().unwrap() = Some((7, false));
+        *m.final_progress.lock().unwrap() = Some(ProgressInfo {
+            files: 0,
+            dirs: 1,
+            bytes: 0,
+            total_bytes: 0,
+            percent: 100.,
+            rate_bytes_per_sec: 0.,
+            awaiting: 0,
+            denied: 0,
+            tracked_nodes: 1,
+        });
+        assert!(m.cleanup_ready(7));
+        assert!(!m.cleanup_ready(6));
+        m.final_progress.lock().unwrap().as_mut().unwrap().denied = 1;
+        assert!(!m.cleanup_ready(7));
+        m.final_progress.lock().unwrap().as_mut().unwrap().denied = 0;
+        m.invalidate_analysis();
+        assert!(!m.cleanup_ready(7));
     }
 
     #[test]

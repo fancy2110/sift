@@ -1,13 +1,13 @@
 //! System tray: direct interaction without opening the window.
 //!
 //! Exposes window control, the full scan lifecycle (start, pause, resume,
-//! cancel), a one-pass cleanup of remembered safe items, the background
+//! cancel), a shortcut to manual review, the background
 //! monitor switch, the auto-clean switch, login autostart and quit. While a
 //! scan runs, a refresh thread keeps the menu and tooltip current.
 
 use std::time::Duration;
 
-use sift_analyze::Safety;
+use tauri::Emitter;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -254,7 +254,10 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
         "pause" => pause_scan(app),
         "resume" => resume_scan(app),
         "cancel" => cancel_scan(app),
-        "clean" => clean_safe_items(app),
+        "clean" => {
+            show_window(app);
+            let _ = app.emit("cleanup://review", ());
+        }
         "auto" => toggle_auto(app),
         "monitor" => toggle_monitor(app),
         "autostart" => toggle_autostart(app),
@@ -286,8 +289,7 @@ fn toggle_window(app: &AppHandle) {
 /// Runs on a dedicated background thread: the menu event callback is the
 /// platform main thread, and starting a scan refreshes every disk and runs
 /// blocking journal I/O (a resume restores hundreds of thousands of nodes), so
-/// an inline start freezes the whole UI, the same reason `clean_safe_items`
-/// spawns its own thread.
+/// an inline start freezes the whole UI.
 fn trigger_scan(app: &AppHandle) {
     let app = app.clone();
     let started = std::thread::Builder::new()
@@ -335,93 +337,6 @@ fn resume_scan(app: &AppHandle) {
 
 fn cancel_scan(app: &AppHandle) {
     app.state::<crate::scanner::ScanManager>().cancel_current();
-}
-
-/// Analyse the last scan (if any) and move every remembered safe item inside the
-/// home directory to the trash. The same guardrails the UI and the scheduler
-/// use apply here, and the outcome is reported as a native notification.
-///
-/// Runs on a dedicated background thread: the menu event callback is the
-/// platform main thread, and this pass both analyzes (tree walks) and removes
-/// (a synchronous Finder Apple Event per item), so doing it inline freezes the
-/// whole UI for seconds.
-fn clean_safe_items(app: &AppHandle) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static CLEAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
-    if CLEAN_IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        // A previous menu click is still running; never overlap two cleanups.
-        return;
-    }
-    let app = app.clone();
-    let started = std::thread::Builder::new()
-        .name("sift-tray-clean".into())
-        .spawn(move || {
-            clean_safe_items_blocking(&app);
-            CLEAN_IN_FLIGHT.store(false, Ordering::SeqCst);
-        });
-    if started.is_err() {
-        CLEAN_IN_FLIGHT.store(false, Ordering::SeqCst);
-    }
-}
-
-/// The analyze → filter → remove body of [`clean_safe_items`], off the main
-/// thread. All outcome reporting happens through native notifications.
-fn clean_safe_items_blocking(app: &AppHandle) {
-    let services = app.state::<crate::analyze::AppServices>();
-    let manager = app.state::<crate::scanner::ScanManager>();
-
-    if manager.is_running() {
-        return;
-    }
-
-    if manager.last_tree().is_some() {
-        if let Err(error) = crate::analyze::analyze_current_with(&services, &manager) {
-            notify(app, "tray.cleanFailed", &error);
-            return;
-        }
-    }
-
-    let home = dirs::home_dir();
-    let cleanable = services.store.cleanable();
-    let entries: Vec<_> = cleanable
-        .entries()
-        .iter()
-        .filter(|entry| entry.safety == Safety::Safe)
-        .filter(|entry| {
-            home.as_deref()
-                .map(|home| entry.path.starts_with(home))
-                .unwrap_or(false)
-        })
-        .collect();
-
-    if entries.is_empty() {
-        // The scan tree is released after analysis; a persisted root still
-        // means a scan happened, so "nothing safe" is the honest message.
-        let key = if manager.last_root().is_some() {
-            "tray.nothingSafe"
-        } else {
-            "tray.noScanYet"
-        };
-        notify(app, key, "");
-        return;
-    }
-
-    let paths: Vec<String> = entries
-        .iter()
-        .map(|entry| entry.path.to_string_lossy().into_owned())
-        .collect();
-    let results = crate::analyze::perform_cleanup(&services, &paths, false);
-
-    let freed_bytes: u64 = entries
-        .iter()
-        .zip(results.iter())
-        .filter(|(_, result)| result.ok)
-        .map(|(entry, _)| entry.size)
-        .sum();
-    notify(app, "tray.cleanDone", &sift_core::format_bytes(freed_bytes));
-    sync_menu_state(app);
 }
 
 fn toggle_auto(app: &AppHandle) {
