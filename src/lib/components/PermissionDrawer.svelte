@@ -21,14 +21,14 @@
   });
 </script>
 
-{#if store.permissionRequests.length && store.view === 'home'}
+{#if store.restricted && store.view === 'home' && (store.scanning || store.scanPhase === 'completed')}
     <button
       type="button"
-      class="drawer-tab"
+      class="drawer-tab" aria-haspopup="dialog"
       onclick={() => store.showPermissions()}
       in:fly={{ x: 80, duration: 260, easing: cubicOut }}
     >
-      <span class="tab-badge">{store.permissionRequests.length}</span>
+      <span class="tab-badge">{store.unread}</span>
       <Icon name="shield" size={14} />
       <span class="tab-text">{t('permission.drawerTab')}</span>
       <Icon name="chevronLeft" size={13} />
@@ -101,6 +101,9 @@
           {/each}
         {/if}
 
+        {#each store.skippedUnread as path}
+          <p class="ro-foot" dir="auto">{t('permission.skip')} · {path}</p>
+        {/each}
         {#if readonly.length}
           <p class="group-label">{t('permission.groupSystem', [readonly.length])}</p>
           {#each readonly as req (req.id)}
@@ -153,8 +156,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: var(--color-violet);
-    color: #fff;
+    background: var(--color-pri);
+    color: var(--color-surface);
     font-size: 10.5px;
     font-weight: 700;
   }
@@ -345,8 +348,8 @@
   }
   .perm-btn.primary {
     border-color: transparent;
-    background: var(--color-violet);
-    color: #fff;
+    background: var(--color-pri);
+    color: var(--color-surface);
   }
   .perm-btn.primary:hover {
     background: color-mix(in oklch, var(--color-violet) 88%, #fff 6%);

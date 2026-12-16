@@ -99,7 +99,7 @@ function restoreFixture(kind) {
         if (out) await page.screenshot({path:path.join(out,label+'.png')});
         console.log(label, 'OK');
       }
-      await page.locator('.hub-scope').filter({hasText:'/Synthetic/Small'}).waitFor();
+      await page.locator('.hub-scope[title="/Synthetic/Small"]').waitFor();
       assert.deepEqual(await page.evaluate(()=>test.tickets),[]);
       if (!['single','two'].includes(kind)) await click('.hub-card:nth-child(3)');
       if (kind==='cold') {
@@ -196,7 +196,7 @@ function restoreFixture(kind) {
         await page.locator('.tab-badge').filter({hasText:String(count)}).waitFor();
         await shot(kind+'-denied');
         for(let i=0;i<count;i++){
-          await click('.hub-cta.secondary');
+          await click('.hub-card:nth-child(3)');
           await click('.fx-file[title$="/'+(i?'second':'restricted')+'"]');
           await page.getByText(/无权读取此目录/).waitFor();
           await click('.fx-ai');
@@ -204,7 +204,7 @@ function restoreFixture(kind) {
           await click('.fx-seg-first');
           await meta(i?/24/:/12/);
           await click('.sp-back');
-          await page.locator('.hub-total').filter({hasText:i?/24/:/12/}).waitFor();
+          await page.locator('.live-size').filter({hasText:i?/24/:/12/}).waitFor();
           await page.locator('.hub-stats').filter({hasText:'上次扫描'}).waitFor();
           await page.locator('.hub-eyebrow').filter({hasText:'已过期'}).waitFor();
           if (i+1<count) {

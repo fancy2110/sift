@@ -167,7 +167,6 @@
       : null;
   }
 
-  let dismissed = $state('');
   let previousIndex = 0;
   let previewTrigger: HTMLElement | null = null;
   let closeButton = $state<HTMLButtonElement>();
@@ -220,20 +219,21 @@
     <LocationPicker onselect={openDisk} {volume} />
     <button class="btn btn-quiet btn-sm" aria-label={t('batch.up')} disabled={crumbs.length < 2}
       onclick={() => navigate(crumbs[crumbs.length - 2].path)}><Icon name="chevronUp" size={14} /></button>
-    <div class="fx-path" bind:this={pathBar}>
+    <nav aria-label={t('disk.path')} class="fx-path" bind:this={pathBar}>
       {#each crumbs as crumb, i (crumb.path)}
         <button
           type="button"
           class="fx-seg"
           class:fx-seg-first={i === 0}
           class:fx-seg-on={i === crumbs.length - 1}
+          aria-current={i === crumbs.length - 1 ? 'location' : undefined}
           title={crumb.path}
           onclick={() => navigate(crumb.path)}
         >
           {crumb.label}
         </button>
       {/each}
-    </div>
+    </nav>
     {#if store.explorerSelected}
       <span class="fx-selected">
         <span class="fx-selected-name" title={store.explorerSelected.name}>{store.explorerSelected.name}</span>
@@ -248,18 +248,17 @@
   </div>
   {#if store.previewNotice}<p class="notice" role="status">{store.previewNotice}</p>{/if}
   {#if store.analysisStale || store.partialScan || denied}
-    {@const state = store.scopePath + ':' + store.scanStatus}
     <div class="notice">
-      <span>{store.analysisStale ? t('home.scan.outdated') : store.stale || store.explorerUnverified ?
+      <span>{store.awaitingVerification ? t('batch.unknown') : store.analysisStale ? t('disk.readonly') : store.stale || store.explorerUnverified ?
         t('explorer.unverified') : t('batch.readonly')}</span>
       {#if denied || store.restricted}
         <button class="btn btn-quiet btn-sm" onclick={() => store.showPermissions(denied ? store.explorerPath : '')}>{t('permission.drawerTab')}</button>
       {/if}
       {#if store.explorerUnverified}
         <button class="btn btn-quiet btn-sm" onclick={() => store.refreshExplorer(true)}>{t('env.refresh')}</button>
-      {:else if store.analysisStale && dismissed !== state}
-        <button class="btn btn-quiet btn-sm" onclick={() => store.rescan()}>{t('home.scan.rescan')} · {store.scopePath}</button>
-        <button class="btn btn-quiet btn-sm" onclick={() => dismissed = state}>{t('batch.continue')}</button>
+      {:else if store.analysisStale}
+        <button class="btn btn-quiet btn-sm" title={store.scopePath ?? ''} disabled={store.cleaning}
+          onclick={() => store.rescan()}>{t('home.scan.rescan')} · {store.scanVolume?.name ?? store.scopePath}</button>
       {/if}
     </div>
   {/if}
@@ -497,7 +496,7 @@
     max-width: 200px;
     padding: 0 11px 0 14px;
     border: none;
-    background: var(--color-surface-2);
+    background: var(--color-segment);
     color: var(--color-muted);
     font-size: 12px;
     font-weight: 520;
@@ -530,13 +529,17 @@
     );
   }
   .fx-seg:hover {
-    background: var(--color-surface-3);
+    background: var(--color-segment-hover);
     color: var(--color-fg);
   }
-  .fx-seg-on {
-    background: color-mix(in oklch, var(--color-violet) 32%, var(--color-surface-2));
+  .fx-seg-on, .fx-seg-on:hover {
+    background: var(--color-segment-current);
     color: var(--color-fg);
     font-weight: 640;
+  }
+  .fx-seg:focus-visible {
+    text-decoration: underline 2px var(--color-accent);
+    text-underline-offset: 3px;
   }
   .fx-selected {
     flex: 0 1 auto;

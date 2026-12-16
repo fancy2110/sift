@@ -252,8 +252,28 @@ class AppStore {
   scanPhase = $state<'idle' | 'scanning' | 'cancelling' | 'stopped' | 'failed' | 'completed'>('idle');
   analysisPhase = $state<'pending' | 'analyzing' | 'ready' | 'error'>('pending');
   previousScan = $state<{ root: string; files: number; bytes: number; partial: boolean } | null>(null);
-  scanStartedAt = $state(0);
   hasProgress = $state(false);
+  scanStartedAt = $state(0);
+  // Keep the endpoint across navigation and analysis. A rejected cancellation
+  // resumes the original clock, including time spent waiting for the scanner.
+  scanEndedAt = $state<number | null>(null);
+
+  get scanVolume() {
+    return this.scopePath
+      ? this.volumes.find(v => v.mountPoint === this.scopePath)
+      : this.volumes.find(v => !v.isRemovable) ?? this.volumes[0];
+  }
+
+  get usedPercent() {
+    return this.volumeUsedPercent(this.scanVolume);
+  }
+
+  volumeUsedPercent(volume?: VolumeInfo) {
+    if (!volume || !Number.isFinite(volume.totalBytes) || volume.totalBytes <= 0 ||
+        !Number.isFinite(volume.availableBytes) || volume.availableBytes < 0 ||
+        volume.availableBytes > volume.totalBytes) return null;
+    return 100 * (volume.totalBytes - volume.availableBytes) / volume.totalBytes;
+  }
 
   get scanning() {
     return this.scanPhase === 'scanning' || this.scanPhase === 'cancelling';
@@ -305,6 +325,11 @@ class AppStore {
       this.progress.awaiting + (this.progress.denied ?? 0));
   }
   // Skipping a grantable folder does not make it a system-protected folder.
+  get skippedUnread() {
+    const rejected = this.liveScope?.rejected;
+    return this.skippedPaths.filter(path => !rejected || rejected.includes(path));
+  }
+
   get onlySkippedUnread() {
     if (!this.unread || !this.skippedPaths.length) return false;
     const skipped = new Set(this.skippedPaths);
@@ -362,6 +387,10 @@ class AppStore {
   receipt = $state.raw<Receipt | null>(null);
   runningPermanent = $state(false);
   private uncertainEpoch = $state<number | null>(null);
+
+  get awaitingVerification() {
+    return this.uncertainEpoch === this.scanEpoch;
+  }
 
   get canClean() {
     return this.scanPhase === 'completed' && !!this.scanEpoch && !!this.scopePath &&
@@ -873,7 +902,7 @@ class AppStore {
   private async requestScan(id: string | null, root: string) {
     if (this.scanPrompt || this.switching || this.cleaning || this.scanPhase === 'cancelling' ||
         (this.scanning && this.scopePath === root)) return;
-    if (this.scanning || this.selectedIds.size) {
+    if (this.scanning || this.selectedIds.size || (this.scopePath && this.scopePath !== root)) {
       this.scanPrompt = { id, root, old: this.scopePath, epoch: this.scanEpoch, stop: this.scanning };
       return;
     }
@@ -908,6 +937,7 @@ class AppStore {
     // parentId===null entry wins the root slot).
     const priorGeneration = this.generation;
     if (this.scanning) {
+      this.scanEndedAt = performance.now();
       this.scanPhase = 'cancelling';
       if (!await this.cancelForSwitch()) return;
     }
@@ -930,6 +960,7 @@ class AppStore {
     } catch (error) {
       if (generation !== this.generation) return;
       this.early = null;
+      this.scanEndedAt ??= performance.now();
       this.scanPhase = 'failed';
       this.scanError = tr(String(error));
       this.toastError(t('toast.scanStartFailed', [this.scanError]));
@@ -971,6 +1002,7 @@ class AppStore {
       return true;
     } catch (error) {
       if (this.scanEpoch === oldEpoch && this.scanning) {
+        this.scanEndedAt = null;
         this.scanPhase = 'scanning';
         this.toastError(t('toast.scanCancelFailed', [tr(String(error))]));
       }
@@ -983,6 +1015,7 @@ class AppStore {
   /** Cancel the running scan from the UI. */
   async cancelCurrentScan() {
     if (this.scanPhase !== 'scanning') return;
+    this.scanEndedAt = performance.now();
     this.scanPhase = 'cancelling';
     // During start, queue the stop until we know which epoch to cancel.
     if (this.scanEpoch) await this.sendCancel(this.scanEpoch);
@@ -993,6 +1026,7 @@ class AppStore {
       await cancelScan(epoch);
     } catch (error) {
       if (this.scanEpoch !== epoch || this.scanPhase !== 'cancelling') return;
+      this.scanEndedAt = null;
       this.scanPhase = 'scanning';
       this.toastError(t('toast.scanCancelFailed', [String(error)]));
     }
@@ -1003,6 +1037,7 @@ class AppStore {
       const { files, bytes } = this.progress;
       this.previousScan = { root: this.scopePath, files, bytes, partial: this.partialScan };
     }
+    this.scanEndedAt = null;
     this.scanPhase = 'scanning';
     this.scanError = '';
     this.scanStartedAt = performance.now();
@@ -1065,7 +1100,16 @@ class AppStore {
     this.view = 'home';
   }
 
+  showFolders = $state(false);
+
+  goFolders() {
+    this.goSub('smart');
+    this.showFolders = true;
+    return this.openExplorer(this.scopePath ?? this.scanVolume?.mountPoint);
+  }
+
   goSub(tab: 'smart' | 'explorer' | 'history' | 'routines' = 'smart') {
+    this.showFolders = false;
     this.subTab = tab;
     this.view = 'sub';
   }
@@ -1494,7 +1538,7 @@ class AppStore {
       ];
     }
 
-    if (batch.progress && (this.scanning || this.restricted)) this.setProgress(batch.progress);
+    if (batch.progress && this.scanPhase !== 'cancelling' && (this.scanning || this.restricted)) this.setProgress(batch.progress);
     this.rebuildCurrentEntries();
   }
 
@@ -1963,7 +2007,12 @@ class AppStore {
     }
     // Done event of an older scan that is no longer displayed.
     if (event.epoch !== this.scanEpoch || !this.scanning) return;
-    if (event.progress) this.setProgress(event.progress);
+    this.scanEndedAt ??= performance.now();
+    // A real completion can race the request to stop. Publish its final
+    // counts, but keep the frozen readout on cancellation.
+    if (event.progress && !(event.cancelled && this.scanPhase === 'cancelling')) {
+      this.setProgress(event.progress);
+    }
     // Do not reuse an in-flight pre-commit listing when the writer releases
     // the subtree. The explorer sequence check drops the older response.
     if (this.explorerPath) resetListings();
