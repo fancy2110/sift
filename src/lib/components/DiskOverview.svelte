@@ -16,6 +16,13 @@
   const current = $derived(store.showFolders ? folders.find(row => row.path === (hover || focus)) : undefined);
   const share = $derived(current ? ratio(current) : used);
 
+  function folderSize(row: DirEntry) {
+    if (row.quality === 'rejected') return t('ctx.noPermission');
+    if (row.known === false) return '…';
+    const prefix = row.quality === 'partial' ? '≥ ' : row.quality === 'estimated' ? '≈ ' : '';
+    return prefix + formatSize(row.size);
+  }
+
   function ratio(row: DirEntry) {
     if (!volume || used == null || row.special || row.known === false || row.sizeVerified === false ||
         row.quality !== 'exact' || !Number.isFinite(row.size) || row.size < 0 ||
@@ -28,25 +35,29 @@
   <div class="metrics">
     <div class="numbers">
       <div><strong>{volume && used != null ? formatSize(volume.availableBytes) : '—'}</strong> {t('dash.available')}</div>
-      {#if current}
-        <p title={current.path}>{current.name} · {current.quality === 'rejected' ? t('ctx.noPermission') : current.known === false ? '…' : formatSize(current.size)} {share != null ? ' / ' + share.toFixed(1) + '%' : ''}</p>
-      {:else if volume && used != null}
-        <p>{t('home.healthUsed', [formatSize(volume.totalBytes - volume.availableBytes)])} / {formatSize(volume.totalBytes)}</p>
-      {/if}
+      <p class="detail" title={current?.path}>
+        {#if current}
+          {current.name} · {folderSize(current)}{share != null ? ' / ' + share.toFixed(1) + '%' : ''}
+        {:else if volume && used != null}
+          {t('home.healthUsed', [formatSize(volume.totalBytes - volume.availableBytes)])} / {formatSize(volume.totalBytes)}
+        {/if}
+      </p>
       <p class:warning={store.partialScan || store.analysisStale}>
         {store.awaitingVerification ? t('batch.unknown') : store.analysisStale ? t('disk.readonly') : t('home.scan.' + store.scanStatus)}
       </p>
     </div>
-    {#if share != null}
+    {#if used != null}
       <div class="gauge">
         <svg viewBox="0 0 200 200" fill="none" aria-hidden="true">
           <circle cx="100" cy="100" r="92" stroke="var(--color-surface-3)" stroke-width="7" />
-          <circle cx="100" cy="100" r="92" stroke={current ? 'var(--color-violet)' : 'var(--color-sky)'}
-            stroke-width="7" stroke-linecap="round" pathLength="100" stroke-dasharray={share + ' 100'}
-            transform="rotate(-90 100 100)" />
+          {#if share != null}
+            <circle cx="100" cy="100" r="92" stroke={current ? 'var(--color-violet)' : 'var(--color-sky)'}
+              stroke-width="7" stroke-linecap="round" pathLength="100" stroke-dasharray={share + ' 100'}
+              transform="rotate(-90 100 100)" />
+          {/if}
           <circle cx="100" cy="100" r="79" stroke="var(--color-stroke)" stroke-dasharray="1 7" stroke-width="4" />
         </svg>
-        <b>{share.toFixed(current ? 1 : 0)}%</b>
+        <b>{share == null ? '—' : share.toFixed(current ? 1 : 0) + '%'}</b>
         {current ? t('disk.share') : t('disk.used')}
       </div>
     {/if}
@@ -70,8 +81,7 @@
           {#if value != null}
             <span class="track"><span style:width={value + '%'}></span></span>
           {:else}<span></span>{/if}
-          <b>{row.quality === 'rejected' ? t('ctx.noPermission') : row.known === false ? '…'
-            : (row.quality === 'partial' ? '≥ ' : row.quality === 'estimated' ? '≈ ' : '') + formatSize(row.size)}</b>
+          <b>{folderSize(row)}</b>
           <span>{value == null ? '—' : value.toFixed(1) + '%'}</span>
           <Icon name="chevronRight" size={14} />
         </button>
@@ -90,7 +100,9 @@
   section { max-width: 990px; margin: auto; }
   .sheet { padding: 8px 22px 18px; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 19px; box-shadow: 0 7px 20px -14px var(--color-shadow); }
   .metrics { display: flex; align-items: center; justify-content: space-between; padding: 8px 10% 28px 5%; color: var(--color-muted); }
-  .numbers { min-width: 0; max-width: 62%; }
+  .numbers { min-width: 0; width: 62%; }
+  /* Reserve the detail line even when there is no volume total or gauge. */
+  .detail { min-height: 1lh; }
   strong { font-size: clamp(32px, 7vh, 64px); letter-spacing: -.04em; color: var(--color-fg); }
   p { margin-block: 6px; font-size: 13px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
   .warning { color: var(--color-warn); }

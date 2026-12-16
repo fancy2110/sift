@@ -36,6 +36,15 @@ function fixture(language, known) {
       listing.entries = ['Users','Applications','a','b'].filter(n => n !== 'a' || test.edit < 2)
         .map((n,i) => ({path:args.path+'/'+n, name:n, isDir:/^[A-Z]/.test(n), known:true, sizeVerified:true,
           quality:'exact', size:[214,68,1,1][i]*GB, modifiedMs:test.edit, inode:n}));
+      if (args.path === root) {
+        for (const [name, size, quality] of [
+          ['Apps', 67, 'partial'], ['Media', 50, 'estimated'],
+          ['Locked', 30, 'rejected'], ['Pending', 20, 'exact']
+        ]) {
+          listing.entries.push({path:root+'/'+name, name, isDir:true, known:true,
+            sizeVerified:name !== 'Pending', quality, size:size*GB, inode:name});
+        }
+      }
       return listing;
     }
     return invoke(name,args);
@@ -76,6 +85,54 @@ function fixture(language, known) {
     assert.deepEqual(overflow,[],label+' overflow '+overflow);
     if (out) await page.screenshot({path:path.join(out,label+'.png')});
     console.log(label,'OK');
+  }
+  async function checkFolderLayout(page, known) {
+    const rows = page.locator('.folder');
+    await rows.last().waitFor();
+    await page.mouse.move(5, 5);
+    const layout = () => page.evaluate(() => {
+      const rect = el => {
+        const {top, height} = el.getBoundingClientRect();
+        return [top, height];
+      };
+      return {
+        metrics: rect(document.querySelector('.metrics')),
+        sheet: rect(document.querySelector('.sheet')),
+        rows: [...document.querySelectorAll('.folder')].map(rect)
+      };
+    });
+    const before = await layout();
+    assert.equal(before.rows.length, 6);
+    const check = async (row, state, expected) => {
+      // Allow a stationary pointer to be hit-tested again after layout.
+      await page.evaluate(() => new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const label = state + ' ' + await row.getAttribute('title');
+      assert.deepEqual(await layout(), before, label);
+      assert(await row.evaluate((el, state) => el.matches(state), state), label);
+      assert.equal(await page.locator('.gauge').count(), known ? 1 : 0);
+      if (known) assert.equal(await page.locator('.gauge b').innerText(), expected);
+      if (expected === '—') {
+        assert.equal(await page.locator('.gauge [pathLength]').count(), 0);
+        assert.equal(await row.locator('.track').count(), 0);
+        assert.doesNotMatch(await page.locator('.numbers').innerText(), /%/);
+      }
+    };
+    for (let i = 2; i < before.rows.length; i++) {
+      const row = rows.nth(i);
+      const box = await row.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await check(row, ':hover', '—');
+      if (i === 2) await shot(page, known ? 'folders-partial' : 'folders-no-total');
+      await page.mouse.move(5, 5);
+      assert.deepEqual(await layout(), before);
+    }
+    await page.locator('.choices button').last().focus();
+    for (let i = 0; i < before.rows.length; i++) {
+      await page.keyboard.press('Tab');
+      await check(rows.nth(i), ':focus-visible', known && i < 2 ? ['41.8%', '13.3%'][i] : '—');
+    }
+    console.log('stable folder hover and focus', {known, ...before});
   }
   const rotation = page => page.evaluate(() => ['.rotor','.ticks'].map(s =>
     parseFloat(document.querySelector(s).getAttribute('transform')?.slice(7) || '0')));
@@ -163,6 +220,7 @@ function fixture(language, known) {
     await page.keyboard.press('Escape');
     assert.equal(await act(()=>test.starts.length),2);
     await click('.hub-card:first-child');
+    await checkFolderLayout(page, true);
     const first=el('.folder').first();
     await first.hover();
     assert.equal(await read('.gauge b'),'41.8%');
@@ -257,6 +315,7 @@ function fixture(language, known) {
 
     const missing=await setup('zh',false);
     await missing.locator('.hub-card').first().click();
+    await checkFolderLayout(missing, false);
     await missing.locator('.folder').first().hover();
     assert.equal(await missing.locator('.track,.gauge').count(),0);
     await missing.close();
