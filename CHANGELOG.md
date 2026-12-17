@@ -107,6 +107,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the `release-check` workflow (`release-readiness` job on PRs to `main`) and `preflight`/`verify` jobs to `release.yml`, which validate tag/version/CHANGELOG/release notes before the platform builds and verify the draft assets and checksums after the build matrix, without changing artifact names or the manual draft-publish flow.
 - Documented release/status checks, exit codes and pre/post-release verification in `docs/release/verification.md`, `docs/release/packaging.md`, `docs/release/preparation.md` and `README.md`, and ignored Python bytecode from the script tests.
 
+## [0.7.0] - 2026-12-17
+
+### Added
+
+- The home screen now uses a full-circle scan switch: the volume name is shown statically with the full path available via tooltip and accessible label, and the whole disc and outer arc form one native button supporting mouse, Space and Enter. The idle switch shows a power icon; starting a scan accelerates the outer arc and counter-rotates the inner ticks, draws progress from the top (capped at 99% until completion), and shows percentage, total capacity and elapsed time inside the disc while analysis time is excluded. Stopping locks the button and freezes the numbers until the matching-epoch terminal event, cancellation restores timing, and reduced-motion mode keeps the numbers, progress line and focus.
+- Added the disk folder usage view: the dashboard card shows the used ratio, the folder list shows each directory's share of the volume capacity with hover and keyboard-focus linkage, and clicking a row drills down. Suggestion selection and expansion are independent, path navigation returns to the original row, and the footer total uses the deduplicated list.
+- Analysis invalidation now shows a dismissible notice that can rescan, auto-dismisses 4.5 s after hover or focus leaves, and does not change selections or cleanup permission; unverified receipts keep an independent notice and lock retry until rescan.
+- Cleanup review defaults every batch to trash; permanent deletion requires enabling the setting and opting in per batch, and changing method, removing an item or invalidation resets authorization. Only trash cleanup can stop remaining items. History shows the latest batch's success, failure, unattempted items and processed size for the session, and abnormal receipts are marked unverified as a batch until rescan.
+- All eight interface languages (zh, zh-TW, en, hi, id, ja, ko, ru) cover the new disk, review and notice copy with 602 keys each and matching placeholders.
+
+### Changed
+
+- Dashboard and folder shares use the whole-volume capacity as denominator: an invalid denominator hides the share graphic while keeping the summary row, and unverified directories show a placeholder instead of an exact share. Hover and keyboard focus no longer shift layout at 1280×832 or 980×640.
+- Permission details remain reachable from home, smart and denied-folder views with unread and requested counts; after permission recovery suggestions stay stale until the same scope is manually rescanned once. Rescanning asks before clearing selections, and switching volumes in browse only navigates.
+- Cleanup execution keeps the existing scan-epoch, coverage, permission, exact-coverage, settings, protected-path, analysis and preflight checks; only trash mode exposes stopping remaining items, and permanent deletion cannot be interrupted.
+
+### Fixed
+
+- Unverified folder shares keep a stable row layout and hide the exact progress arc behind a dash; a missing volume denominator hides the chart without dropping the summary row.
+- Analysis invalidation, stale selections and abnormal receipts stay read-only until a complete fresh scan and analysis succeed; permission recovery no longer leaves stale suggestions actionable.
+- Review/selection separation, Escape focus restoration, live preview refresh/replacement handling and pagination/scroll anchoring remain consistent with the new folder and review layouts.
+
+### Performance
+
+- Scan progress no longer re-sorts, copies or notifies wide directory lists on every batch: pure progress updates keep the list snapshot, the node cache uses `Map` insertion order as LRU order without linear lookups, and the folder/explorer views convert and render only the requested page from the already-sorted snapshot (300 rows initially, then load more while a wide directory is still streaming). The Rust 64 ms batching, scan protocol and stop gating are unchanged.
+- The scan ring keeps constant-speed rotation on a Web Animations timeline and only runs frame callbacks during speed ramps; reduced motion, stop freezing and focus behavior are preserved.
+- In a synthetic Tauri bridge measurement (Chrome 159, 1280×832, production bundle, 12,008 subdirectories, 40 batches every 64 ms, `442d7e1` → `168a0b7`): directory page pure progress main-thread total 2793 → 45 ms, ≥50 ms long tasks 40 → 0, max frame gap 133 → 17 ms; directory page progress+sizes 5276 → 270 ms, long tasks 75 → 0, max gap 150 → 17 ms; explorer pure progress 766 → 41 ms; home pure progress 123 → 49 ms. During continuous updates: opening the directory page 2204 → 181 ms, scrolling 237 → 69 ms, returning 887 → 80 ms, keyboard stop 31 → 31 ms, and delivery of 40 size batches 5191 → 2564 ms. These numbers exclude native WebView, IPC serialization and disk I/O.
+
 ## [Unreleased]
 
 ## [0.6.1] - 2026-11-26
