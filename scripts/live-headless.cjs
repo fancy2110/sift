@@ -8,7 +8,7 @@ const methods=["acceptVersion","currentNode","parentNodeOf","MAX_CACHED_TREE_NOD
  "evictCache","rememberChildren","rebuildCurrentEntries","applyRevision","observeScope","loadChildren","refreshCurrentFiles"];
 const body=`class AppStore{
   seenPaths=new Map();observedRevision=0;scanEpoch=1;generation=1;storeRevision=0;revision=0;filesSeq=0;childSeq=0;drillRevision=0;sizeRevision=0;
-  childIds=new Map();nodeByPath=new Map();cacheOrder=[];settledChildren=new Set();currentFiles=[];
+  childIds=new Map();nodeByPath=new Map();settledChildren=new Set();currentFiles=[];
   findings=[{size:100}];selectedIds=new Set(["old"]);
   ${methods.map(m=>klass.members.find(x=>x.name?.text===m).getText(source)).join("\n")}
 }

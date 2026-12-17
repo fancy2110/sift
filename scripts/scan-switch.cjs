@@ -134,8 +134,10 @@ function fixture(language, known) {
     }
     console.log('stable folder hover and focus', {known, ...before});
   }
-  const rotation = page => page.evaluate(() => ['.rotor','.ticks'].map(s =>
-    parseFloat(document.querySelector(s).getAttribute('transform')?.slice(7) || '0')));
+  const rotation = page => page.evaluate(() => ['.rotor','.ticks'].map(s => {
+    const matrix = new DOMMatrix(getComputedStyle(document.querySelector(s)).transform);
+    return Math.atan2(matrix.b, matrix.a) * 180 / Math.PI;
+  }));
   const speed = async page => {
     const a = await rotation(page), start = Date.now();
     await page.waitForTimeout(500);

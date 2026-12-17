@@ -7,10 +7,10 @@ const file = ts.createSourceFile('store.ts', read('store.svelte.ts'), ts.ScriptT
 const klass = file.statements.find(n => n.name?.text === 'AppStore');
 const methods = ['currentNode', 'parentNodeOf', 'MAX_CACHED_TREE_NODES', 'cacheNode', 'touch',
   'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries',
-  'handleBatch', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'isProtected'];
+  'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'isProtected'];
 const src = `class Store {
   progress={}; skippedPaths=[]; permissionRequests=[]; protectedPaths=[]; scopePath='/Synthetic/Large';
-  nodeByPath=new Map();cacheOrder=[];childIds=new Map();settledChildren=new Set();
+  nodeByPath=new Map();childIds=new Map();settledChildren=new Set();
   scanEpoch=1;currentFiles=[];scanStopWaiters=new Map();generation=1;childSeq=0;
   volumes=[{id:'new',mountPoint:'/'}];refreshCurrentFiles(){} watchCurrentDir(){}
   resetScanState(){this.scanPhase='scanning'}
@@ -57,12 +57,26 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
     const store=new Store(), all=rows(n);
     for(let i=0;i<all.length;i+=2000)store.handleBatch(batch(all.slice(i,i+2000)));
     assert.equal(store.listEntries.length,n);
+    const snapshot = store.listEntries;
+    store.scanPhase='scanning';
+    store.handleBatch({...batch([]),progress:{files:123,dirs:45}});
+    assert.equal(store.scannedFiles,123);
+    assert.equal(store.listEntries,snapshot);
     store.handleBatch(batch([],all.slice(1).map((r,i)=>({...r,size:i}))));
+    assert.equal(snapshot[0].size,1);
     assert.equal(store.listEntries.length,n);
     assert.equal(store.listEntries[0].size,n-1);
     assert.equal(store.listEntries.at(-1).size,0);
     console.log(n,'children OK');
   }
+  const lru = new Store();
+  lru.handleBatch(batch(rows(0)));
+  const dirs = rows(256).slice(1);
+  for (const dir of dirs) lru.cacheNode(dir);
+  lru.cacheNode(dirs[0]);
+  lru.evictCache();
+  assert.equal(lru.nodeByPath.size,256);
+  assert(lru.nodeByPath.has('/') && lru.nodeByPath.has('/1') && !lru.nodeByPath.has('/2'));
   // Exercise the execution guard independently of disabled UI / cleared IDs.
   const stale = new Store();
   Object.assign(stale,{scanPhase:'completed',analysisPhase:'ready',cleanupMethod:'delete',
