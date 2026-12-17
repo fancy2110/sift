@@ -9,8 +9,11 @@
   let { children, drill }: { children: Snippet; drill: (path: string, trigger: HTMLElement) => void } = $props();
   const volume = $derived(store.scanVolume);
   const used = $derived(store.usedPercent);
-  const folders = $derived(store.explorerPath === volume?.mountPoint
-    ? store.explorerRows.filter(row => row.isDir).sort((a,b) => b.size - a.size) : []);
+  let visibleCount = $state(300);
+  const atRoot = $derived(store.explorerPath === volume?.mountPoint);
+  const folders = $derived(!atRoot ? [] : store.streamedDirs
+    ? store.streamedRows(visibleCount)
+    : store.explorerRight.filter(row => row.isDir).sort((a,b) => b.size - a.size));
   let hover = $state('');
   let focus = $state('');
   const current = $derived(store.showFolders ? folders.find(row => row.path === (hover || focus)) : undefined);
@@ -89,7 +92,13 @@
         <p role="status">{store.explorerReadError || (store.explorerQuality === 'rejected' ? t('ctx.noPermission')
           : store.explorerReading ? t('explorer.loading') : t('list.folderEmpty'))}</p>
       {/each}
-      {#if store.explorerCursor}<button class="btn btn-quiet" onclick={() => store.moreExplorer()}>{t('routines.more')}</button>{/if}
+      {#if atRoot && store.streamedDirs && store.streamedDirs.length > visibleCount}
+        <button class="btn btn-quiet" onclick={() => visibleCount += 300}>
+          {t('explorer.showMore', [String(store.streamedDirs.length - visibleCount)])}
+        </button>
+      {:else if store.explorerCursor}
+        <button class="btn btn-quiet" onclick={() => store.moreExplorer()}>{t('routines.more')}</button>
+      {/if}
     {:else}
       {@render children()}
     {/if}

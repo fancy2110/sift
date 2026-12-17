@@ -43,7 +43,7 @@
 
   async function showMore() {
     const path = store.explorerPath;
-    if (visibleCount >= sortedEntries.length) await store.moreExplorer();
+    if (visibleCount >= rowCount) await store.moreExplorer();
     if (path !== store.explorerPath) return;
     visibleCount += 300;
     rememberPosition();
@@ -144,11 +144,13 @@
   });
   const denied = $derived(store.explorerQuality === 'rejected');
   const sortedEntries = $derived(
-    [...store.explorerRows].sort(
+    [...store.explorerRight].sort(
       (a, b) => b.size - a.size || Number(b.isDir) - Number(a.isDir)
     )
   );
-  const visibleEntries = $derived(sortedEntries.slice(0, visibleCount));
+  const rowCount = $derived(store.streamedDirs?.length ?? sortedEntries.length);
+  const visibleEntries = $derived(store.streamedDirs
+    ? store.streamedRows(visibleCount) : sortedEntries.slice(0, visibleCount));
   function quantity(size:number|null,quality?:string){
     if(quality==='rejected')return t('ctx.noPermission');
     if(size===null)return '…';
@@ -396,14 +398,14 @@
         {:else}
           <p class="fx-hint">{store.explorerReading ? t('explorer.loading') : t('list.folderEmpty')}</p>
         {/each}
-        {#if sortedEntries.length > visibleCount || store.explorerCursor}
+        {#if rowCount > visibleCount || store.explorerCursor}
           <button
             type="button"
             class="fx-more"
             onclick={showMore}
           >
             {t('explorer.showMore', [
-              String(Math.max(0, Math.max(sortedEntries.length, store.explorerCount) - visibleCount))
+              String(Math.max(0, Math.max(rowCount, store.explorerCount) - visibleCount))
             ])}
           </button>
         {/if}

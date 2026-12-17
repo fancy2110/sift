@@ -161,11 +161,10 @@ class AppStore {
    * front end no longer keeps a separate path→id index. The node itself keeps
    * its id for findings / permission-request bookkeeping.
    */
+  // Map iteration order doubles as LRU order, oldest first.
   nodeByPath = new Map<string, Node>();
   /** Directory id -> paths of its directory children (plain index). */
   childIds = new Map<string, string[]>();
-  /** LRU recency of the bounded cache (most-recently-used last). */
-  private cacheOrder: string[] = [];
   /** Paths whose child listing the scan index has confirmed (a
    * `scan_children` reply with `pending = false`, or the folder's own
    * discovery batch). Only these may render without a fresh IPC round trip. */
@@ -178,7 +177,7 @@ class AppStore {
   /** File entries of the open folder (fetched live; merged into listEntries). */
   currentFiles: Node[] = [];
   /** Reactive slice: entries of the open folder, folders first then size. */
-  listEntries = $state<Node[]>([]);
+  listEntries = $state.raw<Node[]>([]);
 
   // ---- scan-independent explorer ----
   /** Directory currently opened (breadcrumb + left list). */
@@ -206,11 +205,17 @@ class AppStore {
       && !this.explorerRight.length && !this.explorerReadError && this.explorerQuality !== 'rejected');
   }
 
-  get explorerRows(): DirEntry[] {
+  // Scan snapshots are already sorted. Convert only the requested page,
+  // even if a wide folder is discovered before the paged listing arrives.
+  streamedDirs = $derived.by(() => {
     if (!this.scanning || this.explorerRight.length || this.currentNodePath !== this.explorerPath) {
-      return this.explorerRight;
+      return null;
     }
-    return this.listEntries.filter(node => node.isDir).map(node => ({
+    return this.listEntries.filter(node => node.isDir);
+  });
+
+  streamedRows(limit: number): DirEntry[] {
+    return (this.streamedDirs ?? []).slice(0, limit).map(node => ({
       path: node.path, name: nameOf(node.path), isDir: true,
       size: node.size, known: !node.pending, sizeVerified: !node.pending,
       quality: node.status === 'denied' || node.status === 'awaiting' ? 'rejected' : node.quality
@@ -549,20 +554,18 @@ class AppStore {
       existing.pending = node.pending;
       existing.status = node.status;
       existing.quality = node.quality;
-      this.touch(node.path);
+      this.touch(existing);
       return existing;
     }
     this.nodeByPath.set(node.path, node);
-    this.touch(node.path);
     // Evict only once the batch has registered every visible child.
     return node;
   }
 
   /** Mark a path as most-recently-used. */
-  private touch(path: string) {
-    const index = this.cacheOrder.indexOf(path);
-    if (index >= 0) this.cacheOrder.splice(index, 1);
-    this.cacheOrder.push(path);
+  private touch(node: Node) {
+    this.nodeByPath.delete(node.path);
+    this.nodeByPath.set(node.path, node);
   }
 
   /** Drop a path (and its child index) from the bounded cache. */
@@ -571,8 +574,6 @@ class AppStore {
     if (node) this.childIds.delete(node.id);
     this.nodeByPath.delete(path);
     this.settledChildren.delete(path);
-    const index = this.cacheOrder.indexOf(path);
-    if (index >= 0) this.cacheOrder.splice(index, 1);
   }
 
   /** Evict least-recently-used entries until the cache fits its cap. The
@@ -588,14 +589,10 @@ class AppStore {
       pinned.add(node.path);
       node = this.parentNodeOf(node);
     }
-    this.cacheOrder = this.cacheOrder.filter(path => {
-      if (pinned.has(path) || this.nodeByPath.size <= AppStore.MAX_CACHED_TREE_NODES) return true;
-      const victim = this.nodeByPath.get(path);
-      if (victim) this.childIds.delete(victim.id);
-      this.nodeByPath.delete(path);
-      this.settledChildren.delete(path);
-      return false;
-    });
+    for (const path of this.nodeByPath.keys()) {
+      if (this.nodeByPath.size <= AppStore.MAX_CACHED_TREE_NODES) break;
+      if (!pinned.has(path)) this.dropNode(path);
+    }
   }
 
   /**
@@ -625,8 +622,7 @@ class AppStore {
 
   /**
    * Rebuild the reactive slice for the open folder from the plain records and
-   * the live-fetched files. Runs after each batch, so per-folder work is
-   * bounded by the open folder's entry count instead of tree size.
+   * the live-fetched files. Publish immutable snapshots only for tree updates.
    */
   private rebuildCurrentEntries() {
     const cur = this.currentNode;
@@ -1062,7 +1058,6 @@ class AppStore {
     resetListings();
     this.nodeByPath = new Map();
     this.childIds = new Map();
-    this.cacheOrder = [];
     this.settledChildren = new Set();
     this.findings = [];
     this.rootId = null;
@@ -1486,7 +1481,7 @@ class AppStore {
         cached.quality = incoming.quality;
         cached.pending = incoming.pending;
         cached.status = incoming.status;
-        this.touch(incoming.path);
+        this.touch(cached);
       } else if (this.currentNode && incoming.parentId === this.currentNode.id) {
         this.cacheNode({
           id: incoming.id,
@@ -1512,7 +1507,8 @@ class AppStore {
     }
 
     if (visiblePaths && this.currentNode) this.childIds.set(this.currentNode.id, [...visiblePaths]);
-    this.evictCache();
+    if (batch.discovered.length) this.evictCache();
+    let sizedCached = false;
     for (const sized of batch.sized) {
       // SizedInfo.path lets the pump update a node by path; a missing path
       // (pre-#182 backend, or a directory the pump no longer knows) cannot be
@@ -1520,6 +1516,7 @@ class AppStore {
       if (!sized.path) continue;
       const node = this.nodeByPath.get(sized.path);
       if (node) {
+        sizedCached = true;
         // `null` size marks a status-only update; keep the last known size.
         if (sized.size !== null) node.size = sized.size;
         node.pending = sized.pending;
@@ -1539,7 +1536,9 @@ class AppStore {
     }
 
     if (batch.progress && this.scanPhase !== 'cancelling' && (this.scanning || this.restricted)) this.setProgress(batch.progress);
-    this.rebuildCurrentEntries();
+    // Progress and permission updates must not invalidate every directory
+    // row. A generation can deliver many of these between tree changes.
+    if (batch.discovered.length || sizedCached) this.rebuildCurrentEntries();
   }
 
   private setProgress(progress: ProgressInfo) {
