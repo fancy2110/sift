@@ -136,9 +136,7 @@ if (require.main === module) (async () => {
     };
     const start = async (mode = '') => {
       await page.evaluate(m => test.mode = m, mode);
-      const rescan = page.getByRole('button', { name: '重新扫描', exact: true });
-      if (await rescan.count()) await rescan.click();
-      else await click('.hub-cta');
+      await click('.orbit');
     };
     async function checkStaleRescan(root, label, mode) {
       await page.bringToFront();
@@ -197,8 +195,8 @@ if (require.main === module) (async () => {
       await shot(label + '-rescan', 'allow');
     }
 
-    await page.locator('.hub-scope').filter({hasText: '/Synthetic/Small'}).waitFor();
-    await status('尚未扫描', 'idle');
+    await page.locator('.hub-scope[title="/Synthetic/Small"]').waitFor();
+    await status('点击启动', 'idle');
     await start('slowStart');
     await click('.hub-cta');
     await status('正在停止', 'cancelling');
@@ -220,7 +218,10 @@ if (require.main === module) (async () => {
     assert.match(await page.locator('.hub-stats').innerText(), /49,688/);
     await act(() => test.finish());
     await status('正在分析', 'analyzing');
-    assert.equal(await page.locator('.hub-cta').innerText(), '浏览');
+    assert.equal(await page.locator('.hub-card:nth-child(3) strong').innerText(), '浏览');
+    const scanDuration = await page.locator('time').innerText();
+    await page.waitForTimeout(1150);
+    assert.equal(await page.locator('time').innerText(), scanDuration);
     await act(() => test.resolve({ findings: [] }));
     await status('暂无整理建议');
     await start('findings');
@@ -249,7 +250,7 @@ if (require.main === module) (async () => {
     await start();
     await act(() => test.finish({ progress: { ...test.progress, denied: 1 } }));
     await status('部分结果');
-    await click('.hub-cta');
+    await click('.drawer-tab');
     await page.locator('.drawer .ro-foot').first().waitFor();
     await page.keyboard.press('Escape');
     await click('.hub-card:nth-child(2)');
@@ -261,7 +262,7 @@ if (require.main === module) (async () => {
     });
     await page.locator('.drawer-tab').waitFor();
     await status('部分结果', 'denied-home');
-    await click('.hub-cta.secondary');
+    await click('.hub-card:nth-child(3)');
     const meta = page.locator('.fx-folder-meta');
     await meta.filter({ hasText: '6 项' }).waitFor();
     await shot('mixed');
@@ -286,6 +287,9 @@ if (require.main === module) (async () => {
     await meta.filter({ hasText: '80 项' }).waitFor();
     assert.equal(await act(() => test.starts.length), beforeSwitch);
     await click('.scan-volume');
+    await page.locator('#scan-question').filter({hasText:'/Synthetic/Large'}).waitFor();
+    assert.equal(await act(() => test.starts.length), beforeSwitch);
+    await click('dialog[open] .btn-primary');
     await page.waitForFunction(n => test.starts.length === n + 1, beforeSwitch);
     await act(() => test.batch({ progress: { ...test.progress, percent: 10.992739702103242 } }));
     await meta.filter({ hasText: '正在读取' }).waitFor();
@@ -332,7 +336,7 @@ if (require.main === module) (async () => {
     assert.equal(await list.evaluate(el => el.scrollTop), 0);
     await shot('deleted');
     await click('.sp-back');
-    await page.locator('.hub-scope').filter({ hasText: '/Synthetic/Large' }).waitFor();
+    await page.locator('.hub-scope[title="/Synthetic/Large"]').waitFor();
     await shot('actual-scope');
     await start();
     await act(() => test.batch({ progress: { ...test.progress, percent: 99.91 } }));

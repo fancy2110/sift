@@ -1,3 +1,51 @@
+# Sift #186 · 整圆扫描开关
+
+在 `fancy2110/ui-redesign-impl` 上基于 0.6.6 的 `64e6efde` 实现。对照同仓库只读工作树 `../ui-redesign/redesign/` 的 PROPOSAL、prototype、视频抽帧和图录。未修改后端接口、版本号、依赖、发布脚本、工作流或其他工作树。未推送、开 PR、合并或发布。
+
+## 实现与取舍
+
+| 文件 | 行为 |
+|---|---|
+| `src/views/HomeView.svelte`、`src/lib/components/ScanSwitch.svelte`、`src/lib/startup.ts` | 首页固定卷名，路径放在 title 与辅助名称里。原生按钮覆盖整个圆面及弧，空闲静止，按下 80 ms 缩到 96.3%，回弹 450 ms，外弧形变 1.4%。同一 SVG 按状态从当前角度加减速，680 ms 到 185°/秒，内圈反向 22%。顶部起算的紫线使用事件百分比，完成前最多 99%。停止时 760 ms 内熄灯、停内圈、外弧降至 12°/秒。减弱动态时保留焦点和数据。移除旧首页入场标志。 |
+| `src/lib/store.svelte.ts`、`src/App.svelte` | 记录扫描开始与冻结时刻，切页不丢计时，分析不计入。停止请求锁定按钮、冻结计数。只有同代终态事件或订阅快照可恢复电源符号，拒绝取消则恢复计时。真实完成与取消竞态以终态为准。切卷浏览只导航，显式换卷扫描即使空闲也先确认，运行中沿用取消并等待旧代退出。 |
+| `src/lib/components/ChangeNotice.svelte`、`PermissionDrawer.svelte` | 分析失效时显示可关闭、可重扫的通知。悬停或键盘焦点保留，离开后 4.5 秒自动收起。通知不更改选择或执行许可。首页右缘保留未读详情，跳过后可查路径，权限恢复需手动重扫。待核实回执使用独立提示，避免误报文件变化。 |
+| `src/views/SubPageView.svelte`、`DashboardView.svelte`、`src/lib/components/DiskOverview.svelte` | 首页仪表盘进入目录占用，保留“磁盘健康与总览”通往既有环境和维护功能。仪表盘卡显示已用比例。目录按整卷容量计算份额，悬停或聚焦联动，分母无效隐藏图形，未核实的目录不显示精确占比。点行下钻。建议勾选与展开独立，路径跳转后可返回原行，底栏合计使用去重清单。历史显示本次会话最近批次的成功、失败和未处理，展示处理体积。 |
+| `src/lib/components/ExplorerColumns.svelte`、`CleanupReview.svelte` | 26 px 箭头段与当前目录配色、键盘焦点、路径导航语义。沿用原分页、滚动锚定、预览身份检查、Live 重读与 Esc 还焦。每批默认回收站，允许永久删除时还需选择方式再单独勾选，换方式、移出及失效重置授权。仅回收站能停止后续项。异常回执逐条标待核实，重扫前锁定。沿用 `review.ts`、扫描代、覆盖、许可、回执校验与 Rust 预检。 |
+| `src/app.css`、`src/lib/components/Icon.svelte`、`src/lib/locales/{zh,zh-TW,en,ja,ko,hi,id,ru}.json` | 浅深语义色、焦点、危险按钮、20/14 px 卡片间距和排版，复用 Lucide 与内联 SVG。八语文案与参数检查一致。 |
+| `scripts/{scan-switch,scan-feedback,scan-restore,cleanup-review}.cjs` | 新增整圆开关夹具，调整已有回归对新交互的定位和断言。根目录 `REPORT.md`、`STATE.md` 记录本次结果。 |
+
+## 验证
+
+证据在本工作树 [target/ui-186/logs/](target/ui-186/logs/) 和 [target/ui-186/screens/](target/ui-186/screens/)，保留本地构建产物，不进 Git。临时原始输出在 `/tmp/sift186/`。Chrome 仅加载本地 dist，拦截全部请求并注入合成 Tauri 桥。
+
+| 命令 | 最终结果 |
+|---|---|
+| `pnpm check` | 0 errors，0 warnings。8 个字典各 602 键，含参数一致性。 |
+| `pnpm build` | Vite 6.4.3 通过。主 JS 553.50 kB，gzip 135.65 kB，有超过 500 kB 的分块提示。 |
+| `node scripts/scan-regression.cjs` | 通过。255 到 4501 个子目录、过期代、权限、去重、清单变更、异常回执和迟到测量。 |
+| `node scripts/scan-switch.cjs "$SIFT_SHOTS"` | 通过。实测峰值 1.01185，扫描外弧 184°/秒、内圈 −40°/秒，关停 12°/秒和 0°/秒。覆盖圆边和圆心、键盘、冻结等待、重启、小时进位、减弱动态、通知保留/超时/关闭/重扫、目录焦点和分母缺失、建议回跳、重写和移走、版本匹配及控件溢出。 |
+| `node scripts/scan-feedback.cjs "$SIFT_SHOTS"` | 通过。慢启动时取消、快速完成、失败恢复、分析冻结、权限、两卷手动重扫、601 项分页及返回。 |
+| `node scripts/scan-restore.cjs "$SIFT_SHOTS"` | 通过。冷启动核实、旧事件、权限逐步恢复、18 层路径、宽窄切换、横向滚动及返回。 |
+| `node scripts/cleanup-review.cjs` | 13 场景通过。预选、逐批授权与重置、回收站停止、永久不可中断、回执混合/异常、只读、切卷、同名替换、跳过权限、键盘与俄语深色小窗。 |
+| `cargo test --workspace --locked` | 486 通过，0 失败，12 个上游标记 ignored。另显式运行以下两项。 |
+| `cargo test -p sift --locked stop_then_rescan_large_fixture -- --ignored --nocapture` | 1 通过。临时目录第一代在 86,000 个文件时取消，第二代完成 120,080 文件、12,009 目录，denied 与 awaiting 均为 0。 |
+| `cargo test -p sift --locked deep_change_latency -- --ignored --nocapture \| node scripts/live-headless.cjs` | 真实 watcher 临时目录测试 1 通过。4 层各 24 帧，p50/p95/最大延迟为 166/171/173 ms。 |
+| `git diff --check` | 通过。 |
+
+复跑前执行 `pnpm build`，并设置 `export NODE_PATH=/tmp/sift-feedback.GfRasq/node_modules SIFT_SHOTS=target/ui-186/screens`。需要已安装 Chrome 和独立 playwright-core。复核脚本单独设置 `SIFT_SHOTS=target/ui-186/screens/review` 可避免同名 mixed 截图覆盖。管道测试启用 `set -o pipefail`，本次用 tee 另存 frames.log。
+
+过程中曾有两处浏览器断言失败。权限入口异步加载时立即计数得到 0，已改为等待可见并另验证跳过路径与还焦。通知样式曾与子页共用 subpage 类，导致精确定位命中两个元素，已将通知定位类改名。随后五组脚本全部重跑通过。
+
+## 截图与边界
+
+- 1280×832 的 [空闲](target/ui-186/screens/switch-idle.png)、[扫描](target/ui-186/screens/switch-active.png)、[深色扫描](target/ui-186/screens/switch-dark-active.png)、[等待应答](target/ui-186/screens/switch-stopping.png)、[停止](target/ui-186/screens/switch-stopped.png)、[完成](target/ui-186/screens/switch-ready.png)、[失效](target/ui-186/screens/switch-changed.png)、[权限与失效](target/ui-186/screens/two-recovered-1.png)、[目录](target/ui-186/screens/folders-focus.png)、[建议](target/ui-186/screens/smart-expanded.png)、[重读预览](target/ui-186/screens/preview-rewrite.png)。
+- 980×640 的 [英文浅色](target/ui-186/screens/english-light-ready.png)、[英文建议](target/ui-186/screens/english-light-expanded.png)、[英文深色](target/ui-186/screens/english-dark-scan.png)、[深路径](target/ui-186/screens/deep-980-2.png)、[授权](target/ui-186/screens/authorized.png)、[混合回执](target/ui-186/screens/mixed-receipt.png)、[待核实](target/ui-186/screens/lost-receipt.png)。已目检主要画面，修正了主题切换时按钮短时低对比和通知遮挡工具栏问题。
+- 用时从当前前端收到启动时计起。跨进程恢复已有任务时，现有订阅没有完整历史用时，无法反推出启动前耗时。保留系统主题和已有设置页，未引入样稿演示切换器。引擎未确认停止时持续锁定。原生 Tauri 窗口、真实系统权限及回收站、永久删除、并发修改、读屏、全语言逐屏排版和跨平台手感均待真机验收。未执行需要真实回收站、在线 AI 等其余 10 项 ignored 测试。
+
+---
+
+以下为既有记录。
+
 # Sift #173 · 手动清理复核与扫描反馈
 
 本地分支 `fancy2110/ui-interaction-improve` 从已有工作树基线 `2b07420`（本地记录的 origin/main）开始。采用 #163 的五项决定，保留圆环、卡片和列表。未修改其他工作区、发布流程或远程仓库。

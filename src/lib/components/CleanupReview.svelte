@@ -10,6 +10,7 @@
   let trigger: HTMLElement;
   let plan = $state.raw<Review | null>(null);
   let permanent = $state(false);
+  let authorized = $state(false);
   let result = $state(false);
   let invalid = $state(false);
   const receipt = $derived(result ? store.receipt : null);
@@ -20,6 +21,7 @@
 
   export async function open(from: HTMLElement, showResult = false) {
     trigger = from;
+    authorized = false;
     result = showResult;
     plan = showResult ? store.receipt?.review ?? null : store.review();
     if (!plan) return;
@@ -32,6 +34,7 @@
 
   $effect(() => {
     if (plan && !result && store.receipt?.review !== plan && !store.cleaning && !valid) {
+      authorized = false;
       permanent = false;
       invalid = true;
     }
@@ -39,6 +42,7 @@
 
   function remove(id: string) {
     store.toggleSelected(id);
+    authorized = false;
     permanent = false;
     plan = store.review();
     if (!plan) dialog.close();
@@ -46,7 +50,7 @@
   }
 
   async function submit() {
-    if (!plan || !valid) return;
+    if (!plan || !valid || (permanent && !authorized)) return;
     heading?.focus();
     await store.clean(plan, permanent);
     result = store.receipt?.review === plan;
@@ -71,7 +75,7 @@
       </h2>
       <p>{t('home.scan.scope', [plan.root])}</p>
       {#if receipt?.unknown}
-        <p role="alert">{t('batch.unknown')} · {receipt.unknown}</p>
+        <p role="alert">{t('batch.unknown')}</p>
       {:else if receipt}
         <strong role="status">{t('batch.counts', [success, receipt.results.length - success - skipped, skipped])}</strong>
         <p>{method} · {t('batch.processed', [formatSize(receipt.bytes)])}</p>
@@ -85,11 +89,13 @@
           {@const outcome = outcomes.get(item.path)}
           <li>
             <div>
-              <b>{item.source === 'user' ? t('batch.manual') : item.safety === 'review' ? t('sub.reviewBadge') : t('dash.comp.safe')}</b>
+              <b>{item.source === 'user' ? t('batch.manual') : item.safety === 'review' || !recyclable(item) ? t('sub.reviewBadge') : t('dash.comp.safe')}</b>
               · {formatSize(item.size)} {item.isDir ? '· ' + t('batch.recursive') : ''}
               <p dir="auto">{item.path}</p>
               {#if outcome}
-                <strong>{outcome.ok ? '✓ ' + method : tr(outcome.error || (outcome.cancelled ? 'err.cleanupCancelled' : 'err.deleteNotConfirmed'))}</strong>
+                <strong class:danger={!outcome.ok && !outcome.cancelled}>{outcome.ok ? '✓ ' + method : tr(outcome.error || (outcome.cancelled ? 'err.cleanupCancelled' : 'err.deleteNotConfirmed'))}</strong>
+              {:else if receipt?.unknown}
+                <strong class="danger">{t('disk.unknown')}</strong>
               {/if}
             </div>
             {#if !receipt && !store.cleaning}
@@ -99,8 +105,16 @@
           </li>
         {/each}
       </ul>
-      {#if !receipt && plan.setting === 'delete'}
-        <label class="danger"><input type="checkbox" disabled={!valid} bind:checked={permanent} /> {t('batch.authorize')}</label>
+      {#if !receipt && !store.cleaning && plan.setting === 'delete'}
+        <fieldset disabled={!valid}>
+          <label><input type="radio" name="method" checked={!permanent}
+            onchange={() => { permanent = false; authorized = false; }} /> {t('batch.trash')}</label>
+          <label class="danger"><input type="radio" name="method" checked={permanent}
+            onchange={() => { permanent = true; authorized = false; }} /> {t('settings.cleanupMethodDelete')}</label>
+        </fieldset>
+        {#if permanent}
+          <label class="danger"><input type="checkbox" disabled={!valid} bind:checked={authorized} /> {t('batch.authorize')}</label>
+        {/if}
       {/if}
       {#if !receipt && !permanent && plan.items.some(item => !recyclable(item))}
         <p role="alert">{t('batch.noTrash')}</p>
@@ -116,7 +130,7 @@
           <button class="btn btn-quiet" onclick={() => dialog.close()}>{receipt ? t('common.close') : t('common.cancel')}</button>
           {#if !receipt}
             <button class="btn execute" class:btn-danger={permanent} class:btn-primary={!permanent}
-              disabled={!valid || (!permanent && plan.items.some(item => !recyclable(item)))}
+              disabled={!valid || (permanent && !authorized) || (!permanent && plan.items.some(item => !recyclable(item)))}
               onclick={submit}>{method} · {count}</button>
           {/if}
         {/if}
@@ -140,6 +154,7 @@
   li { padding: 12px 0; border-top: 1px solid var(--color-border); }
   li div { min-width: 0; }
   footer { justify-content: flex-end; }
+  fieldset { display: flex; gap: 18px; flex-wrap: wrap; }
   .danger { color: var(--color-danger); }
-  [role=alert] { color: var(--color-warn); }
+  [role=alert] { padding: 10px; border-radius: 10px; color: var(--color-warn); background: var(--color-amber-bg); }
 </style>

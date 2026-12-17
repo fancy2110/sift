@@ -1,7 +1,8 @@
 <script lang="ts">
+  import DiskOverview from '../lib/components/DiskOverview.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import CleanupReview from '../lib/components/CleanupReview.svelte';
-  import { uniqueTargets } from '../lib/review';
+  import { uniqueTargets, recyclable } from '../lib/review';
   import RoutineComposer from '../lib/components/RoutineComposer.svelte';
   import TaskMoreMenu from '../lib/components/TaskMoreMenu.svelte';
   import ExplorerColumns from '../lib/components/ExplorerColumns.svelte';
@@ -10,7 +11,7 @@
   import type { Node, Routine } from '../lib/types';
   import type { CleanupRule } from '../lib/ipc';
   type SubTab = 'smart' | 'explorer' | 'history' | 'routines';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { fade, scale } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { t, tr } from '../lib/i18n.svelte';
@@ -68,6 +69,37 @@
       default:
         return item.isDir ? 'folder' : item.safety === 'safe' ? 'bolt' : 'file';
     }
+  }
+
+  let expanded = $state('');
+  let origin = $state.raw<{ trigger: HTMLElement; folder: boolean } | null>(null);
+  const receipt = $derived(store.receipt);
+  const succeeded = $derived(receipt?.results.filter(r => r.ok).length ?? 0);
+  const skipped = $derived(receipt?.results.filter(r => r.cancelled).length ?? 0);
+
+  function drill(path: string, trigger: HTMLElement) {
+    origin = { trigger, folder: store.showFolders };
+    void store.openExplorer(path);
+    store.setSubTab('explorer');
+    void tick().then(() => document.querySelector<HTMLElement>('.return-source')?.focus());
+  }
+
+  async function changeTab(tab: SubTab, restore = true) {
+    const previous = origin;
+    if (tab === 'smart') origin = null;
+    if (tab === 'smart' && store.showFolders) await store.goFolders();
+    else store.setSubTab(tab);
+    if (!restore || tab !== 'smart' || !previous) return;
+    await tick();
+    if (store.subTab !== 'smart') return;
+    const row = previous.folder
+      ? Array.from(document.querySelectorAll<HTMLElement>('.folder')).find(el =>
+          el.dataset.path === previous.trigger.dataset.path)
+      : previous.trigger;
+    if (row?.isConnected) {
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'nearest' });
+    } else document.getElementById('tab-smart')?.focus();
   }
 
   let review: CleanupReview;
@@ -174,154 +206,175 @@
 </script>
 
 <div class="subpage">
-  <header class="sp-head">
-    <button type="button" class="btn btn-quiet sp-back" onclick={() => store.goHome()} aria-label={t('common.back')}>
-      <Icon name="chevronLeft" size={16} />
-    </button>
+  <header class="sp-head" data-tauri-drag-region>
+    <div class="heading-left">
+      <button type="button" class="btn btn-quiet sp-back" onclick={() => store.goHome()} aria-label={t('common.back')}>
+        <Icon name="chevronLeft" size={16} />
+      </button>
 
-    <span class="sp-total" title={store.scopePath ?? ''}>
-      {store.scopePath ?? '—'} · {t('home.scan.' + store.scanStatus)}
-    </span>
+      {#if origin && store.subTab === 'explorer'}
+        <button class="btn btn-quiet return-source" onclick={() => changeTab('smart')}>
+          <Icon name="chevronLeft" size={14} />{origin.folder ? t('disk.folders') : t('disk.return')}
+        </button>
+      {/if}
+      {#if store.subTab !== 'explorer'}
+        <span class="sp-total" title={store.scopePath ?? ''}>
+          <Icon name="hardDrive" size={16} />{store.scanVolume?.name ?? store.scopePath ?? '—'}
+        </span>
+      {/if}
+    </div>
     {#if store.receipt}
-      <button class="btn btn-quiet" onclick={e => review.open(e.currentTarget, true)}>{t('batch.result')}</button>
+      <button class="btn btn-quiet receipt-link" onclick={e => review.open(e.currentTarget, true)}>{t('batch.result')}</button>
     {/if}
-    <button type="button" class="sp-confirm" disabled={!store.canClean || !queue.length}
-      onclick={e => review.open(e.currentTarget)}>
-      {queue.length ? t('batch.review', [queue.length]) + ' · ≈ ' + formatSize(queue.reduce((n, f) => n + f.size, 0)) : t('sub.noSelected')}
-    </button>
     <CleanupReview bind:this={review} />
+    <div class="sp-tabbar">
+      <div
+        class="segmented"
+        style="--tabs:{TABS.length}"
+        role="tablist"
+        aria-label={t('sub.tabsLabel')}
+      >
+        <span
+          class="segmented-thumb"
+          style="width: calc(100%/{TABS.length}); transform: translateX({tabIndex[store.subTab] * 100}%)"
+          aria-hidden="true"
+        ></span>
+        {#each TABS as [tabId, icon, label]}
+          <button
+            type="button"
+            role="tab"
+            id={'tab-' + tabId}
+            tabindex={store.subTab === tabId ? 0 : -1}
+            onkeydown={e => {
+              if (!['ArrowRight','ArrowLeft'].includes(e.key)) return;
+              e.preventDefault();
+              const next = TABS[(tabIndex[tabId] + (e.key === 'ArrowLeft' ? -1 : 1) + TABS.length) % TABS.length][0];
+              void changeTab(next, false);
+              document.getElementById('tab-' + next)?.focus();
+            }}
+            aria-selected={store.subTab === tabId}
+            class="seg-tab"
+            class:seg-tab-on={store.subTab === tabId}
+            onclick={() => changeTab(tabId)}
+          >
+            <Icon name={icon} size={13.5} />
+            {label}
+          </button>
+        {/each}
+      </div>
+    </div>
   </header>
 
-  <div class="sp-tabbar">
-    <div
-      class="segmented"
-      style="--tabs:{TABS.length}"
-      role="tablist"
-      aria-label={t('sub.tabsLabel')}
-    >
-      <span
-        class="segmented-thumb"
-        style="width: calc(100%/{TABS.length}); transform: translateX({tabIndex[store.subTab] * 100}%)"
-        aria-hidden="true"
-      ></span>
-      {#each TABS as [tabId, icon, label]}
-        <button
-          type="button"
-          role="tab"
-          id={'tab-' + tabId}
-          tabindex={store.subTab === tabId ? 0 : -1}
-          onkeydown={e => {
-            if (!['ArrowRight','ArrowLeft'].includes(e.key)) return;
-            e.preventDefault();
-            const next = TABS[(tabIndex[tabId] + (e.key === 'ArrowLeft' ? -1 : 1) + TABS.length) % TABS.length][0];
-            store.setSubTab(next);
-            document.getElementById('tab-' + next)?.focus();
-          }}
-          aria-selected={store.subTab === tabId}
-          class="seg-tab"
-          class:seg-tab-on={store.subTab === tabId}
-          onclick={() => store.setSubTab(tabId)}
-        >
-          <Icon name={icon} size={13.5} />
-          {label}
-        </button>
-      {/each}
-    </div>
-  </div>
-
-  <div class="sp-body">
+  <div class="sp-body" class:overview-active={store.subTab === 'smart'}>
     <div class="pager" style="width:{TABS.length * 100}%; transform: translateX(-{pagerOffset}%)">
       <!-- SMART -->
       <div class="pager-panel" role="tabpanel" aria-labelledby="tab-smart" inert={store.subTab !== 'smart'} style="width:{panelWidth}%">
         <div class="smart-scroll">
-          {#if store.scanError}<p class="sched-banner-text" role="alert">{store.scanError}</p>{/if}
-          {#if store.partialScan || store.analysisStale}
-            <div class="sched-banner">
-              <div class="sched-banner-text" role="status">
-                {store.scopePath} · {store.stale ? t('explorer.unverified') : t('batch.unread', [store.unread])}
-                <br />{t('home.scan.' + store.analysisStatus)} · {t('batch.readonly')}
-              </div>
-              {#if store.restricted}
-                <button class="sched-banner-btn" onclick={() => store.showPermissions()}>{t('permission.drawerTab')}</button>
-              {/if}
-              {#if store.smartItems.length || (!store.analysisStale && store.scanPhase === 'completed')}
-                <button class="sched-banner-btn" disabled={store.scanning} onclick={() => store.rescan()}>{t('home.scan.rescan')}</button>
-              {/if}
-            </div>
-          {/if}
-          {#if store.scheduledPending}
-            <div class="sched-banner">
-              <span class="sched-banner-text">
-                {t('scheduled.pending', [String(store.scheduledPending.pending + store.scheduledPending.ruleMatches)])}
-              </span>
-              <button type="button" class="sched-banner-btn" onclick={() => store.dismissScheduledPending()}>
-                {t('scheduled.later')}
-              </button>
-            </div>
-          {/if}
-          {#each smartRows as item, i (item.id)}
-            {@const checked = store.isSelected(item.id)}
-            <article class="smart-card" class:smart-card-off={!checked} in:listIn={{ index: i }}>
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={checked}
-                disabled={!store.canClean || !store.eligible(item.path)}
-                aria-label={item.path + ' · ' + (item.safety === 'safe' ? t('dash.comp.safe') : t('sub.reviewBadge'))}
-                class="check-box"
-                class:check-on={checked}
-                onclick={() => store.toggleSelected(item.id)}
-              >
-                <Icon name="check" size={12} stroke={2.4} class="check-icon" />
-              </button>
-
-              <span
-                class="type-tile"
-                style="color: {item.safety === 'safe' ? 'var(--color-ok)' : 'var(--color-warn)'}"
-              >
-                <Icon
-                  name={kindIcon(item)}
-                  size={16}
-                />
-              </span>
-
-              <div class="smart-info">
-                <p class="smart-name">{kindTitle(item)}</p>
-                <p class="smart-meta num">{item.displayPath} · {formatSize(item.size)}</p>
-                <p class="smart-reason">{reasonText(item)}</p>
-                {#if cleanupCommandText(item)}
-                  <details class="smart-clean">
-                    <summary class="clean-method">{t('batch.suggestion')}</summary>
-                    <code>{cleanupCommandText(item)}</code>
-                  </details>
+          <DiskOverview {drill}>
+            {#if store.scanError}<p class="sched-banner-text" role="alert">{store.scanError}</p>{/if}
+            {#if store.partialScan || (store.analysisStale && store.smartItems.length)}
+              <div class="sched-banner">
+                <div class="sched-banner-text" role="status">
+                  {#if store.awaitingVerification}
+                    {t('batch.unknown')}
+                  {:else}
+                    {store.scopePath} · {store.stale || store.explorerUnverified ? t('explorer.unverified') : t('batch.unread', [store.unread])}
+                    <br />{t('home.scan.' + store.analysisStatus)} · {t('batch.readonly')}
+                  {/if}
+                </div>
+                {#if store.restricted}
+                  <button class="sched-banner-btn" onclick={() => store.showPermissions()}>{t('permission.drawerTab')}</button>
+                {/if}
+                {#if store.smartItems.length || (!store.analysisStale && store.scanPhase === 'completed')}
+                  <button class="sched-banner-btn" disabled={store.scanning} onclick={() => store.rescan()}>{t('home.scan.rescan')}</button>
                 {/if}
               </div>
+            {/if}
+            {#if store.scheduledPending}
+              <div class="sched-banner">
+                <span class="sched-banner-text">
+                  {t('scheduled.pending', [String(store.scheduledPending.pending + store.scheduledPending.ruleMatches)])}
+                </span>
+                <button type="button" class="sched-banner-btn" onclick={() => store.dismissScheduledPending()}>
+                  {t('scheduled.later')}
+                </button>
+              </div>
+            {/if}
+            {#each smartRows as item, i (item.id)}
+              {@const checked = store.isSelected(item.id)}
+              <article class="smart-card" in:listIn={{ index: i }}>
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={checked}
+                  disabled={!store.canClean || !store.eligible(item.path)}
+                  aria-label={item.path + ' · ' + (item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge'))}
+                  class="check-box"
+                  class:check-on={checked}
+                  onclick={() => store.toggleSelected(item.id)}
+                >
+                  <Icon name="check" size={12} stroke={2.4} class="check-icon" />
+                </button>
 
-              <button
-                type="button"
-                class="routine-mini"
-                title={t('sub.addRoutine')}
-                aria-label={t('sub.addRoutine')}
-                onclick={() => store.addRoutineFromFinding(item)}
-              >
-                <Icon name="clock" size={14} />
-              </button>
+                <span
+                  class="type-tile"
+                  style="color: {item.safety === 'safe' ? 'var(--color-ok)' : 'var(--color-warn)'}"
+                >
+                  <Icon
+                    name={kindIcon(item)}
+                    size={16}
+                  />
+                </span>
 
-              {#if item.safety === 'safe'}
-                <span class="ai-badge">{t('dash.comp.safe')}</span>
-              {/if}
-            </article>
-          {:else}
-            <div class="panel-empty" in:fade={{ duration: 300 }}>
-              <Icon name="info" size={24} />
-              <p role="status">{smartFilter === 'selected' && store.smartItems.length
-                ? t('sub.noSelected') : t('home.scan.' + store.scanStatus)}</p>
-              {#if store.analysisStale || store.scanStatus === 'error' || store.scanStatus === 'pending' || store.scanPhase === 'failed' || store.scanPhase === 'stopped'}
-                <button class="btn btn-primary" type="button" disabled={store.scanning || !store.scopePath}
-                  onclick={() => void store.rescan()}>{t('home.scan.rescan')}</button>
-              {/if}
-            </div>
-          {/each}
+                <div class="smart-info">
+                  <button class="smart-name" aria-expanded={expanded === item.id}
+                    onclick={() => expanded = expanded === item.id ? '' : item.id}>
+                    {item.name || kindTitle(item)} {expanded === item.id ? '⌄' : '›'}
+                  </button>
+                  {#if expanded === item.id}
+                    <button class="smart-meta" dir="auto"
+                      onclick={e => drill(item.isDir ? item.path : item.path.slice(0, item.path.lastIndexOf('/')) || '/', e.currentTarget)}>
+                      {item.path} →
+                    </button>
+                    <p class="smart-reason">{item.source === 'user' ? t('batch.manual') : t('disk.' + (item.source || 'catalog'))}
+                      · {kindTitle(item)} · {reasonText(item)}</p>
+                    {#if cleanupCommandText(item)}
+                      <details class="smart-clean">
+                        <summary class="clean-method">{t('batch.suggestion')}</summary>
+                        <code>{cleanupCommandText(item)}</code>
+                      </details>
+                    {/if}
+                  {/if}
+                </div>
+                <b>{formatSize(item.size)}</b>
+
+                <button
+                  type="button"
+                  disabled={!store.canClean || !store.eligible(item.path)}
+                  class="routine-mini"
+                  title={t('sub.addRoutine')}
+                  aria-label={t('sub.addRoutine')}
+                  onclick={() => store.addRoutineFromFinding(item)}
+                >
+                  <Icon name="clock" size={14} />
+                </button>
+
+                <span class="ai-badge" class:caution={item.safety !== 'safe' || !recyclable(item)}>
+                  {item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge')}
+                </span>
+              </article>
+            {:else}
+              <div class="panel-empty" in:fade={{ duration: 300 }}>
+                <Icon name="info" size={24} />
+                <p role="status">{smartFilter === 'selected' && store.smartItems.length
+                  ? t('sub.noSelected') : t('home.scan.' + store.scanStatus)}</p>
+                {#if store.analysisStale || store.scanStatus === 'error' || store.scanStatus === 'pending' || store.scanPhase === 'failed' || store.scanPhase === 'stopped'}
+                  <button class="btn btn-primary" type="button" disabled={store.scanning || !store.scopePath}
+                    onclick={() => void store.rescan()}>{t('home.scan.rescan')}</button>
+                {/if}
+              </div>
+            {/each}
+          </DiskOverview>
         </div>
       </div>
 
@@ -333,6 +386,18 @@
       <!-- HISTORY -->
       <div class="pager-panel" role="tabpanel" aria-labelledby="tab-history" inert={store.subTab !== 'history'} style="width:{panelWidth}%">
         <div class="hist-scroll">
+          {#if receipt}
+            <button class="hist-card latest" onclick={e => review.open(e.currentTarget, true)}>
+              <b>{t('batch.result')}</b>
+              {#if receipt.unknown}
+                <span class="caution">{t('batch.unknown')}</span>
+              {:else}
+                <span>{t('batch.counts', [succeeded, receipt.results.length - succeeded - skipped, skipped])}</span>
+                <span>{t('batch.processed', [formatSize(receipt.bytes)])}</span>
+              {/if}
+              <Icon name="chevronRight" />
+            </button>
+          {/if}
           {#each store.history as rec, i (rec.id)}
             <article class="hist-card" in:listIn={{ index: i }}>
               <span class="hist-status">
@@ -365,10 +430,10 @@
               </div>
             </article>
           {:else}
-            <div class="panel-empty" in:fade={{ duration: 300 }}>
+            {#if !receipt}<div class="panel-empty" in:fade={{ duration: 300 }}>
               <Icon name="clock" size={24} style="color: var(--color-faint)" />
               <p>{t('hist.empty')}</p>
-            </div>
+            </div>{/if}
           {/each}
         </div>
       </div>
@@ -492,7 +557,7 @@
         <span class="status-progress">· {t('sub.statusAnalysed', [String(store.findings.length)])}</span>
       {/if}
     </span>
-    {#if store.subTab === 'smart'}
+    {#if store.subTab === 'smart' && !store.showFolders}
       <span class="sp-status-r">
         <button
           type="button"
@@ -509,6 +574,10 @@
         <button type="button" class="status-link" onclick={deselectAllSmart}>{t('sub.deselectAll')}</button>
       </span>
     {/if}
+    <button type="button" class="sp-confirm" disabled={!store.canClean || !queue.length}
+      onclick={e => review.open(e.currentTarget)}>
+      {queue.length ? t('batch.review', [queue.length]) + ' · ≈ ' + formatSize(queue.reduce((n, f) => n + f.size, 0)) : t('sub.noSelected')}
+    </button>
   </footer>
 </div>
 
@@ -519,11 +588,14 @@
     flex-direction: column;
     overflow: hidden;
   }
+  .heading-left { min-width: 0; display: flex; align-items: center; gap: 12px; }
+  .receipt-link { grid-column: 3; justify-self: end; }
   .sp-head {
-    display: flex;
+    display: grid;
+    grid-template-columns: 1fr min(46vw, 480px) 1fr;
     align-items: center;
     gap: 12px;
-    padding: 18px clamp(14px, 2.6vw, 32px) 12px;
+    padding: calc(10px + var(--titlebar-inset-y, 0px)) clamp(14px, 2.6vw, 32px) 8px;
     flex: none;
   }
   .sp-back {
@@ -534,19 +606,15 @@
     border: 1px solid var(--color-border);
   }
   .sp-total {
-    min-width: 0; overflow: hidden;
-    margin-left: auto;
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 7px;
-    height: 32px;
-    padding: 0 14px;
-    border-radius: 10px;
-    border: 1px solid var(--color-border);
-    background: color-mix(in oklch, var(--color-surface) 80%, transparent);
-    font-size: 12px;
-    color: var(--color-faint);
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
     white-space: nowrap;
+    color: var(--color-muted);
+    font-size: 13px;
+    font-weight: 550;
   }
   .sp-confirm {
     display: inline-flex;
@@ -570,17 +638,14 @@
     opacity: 0.45;
     cursor: default;
   }
-  .sp-tabbar {
-    padding: 0 clamp(14px, 2.6vw, 32px);
-    flex: none;
-  }
+  .sp-tabbar { grid-column: 2; grid-row: 1; }
   .segmented {
     position: relative;
     display: grid;
     grid-template-columns: repeat(var(--tabs, 4), 1fr);
     padding: 3px;
     border-radius: 12px;
-    background: color-mix(in oklch, var(--color-bg) 55%, transparent);
+    background: var(--color-surface);
     box-shadow: inset 0 0 0 1px var(--color-border);
   }
   .segmented-thumb {
@@ -589,7 +654,7 @@
     bottom: 3px;
     left: 0;
     border-radius: 9px;
-    background: color-mix(in oklch, var(--color-violet) 30%, var(--color-surface-2));
+    background: var(--color-cta-bg);
     box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--color-violet) 50%, transparent);
     transition: transform 0.26s cubic-bezier(0.4, 0, 0.2, 1);
   }
@@ -611,7 +676,7 @@
   }
   .seg-tab-on,
   .seg-tab-on:hover {
-    color: var(--color-fg);
+    color: var(--color-cta-fg);
   }
   .sp-body {
     flex: 1;
@@ -623,6 +688,7 @@
     border: 1px solid var(--color-border);
     background: color-mix(in oklch, var(--color-surface) 40%, transparent);
   }
+  .overview-active { background: transparent; border-color: transparent; }
   .pager {
     display: flex;
     height: 100%;
@@ -651,7 +717,7 @@
   }
   .sched-banner-text {
     overflow-wrap: anywhere;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--color-fg);
   }
   .sched-banner-btn {
@@ -661,32 +727,34 @@
     border: 1px solid var(--color-border);
     background: transparent;
     color: var(--color-muted);
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
   }
   .status-progress {
     margin-left: 2px;
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 12px;
     color: var(--color-muted);
   }
   .sp-status {
     display: flex;
     align-items: center;
     flex: none;
-    padding: 10px 40px 12px;
+    padding: 12px 3%; gap: 16px;
   }
   .sp-status-l {
+    flex: 1; min-width: 0;
     display: inline-flex;
     align-items: center;
     gap: 10px;
     font-family: var(--font-mono);
-    font-size: 10.5px;
-    letter-spacing: 0.08em;
+    font-size: 12px;
+    letter-spacing: normal;
     color: var(--color-faint);
   }
   .sp-status-r {
+    max-width: 48%;
     margin-left: auto;
     display: inline-flex;
     gap: 14px;
@@ -696,8 +764,8 @@
     background: transparent;
     padding: 0;
     font-family: var(--font-mono);
-    font-size: 10.5px;
-    letter-spacing: 0.08em;
+    font-size: 12px;
+    letter-spacing: normal;
     color: var(--color-faint);
     cursor: default;
   }
@@ -725,15 +793,15 @@
     height: 20px;
     flex: none;
     border-radius: 6px;
-    border: 1px solid var(--color-border-strong);
+    border: 1px solid var(--color-stroke);
     background: transparent;
     color: transparent;
     cursor: default;
   }
   .check-box.check-on {
-    background: var(--color-violet);
-    border-color: var(--color-violet);
-    color: var(--color-accent-contrast);
+    background: var(--color-cta-bg);
+    border-color: var(--color-cta-bg);
+    color: var(--color-cta-fg);
     box-shadow: 0 0 0 3px color-mix(in oklch, var(--color-violet) 22%, transparent);
   }
   .check-box :global(.check-icon) {
@@ -743,30 +811,16 @@
   .check-box.check-on :global(.check-icon) {
     transform: scale(1);
   }
-  .smart-scroll {
-    height: 100%;
-    overflow-y: auto;
-    padding: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
+  .smart-scroll { height: 100%; overflow-y: auto; padding: 0 14px 14px; }
   .smart-card {
     display: flex;
     align-items: center;
     gap: 13px;
-    padding: 13px 15px;
-    border-radius: 13px;
-    border: 1px solid var(--color-border);
-    background: linear-gradient(
-      180deg,
-      color-mix(in oklch, var(--color-surface) 96%, var(--color-sheen) 1%),
-      color-mix(in oklch, var(--color-surface) 98%, var(--color-shadow) 4%)
-    );
+    padding: 11px 6px;
+    border-top: 1px solid var(--color-border);
   }
-  .smart-card-off {
-    opacity: 0.5;
-  }
+  .latest { justify-content: space-between; width: 100%; }
+  .caution, .ai-badge.caution { border-color: transparent; color: var(--color-warn); background: var(--color-amber-bg); }
   .type-tile {
     display: inline-flex;
     align-items: center;
@@ -792,17 +846,16 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .smart-name, .smart-meta { text-align: left; align-self: flex-start; max-width: 100%; }
   .smart-meta {
-    margin: 0;
-    font-size: 10.5px;
-    color: var(--color-faint);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    font: 12px/1.6 var(--font-mono);
+    color: var(--color-pri);
+    overflow-wrap: anywhere;
   }
+  .smart-meta:hover { text-decoration: underline; }
   .smart-reason {
     margin: 0;
-    font-size: 11px;
+    font-size: 12px;
     color: var(--color-muted);
   }
   .smart-clean {
@@ -810,7 +863,7 @@
     align-items: center;
     gap: 8px;
     margin: 3px 0 0;
-    font-size: 10.5px;
+    font-size: 12px;
     color: var(--color-faint);
   }
   .smart-clean code {
@@ -818,7 +871,7 @@
     padding: 1px 6px;
     border-radius: 6px;
     background: color-mix(in srgb, var(--color-text) 8%, transparent);
-    font-size: 10.5px;
+    font-size: 12px;
   }
   .ai-badge {
     flex: none;
@@ -828,14 +881,14 @@
     padding: 0 10px;
     border-radius: 7px;
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 650;
     letter-spacing: 0.06em;
   }
   .ai-badge {
     color: var(--color-ok);
     border: 1px solid color-mix(in oklch, var(--color-ok) 55%, transparent);
-    background: color-mix(in oklch, var(--color-ok) 10%, transparent);
+    background: var(--color-mint);
   }
   .routine-mini {
     flex: none;
@@ -912,14 +965,14 @@
     height: 19px;
     padding: 0 7px;
     border-radius: 6px;
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--color-accent-hi);
     background: color-mix(in oklch, var(--color-accent) 14%, transparent);
   }
   .hist-when {
     margin: 0;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--color-faint);
   }
   .hist-chips {
@@ -929,7 +982,7 @@
     margin-top: 2px;
   }
   .hist-chip {
-    font-size: 10.5px;
+    font-size: 12px;
     padding: 3px 9px;
     border-radius: 7px;
     background: color-mix(in oklch, var(--color-surface-2) 80%, transparent);
@@ -950,7 +1003,7 @@
   }
   .hist-released-label {
     font-family: var(--font-mono);
-    font-size: 9.5px;
+    font-size: 12px;
     letter-spacing: 0.14em;
     color: color-mix(in oklch, var(--color-ok) 80%, var(--color-sheen));
   }
@@ -978,7 +1031,7 @@
   }
   .rt-count {
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: 12px;
     color: var(--color-faint);
   }
   .switch {
@@ -1085,7 +1138,7 @@
   }
   .rt-card-meta {
     margin: 0;
-    font-size: 10.5px;
+    font-size: 12px;
     color: var(--color-faint);
     white-space: nowrap;
     overflow: hidden;
@@ -1093,7 +1146,7 @@
   }
   .rt-card-path {
     margin: 0;
-    font-size: 10.5px;
+    font-size: 12px;
     color: var(--color-faint);
     opacity: 0.85;
     white-space: nowrap;
@@ -1103,7 +1156,7 @@
   .rt-chip {
     flex: none;
     font-family: var(--font-mono);
-    font-size: 9.5px;
+    font-size: 12px;
     font-weight: 600;
     letter-spacing: 0.04em;
     padding: 2px 8px;

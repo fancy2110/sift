@@ -1,0 +1,328 @@
+// pnpm build && NODE_PATH=<playwright-core install>/node_modules node scripts/scan-switch.cjs [screenshots]
+// Real production Svelte components, isolated Chrome and synthetic Tauri events.
+const assert = require('node:assert/strict');
+const { chromium } = require('playwright-core');
+const { installBridge } = require('./scan-feedback.cjs');
+const path = require('node:path');
+
+function fixture(language, known) {
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const root = '/Synthetic/Small';
+  const GB = 1024 ** 3;
+  const originalNow = performance.now.bind(performance);
+  test.offset = 0;
+  performance.now = () => originalNow() + test.offset;
+  test.mode = 'findings';
+  test.edit = 0;
+  test.revise = () => {
+    const revision = 1 + ++test.edit;
+    test.emit('fs://revision', { epoch: 2, revision, storeRevision: revision, stale: false,
+      analysisStale: true, listingChanged: [root], sizes: [], rejected: [] });
+  };
+  window.__TAURI_INTERNALS__.invoke = async (name,args) => {
+    if (name === 'get_language') return language;
+    if (name === 'list_volumes') return [{id:'small', name:'Macintosh HD', mountPoint:root,
+      totalBytes: known ? 512 * GB : 0, availableBytes:143.4 * GB}];
+    if (name === 'monitor_status') return {cleanupMethod: 'trash'};
+    if (name === 'analyze_current') return {findings: [
+      {...test.finding, source:'catalog', reason:'reason.tempFile', size:8 * GB, name:'cache.tmp',
+        path:root+'/Users/cache.tmp', fingerprint:'1:1'},
+      {...test.finding, id:'trash', kind:'trash', source:'catalog', name:'Trash', path:root+'/Trash'},
+      {...test.finding, id:'manual', safety:'review', name:'Archive', path:root+'/Archive'}
+    ]};
+    if (name === 'file_preview') return {kind:'text', path:args.path, name:'a', size:10, text:'version '+test.edit};
+    if (name === 'list_dir_entries') {
+      const listing = await invoke(name,args);
+      listing.entries = ['Users','Applications','a','b'].filter(n => n !== 'a' || test.edit < 2)
+        .map((n,i) => ({path:args.path+'/'+n, name:n, isDir:/^[A-Z]/.test(n), known:true, sizeVerified:true,
+          quality:'exact', size:[214,68,1,1][i]*GB, modifiedMs:test.edit, inode:n}));
+      if (args.path === root) {
+        for (const [name, size, quality] of [
+          ['Apps', 67, 'partial'], ['Media', 50, 'estimated'],
+          ['Locked', 30, 'rejected'], ['Pending', 20, 'exact']
+        ]) {
+          listing.entries.push({path:root+'/'+name, name, isDir:true, known:true,
+            sizeVerified:name !== 'Pending', quality, size:size*GB, inode:name});
+        }
+      }
+      return listing;
+    }
+    return invoke(name,args);
+  };
+}
+
+(async () => {
+  const out = process.argv[2];
+  const browser = await chromium.launch({channel:'chrome',headless:true});
+  const errors = [];
+  async function setup(language='zh',known=true,narrow=false) {
+    const page = await browser.newPage({viewport:narrow?{width:980,height:640}:{width:1280,height:832},
+      colorScheme:narrow?'dark':'light', reducedMotion:narrow?'reduce':'no-preference'});
+    page.setDefaultTimeout(5500);
+    page.on('pageerror', e=>errors.push(e.message));
+    await page.route('**/*', route => {
+      const u = new URL(route.request().url());
+      if (u.host !== 'sift.invalid' || !/^\/(assets\/[\w.-]+)?$/.test(u.pathname)) return route.abort();
+      return route.fulfill({path:'dist'+(u.pathname==='/'?'/index.html':u.pathname)});
+    });
+    await page.addInitScript('('+installBridge+')();('+fixture+')(...'+JSON.stringify([language,known])+');');
+    await page.goto('https://sift.invalid/');
+    await page.locator('.hub-scope[title="/Synthetic/Small"]').waitFor();
+    return page;
+  }
+  async function shot(page,label) {
+    await page.waitForFunction(()=>document.getAnimations().every(a =>
+      a.effect?.getTiming().iterations === Infinity || a.playState !== 'running'));
+    const overflow = await page.evaluate(() => {
+      const selectors = '.hub-card, .hub-card>*, .hub-scope, .orbit, .sp-status, .sp-confirm, .fx-bar';
+      return [...document.querySelectorAll(selectors)].filter(el => {
+        if (el.closest('[inert]')) return false;
+        const r = el.getBoundingClientRect();
+        return r.left < -1 || r.right > innerWidth+1 || r.bottom > innerHeight+1 ||
+          el.scrollWidth > el.clientWidth+1 || el.scrollHeight > el.clientHeight+1;
+      }).map(el=>el.className);
+    });
+    assert.deepEqual(overflow,[],label+' overflow '+overflow);
+    if (out) await page.screenshot({path:path.join(out,label+'.png')});
+    console.log(label,'OK');
+  }
+  async function checkFolderLayout(page, known) {
+    const rows = page.locator('.folder');
+    await rows.last().waitFor();
+    await page.mouse.move(5, 5);
+    const layout = () => page.evaluate(() => {
+      const rect = el => {
+        const {top, height} = el.getBoundingClientRect();
+        return [top, height];
+      };
+      return {
+        metrics: rect(document.querySelector('.metrics')),
+        sheet: rect(document.querySelector('.sheet')),
+        rows: [...document.querySelectorAll('.folder')].map(rect)
+      };
+    });
+    const before = await layout();
+    assert.equal(before.rows.length, 6);
+    const check = async (row, state, expected) => {
+      // Allow a stationary pointer to be hit-tested again after layout.
+      await page.evaluate(() => new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const label = state + ' ' + await row.getAttribute('title');
+      assert.deepEqual(await layout(), before, label);
+      assert(await row.evaluate((el, state) => el.matches(state), state), label);
+      assert.equal(await page.locator('.gauge').count(), known ? 1 : 0);
+      if (known) assert.equal(await page.locator('.gauge b').innerText(), expected);
+      if (expected === '—') {
+        assert.equal(await page.locator('.gauge [pathLength]').count(), 0);
+        assert.equal(await row.locator('.track').count(), 0);
+        assert.doesNotMatch(await page.locator('.numbers').innerText(), /%/);
+      }
+    };
+    for (let i = 2; i < before.rows.length; i++) {
+      const row = rows.nth(i);
+      const box = await row.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await check(row, ':hover', '—');
+      if (i === 2) await shot(page, known ? 'folders-partial' : 'folders-no-total');
+      await page.mouse.move(5, 5);
+      assert.deepEqual(await layout(), before);
+    }
+    await page.locator('.choices button').last().focus();
+    for (let i = 0; i < before.rows.length; i++) {
+      await page.keyboard.press('Tab');
+      await check(rows.nth(i), ':focus-visible', known && i < 2 ? ['41.8%', '13.3%'][i] : '—');
+    }
+    console.log('stable folder hover and focus', {known, ...before});
+  }
+  const rotation = page => page.evaluate(() => ['.rotor','.ticks'].map(s =>
+    parseFloat(document.querySelector(s).getAttribute('transform')?.slice(7) || '0')));
+  const speed = async page => {
+    const a = await rotation(page), start = Date.now();
+    await page.waitForTimeout(500);
+    const b = await rotation(page);
+    return b.map((x,i)=> Math.round((((x-a[i]+540)%360)-180)*1000/(Date.now()-start)));
+  };
+  try {
+    const page = await setup();
+    const el = s=>page.locator(s);
+    const click = s=>el(s).first().click();
+    const read = s=>el(s).innerText();
+    const act = fn=>page.evaluate(fn);
+    const clock = ()=>read('time');
+    assert.equal(await read('.hub-scope'),'Macintosh HD');
+    assert.match(await el('.hub-scope').getAttribute('aria-label'),/Synthetic\/Small/);
+    assert.equal(await el('.hub-scope').evaluate(e=>e.tabIndex),-1);
+    assert.deepEqual(await speed(page),[0,0]);
+    assert.equal(await clock(),'00:00');
+    await shot(page,'switch-idle');
+    const rect = await el('.orbit').boundingBox();
+    await page.mouse.move(rect.x+rect.width*.96,rect.y+rect.height/2);
+    await page.mouse.down();
+    await page.waitForTimeout(140);
+    const scale = ()=>el('.disc').evaluate(e=>new DOMMatrix(getComputedStyle(e).transform).a);
+    assert(Math.abs(await scale()-.963)<.002);
+    await page.mouse.up();
+    const peak = await el('.disc').evaluate(async e=>{
+      let peak=0;
+      const start=performance.now();
+      while(performance.now()-start<490) {
+        await new Promise(requestAnimationFrame);
+        peak=Math.max(peak,new DOMMatrix(getComputedStyle(e).transform).a);
+      }
+      return peak;
+    });
+    assert(peak>1.009 && peak<1.014);
+    await act(()=>test.batch({progress:{...test.progress,percent:64}}));
+    await page.waitForTimeout(300);
+    const fast = await speed(page);
+    console.log('peak',peak,'degrees/s',fast);
+    assert(Math.abs(fast[0]-185)<18 && Math.abs(fast[1]+41)<5);
+    assert.equal(await el('.progress').getAttribute('stroke-dasharray'),'64 100');
+    assert.match(await read('.disc'),/64%\s*512 GB\s*00:0[1-9]/);
+    assert.doesNotMatch(await read('.disc'),/文件|扫描|目录/);
+    await shot(page,'switch-active');
+    await page.emulateMedia({colorScheme:'dark'});
+    await shot(page,'switch-dark-active');
+    await page.emulateMedia({colorScheme:'light'});
+    await act(()=>test.batch({progress:test.progress}));
+    assert.equal(await read('.hub-total'),'99%');
+    await click('.orbit');
+    assert(await el('.orbit').isDisabled());
+    assert.equal(await el('.orbit').getAttribute('aria-pressed'),'true');
+    const frozen = await clock();
+    await act(()=>test.batch({progress:{...test.progress,files:7,percent:1}}));
+    await page.waitForTimeout(840);
+    assert.equal(await el('.cap').evaluate(e=>getComputedStyle(e).opacity),'0');
+    assert.equal(await read('.hub-total'),'99%');
+    assert.match(await read('.hub-stats'),/120,080/);
+    assert.equal(await el('.power').count(),0);
+    await shot(page,'switch-stopping');
+    await act(()=>test.finish({cancelled:true}));
+    await el('.power').waitFor();
+    const coast=await speed(page);
+    console.log('coast degrees/s',coast);
+    assert(Math.abs(coast[0]-12)<3 && coast[1]===0);
+    assert.equal(await clock(),frozen);
+    assert.deepEqual(await act(()=>[test.starts.length,test.cancels,test.forbidden]),[1,[1],[]]);
+    await shot(page,'switch-stopped');
+    const previous=await rotation(page);
+    await el('.orbit').press('Space');
+    assert.equal(await clock(),'00:00');
+    assert(Math.abs((await rotation(page))[0]-previous[0])<10);
+    await act(()=>test.offset=3600000);
+    await el('time').filter({hasText:'01:00:'}).waitFor();
+    await act(()=>{test.finish(); test.offset=0;});
+    await el('.suggestions').waitFor();
+    assert.equal(await read('.hub-total'),'100%');
+    await shot(page,'switch-ready');
+    await click('.orbit');
+    await el('#scan-question').waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await act(()=>test.starts.length),2);
+    await click('.hub-card:first-child');
+    await checkFolderLayout(page, true);
+    const first=el('.folder').first();
+    await first.hover();
+    assert.equal(await read('.gauge b'),'41.8%');
+    await page.mouse.move(5,5);
+    await el('.folder').nth(1).focus();
+    assert.equal(await read('.gauge b'),'13.3%');
+    await shot(page,'folders-focus');
+    await first.click();
+    await el('.fx-seg-on').filter({hasText:'Users'}).waitFor();
+    await click('.return-source');
+    await page.waitForFunction(()=>document.activeElement.matches('.folder'));
+    await click('.choices button:first-child');
+    await el('.smart-name').first().waitFor();
+    assert.equal(await el('.check-box[aria-checked=true]').count(),1);
+    await click('.check-box');
+    assert.equal(await el('.smart-meta').count(),0);
+    assert(await el('.sp-confirm').isDisabled());
+    await click('.check-box');
+    await click('.smart-name');
+    assert.match(await read('.smart-reason'),/本地规则.*临时文件/);
+    await shot(page,'smart-expanded');
+    await click('.smart-meta');
+    await el('.fx-seg-on').filter({hasText:'Users'}).waitFor();
+    assert.equal(await read('.fx-seg-first'),'/');
+    assert.equal(await el('.fx-seg-on').evaluate(e=>e.offsetHeight),26);
+    await click('.return-source');
+    await page.waitForFunction(()=>document.activeElement.matches('.smart-meta'));
+    await click('.sp-back');
+    await act(()=>test.invalidate());
+    const notice=el('.change-notice');
+    await notice.hover();
+    await page.waitForTimeout(4650);
+    assert(await notice.isVisible());
+    await notice.locator('button').first().focus();
+    await page.mouse.move(0,0);
+    await page.waitForTimeout(4650);
+    assert(await notice.isVisible());
+    await shot(page,'switch-changed');
+    await el('.orbit').focus();
+    const start=Date.now();
+    await notice.waitFor({state:'detached'});
+    assert(Date.now()-start>4100);
+    await click('.hub-card:nth-child(2)');
+    assert(await el('.sp-confirm').isDisabled());
+    assert.equal(await el('.check-box[aria-checked=true]').count(),0);
+    await click('#tab-explorer');
+    await click('.fx-seg-first');
+    await click('.fx-file[title$="/a"] .fx-open');
+    await el('.fx-preview-text').filter({hasText:'version 0'}).waitFor();
+    await act(()=>test.revise());
+    await el('.fx-preview-text').filter({hasText:'version 1'}).waitFor();
+    await shot(page,'preview-rewrite');
+    await act(()=>test.revise());
+    await el('.fx-preview').waitFor({state:'detached'});
+    await page.waitForFunction(()=>document.activeElement.matches('.fx-open'));
+    assert.deepEqual(await act(()=>test.forbidden),[]);
+    await page.close();
+
+    const narrow=await setup('en',true,true);
+    const button=narrow.locator('.orbit');
+    await shot(narrow,'english-dark-idle');
+    await button.press('Enter');
+    await narrow.evaluate(()=>test.batch({progress:{...test.progress,percent:55}}));
+    assert.deepEqual(await speed(narrow),[0,0]);
+    assert.equal(await narrow.locator('.disc').evaluate(e=>getComputedStyle(e).animationName),'none');
+    assert.equal(await narrow.locator('.progress').getAttribute('stroke-dasharray'),'55 100');
+    assert.equal(await button.evaluate(e=>getComputedStyle(e).outlineStyle),'solid');
+    await shot(narrow,'english-dark-scan');
+    await narrow.evaluate(()=>test.finish());
+    await narrow.locator('.suggestions').waitFor();
+    await narrow.emulateMedia({colorScheme:'light'});
+    await shot(narrow,'english-light-ready');
+    await narrow.locator('.suggestions').click();
+    await narrow.locator('.smart-name').first().click();
+    await shot(narrow,'english-light-expanded');
+    await narrow.locator('.sp-back').click();
+    await narrow.evaluate(()=>test.invalidate());
+    await narrow.locator('.change-notice .btn-icon').click();
+    await narrow.locator('.change-notice').waitFor({state:'detached'});
+    await button.press('Enter');
+    await narrow.evaluate(()=>test.finish());
+    await narrow.locator('.suggestions').waitFor();
+    await narrow.evaluate(()=>test.invalidate());
+    await narrow.locator('.change-notice button').first().click();
+    assert.equal(await narrow.evaluate(()=>test.starts.length),3);
+    await button.press('Space');
+    assert(await button.isDisabled());
+    await narrow.evaluate(()=>test.finish({cancelled:true}));
+    await narrow.waitForFunction(()=>document.activeElement.matches('.orbit'));
+    assert.deepEqual(await narrow.evaluate(()=>test.forbidden),[]);
+    await narrow.close();
+
+    const missing=await setup('zh',false);
+    await missing.locator('.hub-card').first().click();
+    await checkFolderLayout(missing, false);
+    await missing.locator('.folder').first().hover();
+    assert.equal(await missing.locator('.track,.gauge').count(),0);
+    await missing.close();
+    const version = require('../package.json').version;
+    assert.equal(require('../src-tauri/tauri.conf.json').version,version);
+    console.log('package and Tauri version',version);
+    assert.deepEqual(errors,[]);
+    console.log('switch, motion, elapsed, stale, folders, suggestions, Live and keyboard OK');
+  } finally {await browser.close();}
+})().catch(e=>{console.error(e); process.exitCode=1;});

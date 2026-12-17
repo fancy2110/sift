@@ -60,8 +60,8 @@ function fixture(language, setting) {
       await page.goto('https://sift.invalid/');
       const click = selector => page.locator(selector).first().click();
       const act = fn => page.evaluate(fn);
-      await page.locator('.hub-scope').filter({hasText:'/Synthetic/Small'}).waitFor();
-      await click('.hub-cta');
+      await page.locator('.hub-scope[title="/Synthetic/Small"]').waitFor();
+      await click('.orbit');
       if (scenario === 'switch') {
         await click('.hub-card:nth-child(3)');
         await click('[aria-haspopup=menu]');
@@ -80,7 +80,7 @@ function fixture(language, setting) {
         if (scenario === 'skip') {
           await act(()=>test.batch({permissions:[{id:'p',name:'locked',path:'/Synthetic/Small/locked',tcc:true}]}));
           await act(()=>test.finish());
-          await click('.hub-cta');
+          await click('.suggestions');
           await page.locator('.sp-confirm:disabled').waitFor();
           await click('.sched-banner-btn');
           await click('.perm-card .perm-btn:not(.primary)');
@@ -91,18 +91,21 @@ function fixture(language, setting) {
         } else {
           await act(()=>test.finish({progress:{...test.progress,denied:1}}));
         }
-        await page.locator('.hub-cta').filter({hasText:'查看 3 条建议'}).waitFor();
-        assert.equal(await page.locator('.drawer-tab').count(),0);
-        const details = page.locator('.hub-detail button[aria-haspopup=dialog]');
+        await page.locator('.suggestions').filter({hasText:'查看 3 条建议'}).waitFor();
+        await page.locator('.drawer-tab').waitFor();
+        const details = page.locator('.drawer-tab[aria-haspopup=dialog]');
         await details.press('Enter');
         const drawer = page.locator('.drawer[open]');
         await drawer.filter({hasText:'1 处未读'}).waitFor();
         assert.match(await drawer.innerText(),/只读/);
         assert.equal(await drawer.locator('.perm-card').count(),0);
         if (scenario === 'system') assert.match(await drawer.innerText(),/系统保护/);
-        else assert.doesNotMatch(await drawer.innerText(),/系统保护/);
+        else {
+          assert.doesNotMatch(await drawer.innerText(),/系统保护/);
+          assert.match(await drawer.innerText(),/Small\/locked/);
+        }
         await page.keyboard.press('Escape');
-        await page.waitForFunction(()=>document.activeElement.matches('.hub-detail button'));
+        await page.waitForFunction(()=>document.activeElement.matches('.drawer-tab'));
         await page.locator('.drawer').waitFor({state:'detached'});
         await details.click();
         assert.equal(await act(()=>test.starts.length),1);
@@ -111,8 +114,8 @@ function fixture(language, setting) {
         assert.deepEqual(await act(()=>test.starts.map(s=>s.root)),['/Synthetic/Small','/Synthetic/Small']);
       } else {
         await act(()=>test.finish());
-        await page.locator('.hub-cta.secondary').waitFor();
-        await click('.hub-cta');
+        await page.locator('.hub-card:nth-child(3)').waitFor();
+        await click('.suggestions');
         await page.locator('.check-box').first().waitFor();
         assert.equal(await page.locator('.check-box[aria-checked=true]').count(), permanent?0:2);
         if (scenario === 'partial') {
@@ -181,11 +184,22 @@ function fixture(language, setting) {
             await page.locator('.execute:disabled').waitFor();
           } else {
             if (permanent) {
-              assert(!await page.locator('dialog input').isChecked());
-              await page.locator('dialog input').check();
+              const methods = page.locator('dialog[open] input[type=radio]');
+              const consent = page.locator('dialog[open] input[type=checkbox]');
+              assert(await methods.first().isChecked());
+              await methods.last().check();
+              assert(!await consent.isChecked() && await page.locator('.execute').isDisabled());
+              await consent.check();
+              await methods.first().check();
+              await methods.last().check();
+              assert(!await consent.isChecked() && await page.locator('.execute').isDisabled());
+              await consent.check();
               await click('dialog li button');
-              assert(!await page.locator('dialog input').isChecked());
-              await page.locator('dialog input').check();
+              assert(await methods.first().isChecked());
+              await methods.last().check();
+              assert(!await consent.isChecked() && await page.locator('.execute').isDisabled());
+              await consent.check();
+              if (process.env.SIFT_SHOTS) await page.screenshot({path:process.env.SIFT_SHOTS+'/authorized.png'});
               assert(await page.locator('dialog .btn-danger').isVisible());
             }
             await click('.execute');
@@ -207,6 +221,9 @@ function fixture(language, setting) {
               failed:'成功 0 · 失败 3 · 未处理 0',permanent:'Успешно 2'};
             const unknown = uncertain.includes(scenario);
             await page.locator('dialog[open]').filter({hasText:unknown?'结果待核实':expected[scenario]}).waitFor();
+            if (process.env.SIFT_SHOTS && ['mixed','lost'].includes(scenario)) {
+              await page.screenshot({path:process.env.SIFT_SHOTS+'/'+scenario+'-receipt.png'});
+            }
             if (unknown) {
               assert.doesNotMatch(await page.locator('dialog[open]').innerText(),/成功|处理体积|✓/);
               assert.equal(await page.locator('dialog[open] .execute').count(),0);
@@ -217,6 +234,8 @@ function fixture(language, setting) {
               assert.doesNotMatch(receipt,/корзин/i);
             }
             await page.keyboard.press('Escape');
+            await click('#tab-history');
+            await page.locator('.latest').filter({hasText: unknown ? '结果待核实' : expected[scenario]}).waitFor();
             await click('#tab-smart');
             assert.equal(await page.locator('.check-box[aria-checked=true]').count(),scenario==='mixed'?1:0);
             if (unknown) {

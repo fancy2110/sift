@@ -22,13 +22,6 @@ export function startupMark(label: string): void {
   }
 }
 
-/**
- * True only for the first HomeView mount of this process. Intro animations are
- * skipped then: after a cold launch the user waits for content, not for a
- * 600 ms staggered fly-in. Later navigations (back from another view) keep the
- * animation as a navigation affordance.
- */
-export const firstBoot: { value: boolean } = { value: true };
 
 /** Mark first-contentful-paint and the first animation frame. */
 export function observeFirstPaint(): void {

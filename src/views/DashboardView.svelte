@@ -107,20 +107,21 @@
 
         <div class="vol-list">
           {#each store.volumes as vol, i}
-            {@const used = Math.max(0, vol.totalBytes - vol.availableBytes)}
-            {@const pct = vol.totalBytes > 0 ? Math.min(Math.round((used / vol.totalBytes) * 100), 100) : 0}
-            {@const tone = pct > 88 ? 'var(--color-danger)' : pct > 72 ? 'var(--color-warn)' : 'var(--color-ok)'}
+            {@const pct = store.volumeUsedPercent(vol)}
+            {@const tone = pct == null ? 'var(--color-muted)' : pct > 88 ? 'var(--color-danger)' : pct > 72 ? 'var(--color-warn)' : 'var(--color-ok)'}
             <div class="vol" style="animation-delay: {i * 70}ms">
               <div class="vol-top">
                 <span class="vol-name">
                   <Icon name={vol.isRemovable ? 'externalDrive' : 'hardDrive'} size={15} style="color: {tone}" />
                   {vol.name}
                 </span>
-                <span class="num vol-pct" style="color: {tone}">{pct}%</span>
+                <span class="num vol-pct" style="color: {tone}">{pct == null ? '—' : Math.round(pct) + '%'}</span>
               </div>
+              {#if pct != null}
               <div class="vol-track">
                 <div class="vol-fill" style="width: {pct}%; background: {tone}"></div>
               </div>
+              {/if}
               <div class="vol-meta">
                 <span class="num">{formatSize(vol.availableBytes)} {t('dash.available')}</span>
                 <span class="num">{formatSize(vol.totalBytes)}</span>

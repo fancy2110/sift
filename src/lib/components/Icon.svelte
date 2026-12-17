@@ -11,6 +11,9 @@
   import type { SVGAttributes } from 'svelte/elements';
   import {
     Brain,
+    ChartPie,
+    Download,
+    Info,
     Check,
     ChevronLeft,
     ChevronRight,
@@ -52,6 +55,10 @@
   const icons: Record<string, any> = {
     bolt: Zap,
     brain: Brain,
+    pie: ChartPie,
+    download: Download,
+    info: Info,
+    externalDrive: HardDrive,
     check: Check,
     chevronLeft: ChevronLeft,
     chevronRight: ChevronRight,

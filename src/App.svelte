@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ChangeNotice from './lib/components/ChangeNotice.svelte';
   import Toasts from './lib/components/Toasts.svelte';
   import HomeView from './views/HomeView.svelte';
   import { store } from './lib/store.svelte';
@@ -11,15 +12,14 @@
   // dashboard and the heavy sub page (smart/explorer/history/routines) load on
   // demand, so first paint never pays for their parse/compile cost.
   const loaders = {
-    home: () => import('./views/HomeView.svelte'),
     dashboard: () => import('./views/DashboardView.svelte'),
     sub: () => import('./views/SubPageView.svelte')
   } as const;
 
-  let viewComponents = $state<Record<string, Component>>({ home: HomeView });
+  let viewComponents = $state<Record<string, Component>>({});
   $effect(() => {
     const name = store.view;
-    if (viewComponents[name]) return;
+    if (name === 'home' || viewComponents[name]) return;
     loaders[name]().then((module) => {
       viewComponents = { ...viewComponents, [name]: module.default };
       startupMark(`view:${name}-loaded`);
@@ -35,7 +35,7 @@
   // A fast scan can finish before the first render with permission requests.
   let PermissionDrawer = $state<Component | null>(null);
   $effect(() => {
-    if ((store.permissionRequests.length || store.permissionsOpen) && !PermissionDrawer) {
+    if ((store.restricted || store.permissionsOpen) && !PermissionDrawer) {
       import('./lib/components/PermissionDrawer.svelte').then((module) => {
         PermissionDrawer = module.default;
       });
@@ -61,9 +61,6 @@
 <div class="app-shell flex h-full flex-col">
   <main class="relative min-h-0 flex-1">
     {#if store.view === 'home'}
-      <!-- No in:fade on the home screen: its own intro transition (skipped on
-           cold boot via firstBoot) decides motion; a wrapper fade would keep
-           the whole first frame at opacity 0. -->
       <div class="absolute inset-0">
         <HomeView />
       </div>
@@ -90,14 +87,17 @@
   style="background:var(--color-surface);color:var(--color-fg);overflow-wrap:anywhere">
   {#if store.scanPrompt}
     {@const prompt = store.scanPrompt}
-    <p id="scan-question">{prompt.stop ? t('batch.switch', [prompt.old ?? '', prompt.root]) : t('batch.reset', [prompt.root])}</p>
+    <p id="scan-question">{prompt.stop ? t('batch.switch', [prompt.old ?? '', prompt.root]) : t(store.selectedIds.size ? 'batch.reset' : 'disk.confirm', [prompt.root])}</p>
     <div class="mt-5 flex justify-end gap-3">
       <button class="btn btn-quiet" onclick={() => store.scanPrompt = null}>{t('common.cancel')}</button>
-      <button class="btn btn-primary" onclick={() => store.confirmScan()}>{prompt.stop ? t('batch.restart') : t('home.scan.rescan')}</button>
+      <button class="btn btn-primary" onclick={() => store.confirmScan()}>{prompt.stop ? t('batch.restart') : t(prompt.old !== prompt.root ? 'home.ctaScan' : 'home.scan.rescan')}</button>
     </div>
   {/if}
 </dialog>
 <Toasts />
+{#if store.analysisStale && store.scanPhase === 'completed' && !store.awaitingVerification}
+  <ChangeNotice />
+{/if}
 {#if PermissionDrawer}
   {@const Drawer = PermissionDrawer}
   <Drawer />
