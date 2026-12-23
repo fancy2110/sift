@@ -27,6 +27,7 @@ Sift 1.0.0 is the first stable open-source release. Product behavior is unchange
 
 - 0.7.0 already contains the full-circle scan switch, folder usage, cleanup review rework and scan main-thread performance work; 1.0.0 does not alter product logic or cleanup safety behavior.
 - macOS release builds are signed and notarized when the Apple Developer secrets are configured; Windows and Linux installers remain unsigned and are verified by SHA256 checksums.
+- The macOS arm64 release build runs on the `macos-15-intel` runner via `--target aarch64-apple-darwin` and scans the target-specific bundle directory for checksums, avoiding cancellations when GitHub cannot acquire an Apple Silicon hosted runner; the published `aarch64` asset names and architecture are unchanged.
 
 ## [0.6.2] - 2026-12-10
 

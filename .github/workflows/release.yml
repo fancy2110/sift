@@ -61,9 +61,15 @@ jobs:
       matrix:
         include:
           - platform: macos
-            runner: macos-15 # Apple Silicon (arm64); macos-14 was retired 2026-11-02
+            # GitHub's Apple Silicon hosted runners (macos-15 / macos-26 /
+            # macos-latest) can fail to be acquired within the queue window
+            # ("not acquired by Runner of type hosted") during capacity
+            # shortages. Build the arm64 artifact by cross-compiling on the
+            # Intel runner instead; the workspace tests below still run on
+            # the host (x86_64) against the same sources.
+            runner: macos-15-intel
             rust_target: aarch64-apple-darwin
-            bundles: ''
+            bundles: '--target aarch64-apple-darwin'
           - platform: windows
             runner: windows-latest
             rust_target: ''
@@ -216,7 +222,16 @@ jobs:
           # src-tauri-only checkouts) use src-tauri/target. Scan both; a
           # missing directory must not fail the step.
           found=0
-          for bundle in target/release/bundle src-tauri/target/release/bundle; do
+          bundles=(target/release/bundle src-tauri/target/release/bundle)
+          # Cross-compiled targets keep their bundles under
+          # target/<triple>/release/bundle; the host target uses target/release.
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            bundles+=(
+              "target/${{ matrix.rust_target }}/release/bundle"
+              "src-tauri/target/${{ matrix.rust_target }}/release/bundle"
+            )
+          fi
+          for bundle in "${bundles[@]}"; do
             [ -d "$bundle" ] || continue
             while IFS= read -r -d '' f; do
               (cd "$(dirname "$f")" && "${HASH_CMD[@]}" "$(basename "$f")") >> "$OUT"

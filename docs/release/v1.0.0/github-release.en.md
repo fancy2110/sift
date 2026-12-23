@@ -38,6 +38,7 @@ Sift 1.0.0 is the first stable open-source release: the project adopts the MIT L
 - `cargo test --workspace --locked`: 486 passed, 0 failed, 12 ignored by design (tests requiring real Trash, FSEvents or specific system environments).
 - `python3 scripts/check-release.py version --target 1.0.0` and `readiness` passed; `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` passed 28 tests.
 - Local macOS `pnpm tauri build --bundles dmg` (arm64) produced `Sift_1.0.0_aarch64.dmg` (6,045,761 bytes, a local build separate from the CI signed/notarized artifact).
+- The macOS arm64 release job cross-compiles on the `macos-15-intel` runner (`--target aarch64-apple-darwin`) and scans the target-specific bundle directory for checksums, avoiding queue cancellations when GitHub cannot acquire an Apple Silicon hosted runner; the published assets remain `Sift_1.0.0_aarch64.dmg` and `Sift_aarch64.app.tar.gz`.
 - The release PR is merged after its `release-readiness` and `build` checks pass; after pushing `v1.0.0`, `.github/workflows/release.yml` runs `preflight` → three-platform `build` → `verify` to build and verify draft assets and checksums, and after publishing `python3 scripts/check-release.py release --tag v1.0.0` is used for final verification.
 
 ## Installation
