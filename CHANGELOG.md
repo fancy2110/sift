@@ -5,6 +5,29 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-23
+
+Sift 1.0.0 is the first stable open-source release. Product behavior is unchanged from 0.7.0 (which already shipped the full-circle scan switch, folder usage, cleanup review rework and scan main-thread optimizations); 1.0.0 adds the MIT license, rewrites the README and product documentation, adds real product screenshots, and aligns release metadata for the 1.0.0 release.
+
+### Added
+
+- Added the MIT License in `LICENSE` (`Copyright (c) 2026 Fancy2110`) and changed license metadata to MIT across the Cargo workspace and `package.json`.
+- Rewrote `README.md` and `README.en.md` as the open-source project home: project positioning, feature highlights verified against the implementation, real product screenshots with synthetic data, GitHub Releases download/install and signature status, usage and AI/privacy boundaries, safety notes and known limitations, source build, tests and release checks, contributing, and MIT license.
+- Added `docs/screenshots/` with ten product screenshots taken from the current production frontend using synthetic example data and a mock Tauri bridge: home idle/scanning/ready, folder usage, smart suggestions, cleanup review and receipt, explorer preview, permission read-only state and dark theme.
+- Added `docs/release/v1.0.0/github-release.zh.md` and `docs/release/v1.0.0/github-release.en.md`.
+
+### Changed
+
+- Bumped every version source to `1.0.0`: `Cargo.toml` workspace version, workspace members through `version.workspace = true`, `Cargo.lock`, `package.json` and `src-tauri/tauri.conf.json`.
+- Updated `docs/product/description.zh.md` and `docs/product/description.en.md` for 1.0.0 and the MIT license, correcting stale macOS-only, trash-only and AI-key wording to match the current cross-platform implementation.
+- Documented the current safety model accurately: manual cleanup goes through a per-batch review and defaults to the OS Trash; permanent deletion requires enabling it in settings plus per-batch opt-in and cannot be interrupted; partial results, stale analysis, unverified receipts and unfinished scans stay read-only; permission recovery requires a manual rescan.
+- Documented AI as explicitly optional: local rules work fully offline, remote adjudication is gated by the `remote-ai` feature plus runtime consent, keys live in a local `0600` file or environment variable, and only redacted path metadata is sent — never real absolute paths or file contents.
+
+### Notes
+
+- 0.7.0 already contains the full-circle scan switch, folder usage, cleanup review rework and scan main-thread performance work; 1.0.0 does not alter product logic or cleanup safety behavior.
+- macOS release builds are signed and notarized when the Apple Developer secrets are configured; Windows and Linux installers remain unsigned and are verified by SHA256 checksums.
+
 ## [0.6.2] - 2026-12-10
 
 ### Performance
