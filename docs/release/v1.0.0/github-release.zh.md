@@ -38,6 +38,7 @@ Sift 1.0.0 是首个正式开源版本：项目采用 MIT 许可证，重写中�
 - `cargo test --workspace --locked`：486 通过、0 失败、12 项按设计忽略（需要真实回收站、FSEvents 或特定系统环境的用例）。
 - `python3 scripts/check-release.py version --target 1.0.0` 与 `readiness` 通过；`python3 -m unittest discover -s scripts/tests -p 'test_*.py'` 28 项通过。
 - 本地 macOS `pnpm tauri build --bundles dmg`（arm64）成功生成 `Sift_1.0.0_aarch64.dmg`（6,045,761 字节，本地构建产物，独立于 CI 签名/公证产物）。
+- macOS arm64 发布任务在 `macos-15-intel` runner 上交叉编译（`--target aarch64-apple-darwin`），并扫描目标架构的 bundle 目录生成校验和，以避开 GitHub Apple Silicon hosted runner 容量不足导致的排队取消；发布产物仍为 `Sift_1.0.0_aarch64.dmg` 与 `Sift_aarch64.app.tar.gz`。
 - 发布 PR 的 `release-readiness` 与 `build` 检查通过后合并；推送 `v1.0.0` 后由 `.github/workflows/release.yml` 的 `preflight` → 三平台 `build` → `verify` 构建并核验草稿资产与 checksum，发布后使用 `python3 scripts/check-release.py release --tag v1.0.0` 复验。
 
 ## 安装说明
