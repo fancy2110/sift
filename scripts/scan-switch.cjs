@@ -14,6 +14,13 @@ function fixture(language, known) {
   performance.now = () => originalNow() + test.offset;
   test.mode = 'findings';
   test.edit = 0;
+  test.rotation = () => ({
+    time: document.timeline.currentTime,
+    angles: ['.rotor','.ticks'].map(s => {
+      const matrix = new DOMMatrix(getComputedStyle(document.querySelector(s)).transform);
+      return Math.atan2(matrix.b, matrix.a) * 180 / Math.PI;
+    })
+  });
   test.revise = () => {
     const revision = 1 + ++test.edit;
     test.emit('fs://revision', { epoch: 2, revision, storeRevision: revision, stale: false,
@@ -24,6 +31,9 @@ function fixture(language, known) {
     if (name === 'list_volumes') return [{id:'small', name:'Macintosh HD', mountPoint:root,
       totalBytes: known ? 512 * GB : 0, availableBytes:143.4 * GB}];
     if (name === 'monitor_status') return {cleanupMethod: 'trash'};
+    if (name === 'analyze_current' && test.holdAnalysis) {
+      await new Promise(resolve => test.resumeAnalysis = resolve);
+    }
     if (name === 'analyze_current') return {findings: [
       {...test.finding, source:'catalog', reason:'reason.tempFile', size:8 * GB, name:'cache.tmp',
         path:root+'/Users/cache.tmp', fingerprint:'1:1'},
@@ -134,16 +144,53 @@ function fixture(language, known) {
     }
     console.log('stable folder hover and focus', {known, ...before});
   }
-  const rotation = page => page.evaluate(() => ['.rotor','.ticks'].map(s => {
-    const matrix = new DOMMatrix(getComputedStyle(document.querySelector(s)).transform);
-    return Math.atan2(matrix.b, matrix.a) * 180 / Math.PI;
-  }));
+  // Use the browser's animation clock, unaffected by IPC latency or the elapsed-time fixture.
+  const rotation = page => page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => resolve(test.rotation()))));
+  const delta = (a,b) => ((b-a+540)%360)-180;
   const speed = async page => {
-    const a = await rotation(page), start = Date.now();
+    const a = await rotation(page);
     await page.waitForTimeout(500);
     const b = await rotation(page);
-    return b.map((x,i)=> Math.round((((x-a[i]+540)%360)-180)*1000/(Date.now()-start)));
+    return b.angles.map((x,i)=> Math.round(delta(a.angles[i],x)*1000/(b.time-a.time)));
   };
+  async function checkCoast(page, label) {
+    const [outer,inner] = await speed(page);
+    console.log(label,'degrees/s',outer,inner);
+    assert(Math.abs(outer-12)<2 && inner===0, label+' should coast clockwise with stationary ticks');
+  }
+  async function pauseMotion(page) {
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.waitForFunction(()=>['.rotor','.ticks'].every(s =>
+      document.querySelector(s).getAnimations()[0].playState==='paused'));
+    assert.deepEqual(await speed(page),[0,0]);
+    assert.equal(await page.locator('.orbit').evaluate(e=>e.classList.contains('rebound')),false);
+  }
+  // Sample from the click itself so pointer actionability waits don't count towards the ramp.
+  const watchRamp = (page, duration) => page.evaluate(duration => {
+    document.querySelector('.orbit').addEventListener('click', () => {
+      const start = test.rotation();
+      // The document timeline still points at the previous frame during input.
+      start.time = performance.now();
+      test.ramp = new Promise(resolve => {
+        function sample() {
+          const now = test.rotation();
+          if (now.time-start.time >= duration/2) resolve([start, now]);
+          else requestAnimationFrame(sample);
+        }
+        requestAnimationFrame(sample);
+      });
+    }, {once:true, capture:true});
+  }, duration);
+  async function checkRamp(page, duration, from, to) {
+    const [a,b] = await page.evaluate(() => test.ramp);
+    const u = (b.time-a.time)/duration;
+    // Integrate the smoothstep rate up to the sampled frame, allowing for frame quantization.
+    const expected = duration/1000 * (from*u + (to-from)*(u**3 - .5*u**4));
+    const angle = delta(a.angles[0],b.angles[0]);
+    console.log('ramp',from,to,'degrees moved',angle,'expected',expected);
+    assert(Math.abs(angle-expected)<8, 'continuous angle through speed change');
+  }
   try {
     const page = await setup();
     const el = s=>page.locator(s);
@@ -154,9 +201,10 @@ function fixture(language, known) {
     assert.equal(await read('.hub-scope'),'Macintosh HD');
     assert.match(await el('.hub-scope').getAttribute('aria-label'),/Synthetic\/Small/);
     assert.equal(await el('.hub-scope').evaluate(e=>e.tabIndex),-1);
-    assert.deepEqual(await speed(page),[0,0]);
+    await checkCoast(page,'idle');
     assert.equal(await clock(),'00:00');
     await shot(page,'switch-idle');
+    await watchRamp(page,680);
     const rect = await el('.orbit').boundingBox();
     await page.mouse.move(rect.x+rect.width*.96,rect.y+rect.height/2);
     await page.mouse.down();
@@ -174,6 +222,7 @@ function fixture(language, known) {
       return peak;
     });
     assert(peak>1.009 && peak<1.014);
+    await checkRamp(page,680,12,185);
     await act(()=>test.batch({progress:{...test.progress,percent:64}}));
     await page.waitForTimeout(300);
     const fast = await speed(page);
@@ -188,34 +237,41 @@ function fixture(language, known) {
     await page.emulateMedia({colorScheme:'light'});
     await act(()=>test.batch({progress:test.progress}));
     assert.equal(await read('.hub-total'),'99%');
+    await watchRamp(page,760);
     await click('.orbit');
     assert(await el('.orbit').isDisabled());
     assert.equal(await el('.orbit').getAttribute('aria-pressed'),'true');
     const frozen = await clock();
     await act(()=>test.batch({progress:{...test.progress,files:7,percent:1}}));
-    await page.waitForTimeout(840);
+    await checkRamp(page,760,185,12);
+    await page.waitForTimeout(460);
     assert.equal(await el('.cap').evaluate(e=>getComputedStyle(e).opacity),'0');
     assert.equal(await read('.hub-total'),'99%');
     assert.match(await read('.hub-stats'),/120,080/);
     assert.equal(await el('.power').count(),0);
+    await checkCoast(page,'cancelling');
     await shot(page,'switch-stopping');
     await act(()=>test.finish({cancelled:true}));
     await el('.power').waitFor();
-    const coast=await speed(page);
-    console.log('coast degrees/s',coast);
-    assert(Math.abs(coast[0]-12)<3 && coast[1]===0);
+    await checkCoast(page,'stopped');
     assert.equal(await clock(),frozen);
     assert.deepEqual(await act(()=>[test.starts.length,test.cancels,test.forbidden]),[1,[1],[]]);
     await shot(page,'switch-stopped');
     const previous=await rotation(page);
     await el('.orbit').press('Space');
     assert.equal(await clock(),'00:00');
-    assert(Math.abs((await rotation(page))[0]-previous[0])<10);
+    assert(Math.abs(delta(previous.angles[0],(await rotation(page)).angles[0]))<10);
+    await page.waitForTimeout(750);
     await act(()=>test.offset=3600000);
     await el('time').filter({hasText:'01:00:'}).waitFor();
-    await act(()=>{test.finish(); test.offset=0;});
+    await act(()=>{test.holdAnalysis=true; test.finish(); test.offset=0;});
+    await el('.hub-eyebrow').filter({hasText:'正在分析'}).waitFor();
+    await page.waitForTimeout(840);
+    await checkCoast(page,'analyzing');
+    await act(()=>test.resumeAnalysis());
     await el('.suggestions').waitFor();
     assert.equal(await read('.hub-total'),'100%');
+    await checkCoast(page,'completed');
     await shot(page,'switch-ready');
     await click('.orbit');
     await el('#scan-question').waitFor();
@@ -283,6 +339,7 @@ function fixture(language, known) {
 
     const narrow=await setup('en',true,true);
     const button=narrow.locator('.orbit');
+    assert.deepEqual(await speed(narrow),[0,0]);
     await shot(narrow,'english-dark-idle');
     await button.press('Enter');
     await narrow.evaluate(()=>test.batch({progress:{...test.progress,percent:55}}));
@@ -314,6 +371,23 @@ function fixture(language, known) {
     await narrow.waitForFunction(()=>document.activeElement.matches('.orbit'));
     assert.deepEqual(await narrow.evaluate(()=>test.forbidden),[]);
     await narrow.close();
+
+    const motion=await setup();
+    await motion.locator('.orbit').press('Enter');
+    await motion.waitForTimeout(300);
+    await pauseMotion(motion);
+    await motion.emulateMedia({reducedMotion:'no-preference'});
+    await motion.waitForTimeout(800);
+    const resumed=await speed(motion);
+    assert(Math.abs(resumed[0]-185)<18 && Math.abs(resumed[1]+41)<5);
+    await motion.evaluate(()=>test.finish({failed:true}));
+    await motion.locator('.hub-eyebrow').filter({hasText:'扫描失败'}).waitFor();
+    await motion.waitForTimeout(840);
+    await checkCoast(motion,'failed');
+    await pauseMotion(motion);
+    await motion.emulateMedia({reducedMotion:'no-preference'});
+    await checkCoast(motion,'resumed idle');
+    await motion.close();
 
     const missing=await setup('zh',false);
     await missing.locator('.hub-card').first().click();

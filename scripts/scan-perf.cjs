@@ -121,6 +121,7 @@ async function measure(page, cdp, name, mode) {
       if (view === 'folders' && record && !await page.locator('.orbit').count()) break;
       const cdp = await page.context().newCDPSession(page);
       await cdp.send('Performance.enable');
+      if (view === 'home') results['home-idle'] = await measure(page, cdp, 'home-idle', 'spin');
       await page.locator('.hub-cta').first().click();
       await page.waitForFunction(() => test.starts.length === 1);
       const times = interactions[view] = {};

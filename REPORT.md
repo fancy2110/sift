@@ -1,3 +1,32 @@
+# Sift #300 · 扫描开关空闲慢转
+
+基于 Sift 1.0.0 `2ccb8185`，仅在本地分支 `fancy2110/scan-idle-motion` 修改。
+
+## 行为与文件
+
+- `src/lib/components/ScanSwitch.svelte` 复用外弧和内圈各自的 Web Animations 时钟。初始空闲时外弧顺时针 12°/秒，30 秒一圈。启动扫描后从当前角度和转速平滑加速，680 ms 达到 185°/秒，内圈反向转速为外弧的 22%。请求停止、完成或失败时用 760 ms 降至 12°/秒，内圈停转。已停止、分析中和展示建议时继续慢转。
+- 仅在加减速期间用帧回调调整播放速率。匀速时由浏览器持续播放。开启减弱动态会取消调速、暂停双层旋转并清除回弹，关闭后按当前扫描状态恢复。进度、中心内容、计时、焦点和点击范围沿用原逻辑。
+- `scripts/scan-switch.cjs` 使用浏览器动画时间和矩阵角度验证方向、速度及加减速中途的角位移，覆盖跨越 ±180° 的情况。另测分析等待、失败和运行时切换减弱动态。`scripts/scan-perf.cjs` 新增启动扫描前的空闲采样，沿用原预算。`REPORT.md`、`STATE.md` 记录本次交付。
+
+## 本地验证
+
+使用 Node 24.22.3 和 Chrome 159.0.8154.113。浏览器脚本通过合成 Tauri 桥访问本地构建产物。独立安装 playwright-core 1.66.1，执行时设置 `export NODE_PATH="$PWD/target/scan-idle/node_modules" SIFT_SHOTS="$PWD/target/scan-idle/screens"`。[日志](target/scan-idle/logs/)、[截图](target/scan-idle/screens/)与[性能数据](target/scan-perf/)均未提交。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm check` | 通过，0 错误、0 警告，8 个字典各 602 键。 |
+| `pnpm build` | 通过，Vite 提示主分块 553.78 kB 超过 500 kB。 |
+| `node scripts/scan-switch.cjs "$SIFT_SHOTS"` | 通过。空闲、取消等待、已停止、分析、建议就绪、失败及恢复慢转时外弧和内圈分别为 12 和 0°/秒。扫描中为 185 和 −41°/秒。减弱动态时均为 0。按压回弹峰值 1.01185，角度连续性、计时、进度、圆边点击、Enter、Space 和焦点恢复通过。检查 1280×832 与 980×640 截图及溢出断言，未见布局回归。 |
+| `node scripts/scan-feedback.cjs` | 通过，覆盖慢启动取消、快速完成、失败恢复和失效重扫。 |
+| `node scripts/cleanup-review.cjs` | 13 个复核场景通过。 |
+| `node scripts/scan-regression.cjs` | 通过，覆盖目录规模、过期事件、取消与回执校验。 |
+| `node scripts/scan-restore.cjs` | 通过，覆盖冷启动、权限恢复、深层导航及窗口宽窄切换。 |
+| `node scripts/scan-perf.cjs` | 7 个场景及交互预算通过。空闲采样 2562 ms，主线程忙碌 38 ms（预算 250 ms），脚本 3 ms，DOM 变更 0 次。所有场景长任务与 SVG `transform` 属性写入均为 0，帧间隔 P95 为 17 ms。 |
+
+本次未在原生 Tauri WebView 或真实磁盘扫描中验证动效和功耗。未改版本、依赖或发布流程，未推送、开 PR、合并或发布。
+
+---
+
 # Sift #298 · 恢复窗口拖动并缩小初始尺寸
 
 基线为 main `2ccb8185`（Sift 1.0.0），本地分支 `fancy2110/window-drag-size-fix`。仅修改本工作树，不改发布流程、版本、依赖或用户应用。
@@ -41,7 +70,7 @@
 
 以下为既有记录。
 
-# Sift #186 · 整圆扫描开关
+# Sift #186 · 整圆扫描开关（历史记录）
 
 在 `fancy2110/ui-redesign-impl` 上基于 0.6.6 的 `64e6efde` 实现。对照同仓库只读工作树 `../ui-redesign/redesign/` 的 PROPOSAL、prototype、视频抽帧和图录。未修改后端接口、版本号、依赖、发布脚本、工作流或其他工作树。未推送、开 PR、合并或发布。
 
