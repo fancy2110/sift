@@ -1,3 +1,33 @@
+# Sift #305 · 窗口与扫描体验整合回归
+
+在 `fancy2110/integrate-ui-perf-fixes` 上从 main `2ccb8185`（1.0.0）依次 cherry-pick 下列提交。仅两份交付记录冲突，按条目保留了原记录。以独立临时 Git 索引从同一基线重放五份补丁，核对 38 个实现、配置和脚本文件与整合结果完全一致。未引入其他工作树的工作文件、依赖、锁文件变更或构建产物。
+
+| 条目 | 原提交 → 本分支 | 交叉检查 |
+|---|---|---|
+| #298 | `98e5fc13` → `a52609e` | 仅本地 main 窗口添加拖动权限。启动 1080×680、居中、限制溢出，最小 980×640。三页静态标题可拖动，按钮、输入、页签和复核弹窗保持交互。 |
+| #300 | `3b68f92c` → `e045c42`，`bee4953a` → `4ccbd57` | 空闲 12°/秒，双圈时钟就绪后用 680 ms 加速至外圈 185°/秒、内圈 −40.7°/秒。停止、完成、失败用 760 ms 回到慢转，减弱动态暂停。 |
+| #301 | `c025e48d` → `c3d0e92` | 订阅在阻塞线程池读取原子快照，相关命令异步执行，watcher 请求串行。合并列表通知，以 Set 去重。子页延迟挂载，按 48、160、300 行分步显示，验证第 181 行下钻返回焦点。 |
+| #303 | `ba78c761` → `d1cd739` | 智能建议只读状态保留一处提示、一个重扫主按钮和按需出现的权限入口，保留旧建议禁用、未知回执和复核约束。目录占用页保留自身状态。 |
+
+## 在同一构建上的验证
+
+macOS arm64，Node 24.22.3、pnpm 12.18.0、Rust 1.100.1。在 `target/integration/pw` 离线安装 `playwright-core@1.66.1`，设置 `NODE_PATH` 指向其中的 node_modules，截图按脚本使用参数或 `SIFT_SHOTS`。本次日志、图片与指标只保留在本地 `target/integration/`。
+
+- `pnpm check` 通过，0 错误、0 警告，8 种语言各 605 键。 `pnpm build` 通过，Vite 提示主 JS 557.75 kB 超过 500 kB。
+- `window-interaction.cjs` 用锁定的 Tauri 拖动脚本验证三平台分支及 IPC 命令。生成的能力清单确认仅限本地 main。 `smart-scan-status.cjs` 验证权限抽屉、Esc 还焦、键盘重扫及只读保护。另在 target 临时副本扩展视口循环，八语 × 980×640、1080×680、1280×832 × 浅深主题共 48 组过期空态均无溢出。
+- `scan-switch.cjs`、`scan-feedback.cjs`、`scan-restore.cjs`、`cleanup-review.cjs`、`scan-regression.cjs` 通过。覆盖首启和减速中重启、切换减弱动态、取消与恢复、权限变化、深页返回、13 组清理复核、旧扫描代及过期结果的清理拦截。
+- `node scripts/scan-perf.cjs dist target/integration/perf` 七场景通过原预算，帧间隔 P95 均 17 ms，最大 33 ms，长任务与逐帧 SVG 变换写入均为 0。空闲 2,566 ms 内主线程忙碌 79 ms，浏览和目录大小更新分别为 403、344 ms，切页打开 105、108 ms，空格到发出停止命令 29 ms。
+- `cargo check -p sift --locked`、`cargo test --workspace --locked` 通过，486 通过、0 失败、12 默认忽略。另跑 #301「重跑」中列出的五项 ignored 全通过。大目录首代在 91,360 文件处取消，重扫完成 120,080 文件、12,009 目录。百万目录取 10 个子项用时 17 μs。实时管道 `deep_change_latency` → `live-headless.cjs` 四视图各 24 次，P95 为 176–177 ms，最大 179 ms。另一次读取已保存日志只用于核对数据，回读延迟不计作实时指标。
+- `python3 scripts/check-release.py readiness` 及 `python3 -m unittest discover -s scripts/tests -p 'test_*.py'`（28 项）通过。 `git diff --check` 通过。
+
+## 验收范围
+
+Chrome 使用本地生产包、合成 IPC 和隔离数据。真实系统权限、清理和回收站、原生 WebView 鼠标拖动与边角缩放、多屏和跨平台实机、读屏及功耗仍待手测。性能结果是本次样本，原 #300、#301 记录中的额外探针偏差和偶发长帧仍需关注。打包与远端检查结果见对应 PR。
+
+---
+
+下文为各来源分支的历史记录。各自的本地路径、分支状态和实验数据只对应当时的测试环境。
+
 # Sift #303 · 智能建议过期空态
 
 分支 `fancy2110/smart-empty-ui`，基线 `2ccb8185`（Sift 1.0.0）。只改本地工作树的界面、文案、浏览器夹具与交付记录。
