@@ -68,6 +68,12 @@
       outer.play();
       if (active) inner.play();
       function ramp(time: number) {
+        // Changing a pending play's rate can defer its start on every frame.
+        // Let both clocks start before adjusting either one.
+        if (outer.pending || inner.pending) {
+          frame = requestAnimationFrame(ramp);
+          return;
+        }
         const u = Math.min(1, Math.max(0, (time - start) / duration));
         const eased = u * u * (3 - 2 * u);
         outer.playbackRate = from + (target - from) * eased;

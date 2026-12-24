@@ -8,20 +8,30 @@
 - 仅在加减速期间用帧回调调整播放速率。匀速时由浏览器持续播放。开启减弱动态会取消调速、暂停双层旋转并清除回弹，关闭后按当前扫描状态恢复。进度、中心内容、计时、焦点和点击范围沿用原逻辑。
 - `scripts/scan-switch.cjs` 使用浏览器动画时间和矩阵角度验证方向、速度及加减速中途的角位移，覆盖跨越 ±180° 的情况。另测分析等待、失败和运行时切换减弱动态。`scripts/scan-perf.cjs` 新增启动扫描前的空闲采样，沿用原预算。`REPORT.md`、`STATE.md` 记录本次交付。
 
-## 本地验证
+## 首次启动时的内圈修复
 
-使用 Node 24.22.3 和 Chrome 159.0.8154.113。浏览器脚本通过合成 Tauri 桥访问本地构建产物。独立安装 playwright-core 1.66.1，执行时设置 `export NODE_PATH="$PWD/target/scan-idle/node_modules" SIFT_SHOTS="$PWD/target/scan-idle/screens"`。[日志](target/scan-idle/logs/)、[截图](target/scan-idle/screens/)与[性能数据](target/scan-perf/)均未提交。
+独立验收在 `3b68f92` 发现首次启动时内圈偶尔冻结。用同一探针复测该构建，15 次首启中有 8 次在约 350 ms 时仍为 `pending`，播放速率已经升高，动画时间却停在 0。对旧构建单独运行新增的首启测试也在第一个采样点捕获了该缺陷，见 [对照日志](target/inner-fix/logs/control.log)。
+
+`ScanSwitch.svelte` 在任一动画等待启动时暂缓写入速率，避免每帧调整速率反复推迟播放。两个时钟就绪后按原时间轴一起调速，保留当前角度和 680/760 ms 时长。内圈从静止加速至 −40.7°/秒。`scripts/scan-switch.cjs` 在调速时长的 25%、50%、75%、100% 检查两圈实际矩阵角度和内圈各段平均速度，覆盖首次启动、停稳后重启和取消应答后等待 150、300、450 ms 的三次快速重启。
+
+独立验收探针在两个独立目录各跑一次 `inner`，合计 30 次首启（鼠标、键盘、脚本点击和长按）与 6 次停稳后重启均平滑。30 次首启在约 350 ms 时内圈均已转过 2.30° 至 2.66°，无待启动动画，约 750 ms 时已转过 15.92° 至 17.18°。另跑 `ramp`、`rapid`、`reduced` 均通过，实测 680 ms 内圈位移 −13.13°，扫描匀速采样期间应用帧回调为 0 次。原始记录见[旧构建](target/inner-fix/before/inner-ramp.json)、[修复后第一轮](target/inner-fix/probe/inner-ramp.json)及[第二轮](target/inner-repeat/probe/inner-ramp.json)。
+
+## 修复后本地验证
+
+使用 Node 24.22.3 和 Chrome 159.0.8154.113。浏览器脚本通过合成 Tauri 桥访问本地构建产物。独立安装 playwright-core 1.66.1，执行时设置 `export NODE_PATH="$PWD/target/scan-idle/node_modules" SIFT_SHOTS="$PWD/target/inner-fix/screens"`。[日志](target/inner-fix/logs/)、[截图](target/inner-fix/screens/)与[性能数据](target/inner-fix/scan-perf/)均未提交。
 
 | 命令 | 结果 |
 |---|---|
 | `pnpm check` | 通过，0 错误、0 警告，8 个字典各 602 键。 |
-| `pnpm build` | 通过，Vite 提示主分块 553.78 kB 超过 500 kB。 |
+| `pnpm build` | 通过，Vite 提示主分块 553.84 kB 超过 500 kB。 |
 | `node scripts/scan-switch.cjs "$SIFT_SHOTS"` | 通过。空闲、取消等待、已停止、分析、建议就绪、失败及恢复慢转时外弧和内圈分别为 12 和 0°/秒。扫描中为 185 和 −41°/秒。减弱动态时均为 0。按压回弹峰值 1.01185，角度连续性、计时、进度、圆边点击、Enter、Space 和焦点恢复通过。检查 1280×832 与 980×640 截图及溢出断言，未见布局回归。 |
 | `node scripts/scan-feedback.cjs` | 通过，覆盖慢启动取消、快速完成、失败恢复和失效重扫。 |
 | `node scripts/cleanup-review.cjs` | 13 个复核场景通过。 |
 | `node scripts/scan-regression.cjs` | 通过，覆盖目录规模、过期事件、取消与回执校验。 |
 | `node scripts/scan-restore.cjs` | 通过，覆盖冷启动、权限恢复、深层导航及窗口宽窄切换。 |
-| `node scripts/scan-perf.cjs` | 7 个场景及交互预算通过。空闲采样 2562 ms，主线程忙碌 38 ms（预算 250 ms），脚本 3 ms，DOM 变更 0 次。所有场景长任务与 SVG `transform` 属性写入均为 0，帧间隔 P95 为 17 ms。 |
+| `node scripts/scan-perf.cjs dist target/inner-fix/scan-perf` | 7 个场景及交互预算通过。空闲采样 2562 ms，主线程忙碌 28 ms（预算 250 ms），脚本 2 ms，DOM 变更 0 次。所有场景长任务与 SVG `transform` 属性写入均为 0，帧间隔 P95 为 17 ms。 |
+
+额外运行独立验收的 `perf` 探针未通过。首次及单独复跑的空闲回调间隔 P95 均为 22 ms，超过该探针的 20 ms 限值。串行对照[旧构建](target/inner-fix/logs/perf-pair-before.log)与[修复后](target/inner-fix/logs/perf-pair-probe.log)也均为 22 ms，5 秒空闲期间应用帧回调、DOM 变更和长任务均为 0。该探针以回调内的 `performance.now()` 计时，到空闲断言处中止。仓库的 `scan-perf.cjs` 采用浏览器提供的帧时间戳，两项检查均保留原阈值。
 
 本次未在原生 Tauri WebView 或真实磁盘扫描中验证动效和功耗。未改版本、依赖或发布流程，未推送、开 PR、合并或发布。
 

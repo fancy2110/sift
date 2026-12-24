@@ -169,27 +169,47 @@ function fixture(language, known) {
   // Sample from the click itself so pointer actionability waits don't count towards the ramp.
   const watchRamp = (page, duration) => page.evaluate(duration => {
     document.querySelector('.orbit').addEventListener('click', () => {
+      const clocks = ['.rotor','.ticks'].map(s => document.querySelector(s).getAnimations()[0]);
       const start = test.rotation();
+      // A quick restart can interrupt deceleration at any speed.
+      const from = clocks.map((a,i) => a.playbackRate * [185,-40.7][i]);
       // The document timeline still points at the previous frame during input.
       start.time = performance.now();
       test.ramp = new Promise(resolve => {
+        const samples = [start];
         function sample() {
-          const now = test.rotation();
-          if (now.time-start.time >= duration/2) resolve([start, now]);
+          if (document.timeline.currentTime-start.time >= duration*samples.length/4) {
+            samples.push({...test.rotation(), pending:clocks.some(a=>a.pending)});
+          }
+          if (samples.length === 5) resolve({from,samples});
           else requestAnimationFrame(sample);
         }
         requestAnimationFrame(sample);
       });
     }, {once:true, capture:true});
   }, duration);
-  async function checkRamp(page, duration, from, to) {
-    const [a,b] = await page.evaluate(() => test.ramp);
-    const u = (b.time-a.time)/duration;
-    // Integrate the smoothstep rate up to the sampled frame, allowing for frame quantization.
-    const expected = duration/1000 * (from*u + (to-from)*(u**3 - .5*u**4));
-    const angle = delta(a.angles[0],b.angles[0]);
-    console.log('ramp',from,to,'degrees moved',angle,'expected',expected);
-    assert(Math.abs(angle-expected)<8, 'continuous angle through speed change');
+  async function checkRamp(page, duration, to, restarting=false) {
+    const {from,samples} = await page.evaluate(() => test.ramp);
+    const start = samples[0];
+    if (restarting) assert(from[1]<0 && from[1]>-40.7, 'restart interrupts deceleration');
+    else if (to[1]!==0) assert(from[1]===0, 'ticks start from rest');
+    assert(!samples[1].pending, 'both clocks should be running by the first quarter');
+    // A pending clock can report an increasing rate while its rendered ticks stay frozen.
+    // Check both matrices against the integrated smoothstep, plus actual interval speeds.
+    const speeds = samples.slice(1).map((sample,i) => {
+      const u = (sample.time-start.time)/duration;
+      for (const [j,end] of to.entries()) {
+        const expected = duration/1000 * (from[j]*u + (end-from[j])*(u**3 - .5*u**4));
+        const moved = delta(start.angles[j],sample.angles[j]);
+        assert(Math.abs(moved-expected)<(j ? 2 : 8),
+          `${j ? 'inner' : 'outer'} quarter ${i+1}: moved ${moved}°, expected ${expected}°`);
+      }
+      const prev = samples[i];
+      return delta(prev.angles[1],sample.angles[1])*1000/(sample.time-prev.time);
+    });
+    console.log('ramp',from,'to',to,'inner degrees/s by quarter',speeds.map(x=>+x.toFixed(2)));
+    assert(speeds.every(v=>v<0 && v>-50), 'ticks move continuously counterclockwise');
+    if (from[1]===0) assert(speeds.every((v,i)=>!i || v<speeds[i-1]), 'ticks accelerate from rest');
   }
   try {
     const page = await setup();
@@ -222,7 +242,7 @@ function fixture(language, known) {
       return peak;
     });
     assert(peak>1.009 && peak<1.014);
-    await checkRamp(page,680,12,185);
+    await checkRamp(page,680,[185,-40.7]);
     await act(()=>test.batch({progress:{...test.progress,percent:64}}));
     await page.waitForTimeout(300);
     const fast = await speed(page);
@@ -243,8 +263,8 @@ function fixture(language, known) {
     assert.equal(await el('.orbit').getAttribute('aria-pressed'),'true');
     const frozen = await clock();
     await act(()=>test.batch({progress:{...test.progress,files:7,percent:1}}));
-    await checkRamp(page,760,185,12);
-    await page.waitForTimeout(460);
+    await checkRamp(page,760,[12,0]);
+    await page.waitForTimeout(80);
     assert.equal(await el('.cap').evaluate(e=>getComputedStyle(e).opacity),'0');
     assert.equal(await read('.hub-total'),'99%');
     assert.match(await read('.hub-stats'),/120,080/);
@@ -258,10 +278,11 @@ function fixture(language, known) {
     assert.deepEqual(await act(()=>[test.starts.length,test.cancels,test.forbidden]),[1,[1],[]]);
     await shot(page,'switch-stopped');
     const previous=await rotation(page);
+    await watchRamp(page,680);
     await el('.orbit').press('Space');
     assert.equal(await clock(),'00:00');
     assert(Math.abs(delta(previous.angles[0],(await rotation(page)).angles[0]))<10);
-    await page.waitForTimeout(750);
+    await checkRamp(page,680,[185,-40.7]);
     await act(()=>test.offset=3600000);
     await el('time').filter({hasText:'01:00:'}).waitFor();
     await act(()=>{test.holdAnalysis=true; test.finish(); test.offset=0;});
@@ -388,6 +409,25 @@ function fixture(language, known) {
     await motion.emulateMedia({reducedMotion:'no-preference'});
     await checkCoast(motion,'resumed idle');
     await motion.close();
+
+    // Fresh clocks exercise the first-play race. Restart before the ticks finish slowing down.
+    for (const [delay,input] of [[150,'mouse'],[300,'Enter'],[450,'mouse']]) {
+      const fresh=await setup();
+      const orbit=fresh.locator('.orbit');
+      await watchRamp(fresh,680);
+      if (input==='mouse') await orbit.click();
+      else await orbit.press(input);
+      await checkRamp(fresh,680,[185,-40.7]);
+      await orbit.click();
+      await fresh.evaluate(()=>test.finish({cancelled:true}));
+      await fresh.locator('.power').waitFor();
+      await fresh.waitForTimeout(delay);
+      await watchRamp(fresh,680);
+      await orbit.press('Space');
+      await checkRamp(fresh,680,[185,-40.7],true);
+      assert.deepEqual(await fresh.evaluate(()=>[test.starts.length,test.cancels]),[2,[1]]);
+      await fresh.close();
+    }
 
     const missing=await setup('zh',false);
     await missing.locator('.hub-card').first().click();
