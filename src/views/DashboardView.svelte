@@ -48,7 +48,7 @@
 </script>
 
 <div class="dash">
-  <header class="d-head">
+  <header class="d-head" data-tauri-drag-region="deep">
     <button class="btn btn-quiet back" onclick={() => store.goHome()}>
       <Icon name="chevronLeft" size={15} />
     </button>

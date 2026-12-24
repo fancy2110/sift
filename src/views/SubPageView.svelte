@@ -207,7 +207,9 @@
 
 <div class="subpage">
   <header class="sp-head" data-tauri-drag-region>
-    <div class="heading-left">
+    <!-- Limit deep dragging to the volume group. The review dialog and tab bar
+         are also mounted in this header. -->
+    <div class="heading-left" data-tauri-drag-region="deep">
       <button type="button" class="btn btn-quiet sp-back" onclick={() => store.goHome()} aria-label={t('common.back')}>
         <Icon name="chevronLeft" size={16} />
       </button>

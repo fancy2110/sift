@@ -34,7 +34,7 @@
 </script>
 
 <div class="hub">
-  <header data-tauri-drag-region>
+  <header data-tauri-drag-region="deep">
     <span class="brand"><Icon name="spark" size={15} />{t('home.siftAi')}</span>
     <span class="hub-scope" role="img" title={target} aria-label={t('home.scan.scope', [target ?? '—'])}>
       <Icon name="hardDrive" size={19} /><span>{name}</span>

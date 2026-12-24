@@ -1,3 +1,46 @@
+# Sift #298 · 恢复窗口拖动并缩小初始尺寸
+
+基线为 main `2ccb8185`（Sift 1.0.0），本地分支 `fancy2110/window-drag-size-fix`。仅修改本工作树，不改发布流程、版本、依赖或用户应用。
+
+## 诊断与改动
+
+- **移动窗口**。macOS 使用原生装饰、`titleBarStyle: Overlay` 和 `hiddenTitle: true`，内容覆盖标题栏。当前仓库实际锁定 Tauri Rust/API `3.0.0-alpha.2`、CLI `3.0.0-alpha.3`，配置 schema 为 3。查验该版本的 `src/window/scripts/drag.js` 和构建生成的 ACL，`core:default` 包含双击用的 `allow-internal-toggle-maximize`，缺少拖动用的 `allow-start-dragging`。在 `src-tauri/capabilities/default.json` 仅给本地 main 窗口补齐后者。没有额外 JS 监听器、重复调用 `startDragging()` 或新增调整尺寸权限。
+- **命中范围**。当前没有共享 TopBar。原首页和子页的无值属性只命中元素本身，仪表盘没有拖动区。`src/views/HomeView.svelte` 和 `DashboardView.svelte` 的页头改用 `data-tauri-drag-region="deep"`，覆盖空白、品牌、卷名、图标和静态标题。Tauri 沿事件路径遇到按钮、输入等交互元素即停止。`SubPageView.svelte` 保留页头直接拖动，仅对左侧卷名组开启 deep，避免标签条和嵌在页头内的清理复核弹窗成为拖动区。未更改布局。`src/App.svelte` 和 `src/app.css` 原有 macOS 顶部留白继续生效，背景层忽略指针，未发现常驻拦截层或 CSS 拖动逻辑。
+- **缩放**。原生 `decorations`、`resizable`、`maximizable` 默认均为 true，`transparent` 为 false，无最大宽高、启动最大化或后端尺寸覆盖。没有证据表明边缘缩放被关闭，原尺寸过大会使部分边缘难以触及。保留系统边框、窗口控制和边角缩放。Windows/Linux 保留原生标题栏，Linux 的最大化和位置也受窗口管理器控制。
+- **初始尺寸**。`src-tauri/tauri.conf.json` 从 1280×832 改为 **1080×680** 逻辑像素，原高度已超过 800，未发现物理像素倍乘。启用 `center` 和 `preventOverflow`，由 Wry 按显示器可用工作区约束初始尺寸并居中。1280×800 和 1440×900 分别留出 120 和 220 逻辑像素的总高度供菜单栏、Dock 等使用。保留 **980×640** 的可读下限，沿用现有紧凑布局。可用空间低于最小尺寸加系统边框时仍无法保证完全容纳。
+
+## 验证
+
+以下命令在本工作树 macOS arm64 上通过。[日志](target/window-298/logs/) 和 [截图](target/window-298/screens/) 仅留本地。浏览器测试使用独立无头 Chrome、合成数据和本地 dist，拦截外部请求。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm check` | 0 错误，0 警告，8 种语言各 602 键通过。 |
+| `pnpm build` | 通过。主 JS 553.83 kB，Vite 提示分块超过 500 kB。 |
+| `cargo check -p sift --locked` | 通过，构建生成的 main 能力清单含拖动权限。 |
+| `cargo test -p sift --lib --locked` | 81 通过，0 失败，8 默认忽略。 |
+| `CI=true pnpm tauri build` | 通过。生成本地 [Sift.app](target/release/bundle/macos/Sift.app) 和 [arm64 DMG](target/release/bundle/dmg/Sift_1.0.0_aarch64.dmg)。另有既有标识符 `com.sift.app` 以 .app 结尾的提示。未安装、发布或启动该应用。 |
+| `node scripts/window-interaction.cjs target/window-298/screens` | 新增夹具验证配置和权限，从 Cargo 锁定依赖加载真实拖动脚本，模拟 IPC。macOS 分支 1080×680、980×640，Windows/Linux 分支 980×640 全通过。三页空白双击发出拖动和最大化切换命令，静态标题可拖动，设置、输入、标签、返回正常且不发拖动命令，复核弹窗无 deep 祖先。检查关键控件边界和 macOS 左上 80×24 留白。 |
+| `node scripts/scan-switch.cjs target/window-298/screens/scan` | 既有 1280×832、980×640 的扫描开关、深浅主题、目录、建议、键盘和溢出检查通过。 |
+| `node scripts/cleanup-review.cjs` | 复核弹窗等 13 场景通过。 |
+| `git diff --cached --check` | 通过。 |
+
+复跑浏览器检查前先执行上表前端构建和 Cargo 检查，再运行 `npm install --prefix "$PWD/target/window-298" --ignore-scripts --no-audit --no-fund playwright-core@1.66.1`，设置 `export NODE_PATH="$PWD/target/window-298/node_modules"`。已目检 [默认首页](target/window-298/screens/macos-1080-hub.png)、[小窗子页](target/window-298/screens/macos-980-sp-head.png) 和 [小窗仪表盘](target/window-298/screens/macos-980-d-head.png)。
+
+**原生隔离检查**。使用本次 debug 依赖临时编译 [独立 Wry 探针](target/window-298/native.rs)，运行 `target/window-298/native`，读取同一窗口配置并覆盖为隐藏、无焦点，独立标识符，无 WebView、业务服务或托盘。[实测记录](target/window-298/logs/native.log) 显示 2× 屏幕可用区为 1728×1084，起点 (0, 33)，内外尺寸均为 1080×680，居中位置 (324, 235)。AppKit 最小尺寸为 980×640，三个原生按钮范围在 x=9–69、y=9–23。可移动、可调整大小、有装饰、允许最大化均为真。程序移至 (336, 245)，依次调整为 980×640、1100×700、1080×680，窗口始终隐藏。首次立即读取位置时仍是旧值，确认 Tao 异步处理后让主线程事件循环处理队列再读取，复测通过。探针与编译产物仅留本地。
+
+## 仍需手动验收
+
+未操作用户桌面或正在运行的 Sift。浏览器验证到 IPC 命令边界，隐藏窗口验证原生几何属性。真实 WKWebView 鼠标拖动、边角命中、最大化/还原、不同屏幕及 Windows/Linux 原生行为仍需在隔离桌面检查。
+
+1. 在 1280×800、1440×900 逻辑分辨率下分别冷启动，显示菜单栏和 Dock，检查居中、四边可触达、红黄绿按钮无遮挡。切换缩放比例复查。
+2. 在首页空白、品牌、卷名，子页空白和卷名，仪表盘标题处按住左键移动并松开。用设置按钮、输入框、标签、返回和复核弹窗确认点击、输入与选择不会带动窗口。
+3. 拖动四边和四角，缩至 980×640 后继续缩小应受限，再拉大。确认首页四卡、扫描圆、标签和子页操作区可用。双击页头空白进行最大化和还原，检查系统窗口按钮。Windows/Linux 同时检查原生标题栏与边框。
+
+---
+
+以下为既有记录。
+
 # Sift #186 · 整圆扫描开关
 
 在 `fancy2110/ui-redesign-impl` 上基于 0.6.6 的 `64e6efde` 实现。对照同仓库只读工作树 `../ui-redesign/redesign/` 的 PROPOSAL、prototype、视频抽帧和图录。未修改后端接口、版本号、依赖、发布脚本、工作流或其他工作树。未推送、开 PR、合并或发布。
