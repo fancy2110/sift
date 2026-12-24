@@ -1,3 +1,57 @@
+# Sift #303 · 智能建议过期空态
+
+分支 `fancy2110/smart-empty-ui`，基线 `2ccb8185`（Sift 1.0.0）。只改本地工作树的界面、文案、浏览器夹具与交付记录。
+
+## 复现与取舍
+
+对照原附件，用 `scan-feedback.cjs` 的合成桥完成一次扫描，保留一个未授权目录，再发送同时带有 `stale` 和 `analysisStale` 的同代文件变更事件。基线中，`partialScan` 触发紫色横幅，`analysisStale` 清空建议并触发居中空态。底栏又显示过期原因，短时通知还可能给出第二个重扫入口。对比图使用合成卷 `/Synthetic/Small`，基线先关闭短时通知以匹配附件。
+
+- **聚合提示。** 在原有卡片的页签下用一处左对齐状态区说明原因、只读限制和下一步。空态下操作紧跟说明，有建议时改为横向紧凑排列。容量区和底栏不再复述，空态底栏改放扫描范围并隐藏无项目可操作的筛选项，保留禁用的清理确认。切到目录占用仍能看到磁盘状态。
+- **明确操作。** 主按钮沿用 `store.rescan()`。有权限限制时才提供带未读数的「查看权限」，通过 `showPermissions()` 打开共享抽屉，避免暗示所有系统保护目录都能授权。只在智能建议自身已提供重扫操作时隐去浮动通知，其他页面沿用原来的通知时限。
+- **状态优先级。** 未知清理回执单独提示待核实，避免误报文件变化。分析失败或未完成时保留具体状态，额外错误仍用警报呈现，与标题相同的失败原因在状态区只显示一次。正常无建议、仅看已选为空和计划任务提示仍有各自语义。
+- **不变的约束。** 核对过 `src/lib/store.svelte.ts`、`src/lib/review.ts` 和共享权限抽屉。未修改扫描代、范围、授权、复核、清理门槛、重扫确认或后端代码。未改版本、依赖、发布流程和其他工作树。未推送、开 PR、合并或发布。
+
+## 改动文件
+
+| 文件 | 内容 |
+|---|---|
+| `src/views/SubPageView.svelte`、`src/lib/components/{SmartScanStatus,DiskOverview,ChangeNotice}.svelte` | 合并异常状态，按内容切换布局，统一行动入口和读屏提示 |
+| `src/lib/locales/{zh,zh-TW,en,ja,ko,hi,id,ru}.json` | 新增只读说明、部分结果提示、带数量的权限入口三个键 |
+| `scripts/{smart-scan-status,scan-feedback,scan-restore,cleanup-review}.cjs` | 生产包浏览器回归与截图 |
+| `REPORT.md`、`STATE.md` | 交付记录，保留既有报告 |
+
+## 截图与检查
+
+截图和原始日志在本工作树的 `target/ui-303/`，按仓库规则留在本地。基线由 `node target/ui-303/before.cjs` 加载改动前的构建产物生成。
+
+| 视口 | 基线 | 改后 |
+|---|---|---|
+| 980 × 640 | [中文浅色](target/ui-303/screens/before-zh-light-980.png) · [英文深色](target/ui-303/screens/before-en-dark-980.png) | [中文浅色](target/ui-303/screens/after-zh-light-980.png) · [英文深色](target/ui-303/screens/after-en-dark-980.png) |
+| 1280 × 832 | [中文深色](target/ui-303/screens/before-zh-dark-1280.png) · [英文浅色](target/ui-303/screens/before-en-light-1280.png) | [中文深色](target/ui-303/screens/after-zh-dark-1280.png) · [英文浅色](target/ui-303/screens/after-en-light-1280.png) |
+
+[全部截图](target/ui-303/screens/) 还包括两种尺寸的中英文浅深色完整组合、[部分结果](target/ui-303/screens/partial-empty.png)、[权限抽屉](target/ui-303/screens/drawer.png)、[权限已恢复](target/ui-303/screens/scan-restore/two-stale-2.png)、[过期但有列表](target/ui-303/screens/rows-zh-dark-980.png)、[俄语长文](target/ui-303/screens/rows-ru-dark-980.png)、[扫描失败](target/ui-303/screens/scan-feedback/smart-failed.png)和[分析失败](target/ui-303/screens/scan-feedback/smart-analysis-error.png)。
+
+环境为 Node 24.22.3、pnpm 12.18.0 和本机无头 Chrome。默认依赖没有 `playwright-core`，通过 `npm install --offline --prefix target/ui-303/deps --no-audit --no-fund playwright-core@1.66.1` 隔离安装。运行浏览器脚本前设置 `export NODE_PATH="$PWD/target/ui-303/deps/node_modules"`。仅加载本地 dist，拦截外部请求。详见[退出码](target/ui-303/logs/results.txt)和[日志](target/ui-303/logs/)。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm check` | 通过，0 错误、0 警告，8 个字典各 605 键，占位符一致 |
+| `pnpm build` | 通过，Vite 沿用主分块超过 500 kB 的提示（基线 553.82 kB，本次 556.70 kB） |
+| `node scripts/scan-feedback.cjs target/ui-303/screens/scan-feedback` | 通过，停止、未分析、分析失败、扫描失败均有单一重扫入口。两个卷均验证轮询不会自动清理或重启，手动点击仅重扫原范围一次 |
+| `node scripts/scan-restore.cjs target/ui-303/screens/scan-restore` | 通过，部分恢复保留权限入口，全部恢复隐藏入口，建议仍只读 |
+| `node scripts/cleanup-review.cjs` | 13 个场景通过，含取消重扫保留选择与还焦、共享授权、跳过、系统保护、异常回执 |
+| `node scripts/scan-regression.cjs` | 通过，过期、部分、未核实、批次与方式变化仍阻止清理 |
+| `node scripts/scan-switch.cjs` | 通过，首页通知、目录占用、建议、计时、键盘与动效回归正常 |
+| `node scripts/smart-scan-status.cjs target/ui-303/screens` | 新夹具 8 语通过，验证过期提示唯一、主按钮唯一、权限数、抽屉 Esc 还焦、键盘重扫、保留旧列表时禁用勾选，以及窄屏浅深色布局 |
+
+临时预览曾在构建完成前读到旧包，之后宽泛的按钮定位又匹配到了两个入口。构建完成后按主要操作定位，预览正常。初次目检发现部分失败与权限恢复截图处于页面淡入阶段，夹具已改为检查祖先元素透明度并重跑。复查中英文两种尺寸、深浅色、无权限缺口、失败与俄语长文等样例，状态与操作清晰，未见遮挡或溢出。
+
+## 未验证边界
+
+本次仅使用合成事件和浏览器生产包。未执行真实磁盘扫描、系统权限变更、文件清理或原生 Tauri WebView、读屏软件、跨平台字体及放大显示测试。八语已检查键、占位符与布局，未做各语言母语审校。
+
+---
+
 # Sift #301 · 扫描启动、事件突发与提交阶段的主线程阻塞
 
 基线 `2ccb8185`（1.0.0，已含 #196），仅本地分支 `fancy2110/scan-perf-2`。在临时目录复现了两处问题。

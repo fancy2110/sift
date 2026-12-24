@@ -1,5 +1,6 @@
 <script lang="ts">
   import DiskOverview from '../lib/components/DiskOverview.svelte';
+  import SmartScanStatus from '../lib/components/SmartScanStatus.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import CleanupReview from '../lib/components/CleanupReview.svelte';
   import { uniqueTargets, recyclable } from '../lib/review';
@@ -56,6 +57,10 @@
       ? store.smartItems.filter((item) => store.isSelected(item.id))
       : store.smartItems
   );
+  const inlineStatus = $derived(store.partialScan || store.analysisStale ||
+    ['failed', 'stopped', 'error', 'pending'].includes(store.scanStatus));
+  const inSuggestions = $derived(store.subTab === 'smart' && !store.showFolders);
+  const emptyStatus = $derived(inSuggestions && inlineStatus && !store.smartItems.length);
 
   // Family-driven icon: never infer from a (possibly localized) path string.
   function kindIcon(item: { kind: string; isDir: boolean; safety: string }): string {
@@ -280,25 +285,11 @@
       <!-- SMART -->
       <div class="pager-panel" role="tabpanel" aria-labelledby="tab-smart" inert={store.subTab !== 'smart'} style="width:{panelWidth}%">
         <div class="smart-scroll">
-          <DiskOverview {drill}>
-            {#if store.scanError}<p class="sched-banner-text" role="alert">{store.scanError}</p>{/if}
-            {#if store.partialScan || (store.analysisStale && store.smartItems.length)}
-              <div class="sched-banner">
-                <div class="sched-banner-text" role="status">
-                  {#if store.awaitingVerification}
-                    {t('batch.unknown')}
-                  {:else}
-                    {store.scopePath} · {store.stale || store.explorerUnverified ? t('explorer.unverified') : t('batch.unread', [store.unread])}
-                    <br />{t('home.scan.' + store.analysisStatus)} · {t('batch.readonly')}
-                  {/if}
-                </div>
-                {#if store.restricted}
-                  <button class="sched-banner-btn" onclick={() => store.showPermissions()}>{t('permission.drawerTab')}</button>
-                {/if}
-                {#if store.smartItems.length || (!store.analysisStale && store.scanPhase === 'completed')}
-                  <button class="sched-banner-btn" disabled={store.scanning} onclick={() => store.rescan()}>{t('home.scan.rescan')}</button>
-                {/if}
-              </div>
+          <DiskOverview {drill} {inlineStatus}>
+            {#if inlineStatus}
+              <SmartScanStatus />
+            {:else if store.scanError}
+              <p class="sched-banner-text" role="alert">{store.scanError}</p>
             {/if}
             {#if store.scheduledPending}
               <div class="sched-banner">
@@ -374,15 +365,12 @@
                 </span>
               </article>
             {:else}
-              <div class="panel-empty" in:fade={{ duration: 300 }}>
-                <Icon name="info" size={24} />
-                <p role="status">{smartFilter === 'selected' && store.smartItems.length
-                  ? t('sub.noSelected') : t('home.scan.' + store.scanStatus)}</p>
-                {#if store.analysisStale || store.scanStatus === 'error' || store.scanStatus === 'pending' || store.scanPhase === 'failed' || store.scanPhase === 'stopped'}
-                  <button class="btn btn-primary" type="button" disabled={store.scanning || !store.scopePath}
-                    onclick={() => void store.rescan()}>{t('home.scan.rescan')}</button>
-                {/if}
-              </div>
+              {#if !inlineStatus || store.smartItems.length}
+                <div class="panel-empty" in:fade={{ duration: 300 }}>
+                  <Icon name="info" size={24} />
+                  <p role="status">{store.smartItems.length ? t('sub.noSelected') : t('home.scan.' + store.scanStatus)}</p>
+                </div>
+              {/if}
             {/each}
           </DiskOverview>
         </div>
@@ -558,16 +546,19 @@
 
   <footer class="sp-status">
     <span class="sp-status-l">
-      {#if store.subTab === 'smart' || store.subTab === 'explorer'}{t('sub.statusOrder')}{/if}
+      {#if emptyStatus && store.scopePath}
+        <span class="status-scope" title={store.scopePath}>{t('home.scan.scope', [store.scopePath])}</span>
+      {:else if store.subTab === 'smart' || store.subTab === 'explorer'}
+        {t('sub.statusOrder')}
+      {/if}
       {#if store.scanPhase === 'scanning'}
         <span class="status-progress">· {t('sub.statusScanning', [Math.min(99, Math.round(store.progress.percent))])}</span>
-      {:else if store.scanStatus !== 'suggestions'}
-        <span class="status-progress">· {t('home.scan.' + store.scanStatus)}</span>
-      {:else}
-        <span class="status-progress">· {t('sub.statusAnalysed', [String(store.findings.length)])}</span>
+      {:else if !inSuggestions || !inlineStatus}
+        <span class="status-progress">· {store.scanStatus === 'suggestions'
+          ? t('sub.statusAnalysed', [String(store.findings.length)]) : t('home.scan.' + store.scanStatus)}</span>
       {/if}
     </span>
-    {#if store.subTab === 'smart' && !store.showFolders}
+    {#if inSuggestions && !emptyStatus}
       <span class="sp-status-r">
         <button
           type="button"
@@ -741,6 +732,7 @@
     font-weight: 600;
     cursor: pointer;
   }
+  .status-scope { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .status-progress {
     margin-left: 2px;
     font-family: var(--font-mono);

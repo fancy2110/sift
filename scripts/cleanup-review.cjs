@@ -82,7 +82,7 @@ function fixture(language, setting) {
           await act(()=>test.finish());
           await click('.suggestions');
           await page.locator('.sp-confirm:disabled').waitFor();
-          await click('.sched-banner-btn');
+          await click('.scan-state [aria-haspopup=dialog]');
           await click('.perm-card .perm-btn:not(.primary)');
           await page.locator('.perm-card').waitFor({state:'detached'});
           assert.deepEqual(await act(()=>test.grants.map(g=>g.granted)),[false]);
@@ -122,7 +122,13 @@ function fixture(language, setting) {
           await act(()=>test.batch({permissions:[{id:'p',name:'locked',path:'/Synthetic/Small/locked',tcc:true}]}));
           await page.locator('.sp-confirm:disabled').waitFor();
           assert.equal(await page.locator('.check-box:enabled').count(),0);
-          await click('.sched-banner-btn');
+          await click('.scan-state .btn-primary');
+          await page.locator('#scan-question').filter({hasText:'会清空当前选择'}).waitFor();
+          await page.keyboard.press('Escape');
+          await page.waitForFunction(()=>document.activeElement.matches('.scan-state .btn-primary'));
+          assert.equal(await act(()=>test.starts.length),1);
+          assert.equal(await page.locator('.check-box[aria-checked=true]').count(),2);
+          await click('.scan-state [aria-haspopup=dialog]');
           await click('.perm-btn.primary');
           await click('.perm-btn.primary');
           await page.locator('dialog [role=alert]').filter({hasText:'/Synthetic/Small/locked'}).waitFor();
@@ -241,7 +247,9 @@ function fixture(language, setting) {
             if (unknown) {
               assert(await page.locator('.sp-confirm').isDisabled());
               assert.equal(await page.locator('.check-box:enabled').count(),0);
-              await click('.smart-scroll .sched-banner-btn');
+              assert.match(await page.locator('.sheet').innerText(),/结果待核实/);
+              assert.doesNotMatch(await page.locator('.sheet').innerText(),/文件已变化/);
+              await click('.smart-scroll .scan-state .btn-primary');
               await page.waitForFunction(()=>test.starts.length===2);
               assert(await page.locator('.sp-confirm').isDisabled());
               await act(()=>test.finish());

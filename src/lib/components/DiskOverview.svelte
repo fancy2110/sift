@@ -7,7 +7,11 @@
   import { streamPage } from '../streamPage.svelte';
   import Icon from './Icon.svelte';
 
-  let { children, drill }: { children: Snippet; drill: (path: string, trigger: HTMLElement) => void } = $props();
+  let { children, drill, inlineStatus }: {
+    children: Snippet;
+    drill: (path: string, trigger: HTMLElement) => void;
+    inlineStatus: boolean;
+  } = $props();
   const volume = $derived(store.scanVolume);
   const used = $derived(store.usedPercent);
   const icons = $props.id();
@@ -49,9 +53,11 @@
           {t('home.healthUsed', [formatSize(volume.totalBytes - volume.availableBytes)])} / {formatSize(volume.totalBytes)}
         {/if}
       </p>
-      <p class:warning={store.partialScan || store.analysisStale}>
-        {store.awaitingVerification ? t('batch.unknown') : store.analysisStale ? t('disk.readonly') : t('home.scan.' + store.scanStatus)}
-      </p>
+      {#if store.showFolders || !inlineStatus}
+        <p class:warning={store.partialScan || store.analysisStale}>
+          {store.awaitingVerification ? t('batch.unknown') : store.analysisStale ? t('disk.readonly') : t('home.scan.' + store.scanStatus)}
+        </p>
+      {/if}
     </div>
     {#if used != null}
       <div class="gauge">
