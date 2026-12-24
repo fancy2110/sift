@@ -1,3 +1,92 @@
+# Sift #301 · 扫描启动、事件突发与提交阶段的主线程阻塞
+
+基线 `2ccb8185`（1.0.0，已含 #196），仅本地分支 `fancy2110/scan-perf-2`。在临时目录复现了两处问题。
+
+* Tauri 的同步 `scan_subscription` 与扫描发布共用 `start_gate` 和队列读屏障。故意让订阅碰上最终索引提交，同步派发卡住 **132.715 ms**。改后派发 **0.017 ms**，快照仍在后台等待完整提交。轮询并非每次都会撞上这把锁。
+* 扫描泵的 64 ms 窗口还会在发现或大小记录达到 2,000 条时提前刷新。实录 59 个间隔里 55 个短于 64 ms，中位 8.003 ms，最短 1.216 ms。原来的定频测试没有覆盖宽目录反复扩张、每批复制及排序全量可见子树、同步更新两个面板、隐式读完全部文件和目录页。基线 Chrome 目录页出现 3 次长任务，WebKit 帧间隔 p95 达 62 ms。
+
+## 启动与后台线程核查
+
+| 路径 | 证据与改动 |
+|---|---|
+| 点击、命令、监听 | `AppStore.init` 注册监听，点击只重置状态、发 `start_scan`，在 epoch 返回前缓存早到事件。原 `src-tauri/src/scanner.rs::start_scan` 已用 `spawn_blocking`，派发仅 0.303 ms。保留拒绝重复启动、安装新代、启动失败终态、停止和完成顺序。没有在扫描就绪前提前确认成功。 |
+| 根与枚举 | Store 在应用初始化时打开。旧 control 关闭、卷剩余空间、路径与策略、平台 watcher 注册、首次 journal 打开、根身份与连续性检查、扫描任务创建均在启动工作线程。watcher 先注册再开始走树以防漏变更，事件循环另启线程。托盘与计划任务分别走 `sift-tray-scan` 和 `sift-schedule`。引擎 coordinator 和 workers 负责枚举、权限、目录大小与聚合。 |
+| 发布与读取 | `sift-tauri-scan` 在后台更新索引、写入、发 batch/done。分页和目录请求走异步命令及 FetchQueue，大小树与 `analyze_current`（规则、分析、持久化）走阻塞池。订阅改为阻塞池内按原顺序加锁、返回同样的原子快照。epoch、revision、快照序号和 generation 校验保留。取消、暂停、恢复、焦点仍只获取短锁发送控制信号，不等提交。 |
+| 邻接命令 | `scanner.rs` 的授权、`watcher.rs` 冷订阅、`size_tree.rs` 缓存批读、`analyze.rs` 监控状态与建议持久化、`apps.rs` 环境快照改用 `#[tauri::command(async)]`。锁定版本的 tauri-macros 走异步运行时，避免同步派发时等待锁、平台调用或数据库。前端 `src/lib/ipc.ts` 串行发 watcher 请求，维护切页时焦点、验证票据与取消顺序。这些旁路是代码审查发现的潜在阻塞，未逐项计时。 |
+| Tauri → WebView | 锁定的 Tauri 3 alpha 在调用者侧 `EmitArgs::new` 序列化，`emit_js_script` 生成 JS 字面量交给 WebView eval。新录制到 done 前 60 次 Rust batch emit 含序列化和本地监听合计 24.212 ms，最大 2.149 ms，约占扫描墙钟的 1.7%，发生在泵线程。原生 Wry 调度与 WK 跨进程成本未测。WebView 必须接收事件、解析数据并更新 DOM。 |
+
+## 实录与复现
+
+`scripts/record-scan-trace.py` 在 target 下创建一次性源码副本，装入 `scripts/scan-trace.rs`。Tauri MockRuntime 的 `on_message` 走真实命令宏和 Rust 的 `app.listen`，隔离 Store、journal、原生 watcher、扫描泵、分析和分页。不开原生窗口，不扫用户目录。测试只在新建的临时树中造数据，扫描时只读，结束后移除。非 root Unix 用户运行，需可用约 1 GiB 临时数据空间及编译空间。
+
+- 24,000 个一级项目，各 5 个文件，6,000 个含 node_modules，60 个 9 MiB 文件。另有 10,000 个散文件、3 个 16 MiB 文件和一个 mode 000 目录。两版均得到 **130,003 文件、30,002 目录、862,076,928 字节、1 待授权、0 拒绝、63 个分析候选**，完成 100%，无取消或失败。
+- 基线实录从 started 到 done 共 62 条事件。60 个 batch 共 23,022,831 字节，最大 648,447 字节，含 24,002 条 discovered、76,628 条 sized、1 条权限和 4 个 progress。单批最多 2,000 条 discovered 或 2,004 条 sized（事件处理完后检查阈值）。首批 124.8 ms，首次计数进度 650.0 ms。另录实际 `list_dir_entries`、`list_dir_files`、`scan_children` 及分析回复。旧 UI 每轮读 114+81 页共 18,711,020 字节，完成与新 Store revision 使合计达到 **390 页、37,422,040 字节**。首个文件页 54.87 ms、目录子页 102.28 ms，都是异步等待。
+- 启动派发 / 收到 epoch / 首批 / 首次进度 / done / 分析命令耗时（ms）基线 0.303 / 55.73 / 124.8 / 650.0 / 1370.36 / 47.54，修改后 0.255 / 47.96 / 118.5 / 713.0 / 1452.46 / 46.60。扫描约 9.49 万 → 8.95 万文件/秒，另一次修改后 1723.27 ms。吞吐有波动，未证实加速。首批与提交时的订阅派发从 2.161 / 132.715 降至 0.016 / 0.017 ms，含等待的回复为 2.238 / 143.874 ms。另一轮派发 0.022 / 0.020 ms。测试主动对齐提交，量的是最坏时序风险。
+- `scripts/scan-trace.cjs` 加载生产 dist，复用 `scan-feedback.cjs` 的 bridge，把同一录制按原相对时刻用定时器派发，经 JS 字面量解析和真实 Svelte 监听器。读页按请求回复，轮询用最终 revision，分析用实际响应及耗时，监控、建议等外围接口用夹具。每视图单独打开，200 ms 后点击目录或浏览器。采集到分析返回、轮询完成后再等 350 ms。另起一页在首次进度后按 Space 停止。原生后台与回放并非同时运行。回放命令返回时间由录制驱动。
+
+## 同轨回放前后对照
+
+基线录制，1280 × 832，Chrome 159.0.8154.113 和 WebKit 27.2。表中时间均为 ms。busy 是 CDP TaskDuration 差值。长任务与 LoAF 来自 PerformanceObserver，WebKit 不支持的项记为 —。打开耗时从触发切页计到 rAF 见到首行，帧间隔取 rAF 回调实到时间。
+
+| 场景 | busy | 长任务数 / 最长 | LoAF 数 | 帧间隔 p95 / 最大 | 打开 | 事件最大延后 | DOM 变更记录 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Chrome 首页 | 486→182 | 0/0→0/0 | 0→0 | 21/29→22/24 | — | 23→5 | 36→36 |
+| Chrome 目录 | 907→279 | 3/68→0/0 | 4→0 | 44/76→23/27 | 66→21 | 81→8 | 21078→2677 |
+| Chrome 浏览器 | 787→319 | 0/0→0/0 | 1→0 | 26/55→23/33 | 51→23 | 60→11 | 19032→5353 |
+| WebKit 首页 | — | — | — | 26/31→19/28 | — | 14→6 | 36→36 |
+| WebKit 目录 | — | — | — | 62/131→27/41 | 141→33 | 108→15 | 21378→2677 |
+| WebKit 浏览器 | — | — | — | 32/66→23/44 | 66→35 | 53→12 | 19332→5353 |
+
+- Chrome 目录页 busy 降 69%。脚本 658→161（占 busy 73%→58%），样式与布局 76→44（8%→16%）。事件解析 87→87、同步处理 207→13、回调返回到下一个微任务 253→4，基线分别约 10%、23%、28%。微任务是 Svelte 即时刷新近似值，延时合并后的列表成本计在 busy 内。各计时口径交叠，不相加估算 CPU。目录页隐藏的 300 行降至 0。WebKit 目录解析 185→195、同步处理 148→15、微任务 387→7，解析仍占明显成本，未压缩或丢弃事件。
+- 首页点击处理 / 首帧 / 命令返回 / 首次进度，Chrome 6/28/62/653→6/26/62/653，WebKit 3/15/58/656→3/14/57/656。点击后 0–1 ms 内发命令。Chrome 首页 done / 分析后触发建议 1371/1420→1373/1424。Space 到取消 IPC（含 Playwright 往返）Chrome 3→2，WebKit 7→7。启动同步路径未见稳定长任务，无法断言已复现 owner 机器上的每一种首帧卡顿。
+
+## 修复范围
+
+- `src/lib/store.svelte.ts` 增量维护子路径 Set，根预览全为固定工作集，不再逐批遍历复制做淘汰。明细快照按需生成，历史快照保持不可变。自动根只消费目录流，显式下钻仍走原有文件与子目录分页，正式浏览仍取 `list_dir_entries`。仅在挂载时排序，合并 64 ms 内列表通知，原始批记录、权限、进度与完成仍即时处理。重扫会清理计时器。分析结果按数组替换，按路径首次命中建索引，避免逐行查找全表。
+- `src/views/SubPageView.svelte`、`src/lib/components/{DiskOverview,ExplorerColumns}.svelte`、`src/lib/streamPage.svelte.ts` 延后非活动页首次挂载，扫描时只生成活动页的行，复用 SVG 图标定义。流式首屏先显示 48 行，32/64 ms 后扩到 160/300 行。再次进入保留已渲染深度以便找回焦点。没有增加逐帧 JS 写入或改变转环、扫描协议、清理逻辑、设置和版本。
+- `scripts/scan-regression.cjs` 与 `scripts/live-headless.cjs` 跟踪实际 getter 与排序方法，回归重复路径、状态更新与快照。原 `scripts/scan-perf.cjs` 增加流式第 181 行下钻返回焦点校验，原预算不变。
+
+## 重跑
+
+在已安装项目依赖、本机 Chrome 及 Rust 工具链的 macOS 普通用户下执行。脚本依赖另装在 target，仓库无需更改依赖。使用锁定依赖编译后，录制器可离线运行。
+
+```sh
+pnpm check
+pnpm build
+cargo check -p sift --locked
+cargo test --workspace --locked
+npm install --prefix target/301/tools playwright-core@1.66.1
+export NODE_PATH="$PWD/target/301/tools/node_modules"
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/target/301/pw"
+node "$NODE_PATH/playwright-core/cli.js" install webkit
+SIFT_ASSERT_DISPATCH=1 python3 scripts/record-scan-trace.py
+node scripts/scan-trace.cjs target/scan-trace.json dist target/replay-ch
+node scripts/scan-trace.cjs target/scan-trace.json dist target/replay-wk --webkit
+for test in scan-regression scan-switch scan-feedback scan-restore cleanup-review scan-perf
+do
+  node "scripts/$test.cjs"
+done
+for test in stop_then_rescan_large_fixture scan_children_latency_probe audit_cold_unchanged_then_same_size_replace cold_browse_cost
+do
+  cargo test -p sift --lib --locked "$test" -- --ignored --nocapture
+done
+cargo test -p sift --lib --locked deep_change_latency -- --ignored --nocapture 2>&1 | node scripts/live-headless.cjs
+```
+
+比较旧版时先在独立临时副本中构建 `2ccb8185`，用上述两个回放命令替换 dist 参数并加 `--record`（仅跳过性能预算），两版必须共用一份 trace。若要重新采集旧后端，复制本次录制脚本到该副本，去掉 SIFT_ASSERT_DISPATCH。录制器只对临时副本打开 Tauri test 特性并补上锁定的 3.0.0-alpha.2 mock_context 遗漏的 `app_directories_override` 默认值。首次直接启用该特性编译失败，临时补全后通过。应用依赖及 Cargo.lock 未改动。
+
+断言覆盖启动及订阅同步派发 <16 ms，点击处理与进入 invoke 各 ≤16 ms，首帧 ≤50 ms，首次进度相对实录延后 ≤75 ms，批处理峰值 ≤25 ms，帧间隔 p95 ≤34 ms、最大 ≤75 ms，事件延后 ≤75 ms，Space 到取消命令 <150 ms，Chrome 主线程 <550 ms 且无长任务。还核验完整批次、大小与首行排序、图标、权限详情、停止代号、无多余整目录读页及无隐藏流式行。
+
+## 验证与边界
+
+- `pnpm check` 0 错误、0 警告，八种语言各 602 键通过。`pnpm build` 成功，Vite 仍提示主 chunk 超过 500 kB。`cargo check -p sift --locked` 成功，`cargo test --workspace --locked` 486 通过、0 失败、12 默认忽略。另跑上列 5 个 ignored 均通过。第 1 代在 46,610 文件处取消，第 2 代完成 120,080 文件和 12,009 目录。1,111,111 个目录索引每次取 10 个子项 20 μs。deep_change_latency 经 live-headless 四视图各 24 次，p95 168–169 ms，最大 169 ms。
+- `scan-regression`、`scan-switch`、`scan-feedback`、`scan-restore`、`cleanup-review` 全通过。覆盖错误、旧 epoch、停止、切页、权限、复核与回执、深页恢复。最终 `scan-perf` 六场景长任务与逐帧旋转写入均为 0，p95/最大均为 17/17 ms，大小场景主线程 Explorer 140 ms、目录 126 ms，滚动 67 ms、停止 25 ms。增加下钻焦点断言后曾有一轮首页 seed 1098 ms 超过 200 ms，未放宽预算，同版本复跑 37 ms，焦点断言两轮均通过。
+- 本机 macOS、bench-fast 优化构建与无头浏览器。使用临时 Store 预打开 journal、注入隔离环境缓存，避免真实应用清单、外部模型或用户文件。未计入冷启动首次开库、真实系统权限弹窗、大规模权限风暴、海量分析候选、整盘及慢卷竞争。未做原生 WKWebView 窗口、GPU、Tauri Wry 全链路或打包签名验证。系统权限用普通 POSIX 拒读模拟，停止响应计到发命令，实际取消与重扫另由 Rust 测试验证。
+- 额外的新录制回放（23,294,296 字节）WebKit 三视图通过。Chrome 共四次，两次完整通过，两次首页帧间隔超标。一次在点击后约 49 ms 起出现 259 ms 长帧，首个数据批延后约 191 ms，长任务 0。另一次在约 1.1 秒处出现 162 ms 间隔，LoAF 139.8 ms、blockingDuration 0、scripts 为空、样式 0.1 ms、事件最大延后 6 ms。补存 LoAF 明细后不再只有时长。相同浏览器单独 12 秒空白页 rAF 对照峰值 24.7 ms。后一次完整回放三视图最大间隔 25/34/29 ms，长任务 0。**仍有偶发长帧，无法从这些样本归因到具体的原生调度、渲染或应用逻辑**。没有放宽预算、排除长帧或把 WebKit 不支持的指标算成零。
+- 结果与日志保留于本地 `target/301`（基线实录 `real.json`，回放 `ch-base`、`wk-base`、`ch-check`、`wk-check`，异常 `ch-new`、`ch-r2-new`，通过 `ch-r1-new`、`ch-r3-new`、`wk-r1-new`），新实录在 `target/scan-trace.json`，均不纳入 Git。
+
+---
+
 # Sift #300 · 扫描开关空闲慢转
 
 基于 Sift 1.0.0 `2ccb8185`，仅在本地分支 `fancy2110/scan-idle-motion` 修改。

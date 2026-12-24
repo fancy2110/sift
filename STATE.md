@@ -1,3 +1,13 @@
+# #301 扫描卡顿 · 本地交付
+
+- `fancy2110/scan-perf-2`，基线 `2ccb8185`（1.0.0）。未推送、开 PR、合并或发布。没有改动其他工作树、版本、依赖或扫描协议。
+- `start_scan` 已在后台。把轮询订阅的锁等待与相关同步命令移出 Tauri 同步派发路径，前端按需读取、合并列表通知、分步挂载、避免隐藏面板重复更新。启动/停止、扫描代、回执、权限和分析语义保留。
+- 真实临时树 130,003 文件和 30,002 目录。最终提交期订阅同步派发 132.715→0.017 ms。同轨回放 Chrome 目录页 busy 907→279 ms、长任务 3→0，WebKit 帧间隔 p95 62→27 ms。扫描结果一致，未证实吞吐加速。
+- 规定的前端检查、构建和 6 个脚本均有通过记录。Rust 桌面 check、工作区 486 项及另跑 5 个 ignored 通过。新增实录脚本支持 Chrome / WebKit 与启动、停止预算。额外 Chrome 回放与一次合成 seed 出现偶发超预算，见 [报告](REPORT.md) 的失败详情。未验证完整原生 WKWebView 桥接和整盘实机表现。
+- 本地日志、对照构建及 trace 在 `target/301`、`target/scan-trace.json`，不提交。由报告中的命令重新生成。
+
+---
+
 # #300 扫描开关空闲慢转 · 本地交付状态
 
 - Sift 1.0.0 基线 `2ccb8185`，本地分支 `fancy2110/scan-idle-motion`。改动限于 `ScanSwitch.svelte`、`scan-switch.cjs`、`scan-perf.cjs`、`REPORT.md` 和 `STATE.md`。

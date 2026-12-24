@@ -377,12 +377,21 @@ export interface DeleteResultItem {
   cancelled?: boolean;
 }
 
+// Cold watcher setup can wait on platform IO off-thread. Keep focus and
+// verification tickets in navigation order even when a prior call failed.
+let watcherReady = Promise.resolve();
+function queueWatcher(update: () => Promise<void>) {
+  const pending = watcherReady.then(update);
+  watcherReady = pending.catch(() => undefined);
+  return pending;
+}
+
 export function watchFs(root: string, recursive: boolean, verify?: number): Promise<void> {
-  return call('watch_fs', { root, recursive, verify });
+  return queueWatcher(() => call('watch_fs', { root, recursive, verify }));
 }
 
 export function unwatchFs(): Promise<void> {
-  return call('unwatch_fs');
+  return queueWatcher(() => call('unwatch_fs'));
 }
 
 // ---- commands: analysis, persistence & monitoring ---------------------------

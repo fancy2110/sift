@@ -43,8 +43,16 @@
   // Review mode: show only the rows that are currently queued for deletion,
   // so the user can confirm exactly what the button will remove.
   let smartFilter = $state<'all' | 'selected'>('all');
+  // Defer the inactive panel until its first visit. Keep it mounted
+  // afterwards so a return trip can restore the original trigger and scroll.
+  let visitedSmart = $state(false);
+  let visitedExplorer = $state(false);
+  $effect(() => {
+    if (store.subTab === 'smart') visitedSmart = true;
+    if (store.subTab === 'explorer') visitedExplorer = true;
+  });
   const smartRows = $derived(
-    smartFilter === 'selected'
+    !visitedSmart && store.subTab !== 'smart' ? [] : smartFilter === 'selected'
       ? store.smartItems.filter((item) => store.isSelected(item.id))
       : store.smartItems
   );
@@ -382,7 +390,7 @@
 
       <!-- EXPLORER -->
       <div class="pager-panel" role="tabpanel" aria-labelledby="tab-explorer" inert={store.subTab !== 'explorer'} style="width:{panelWidth}%">
-        <ExplorerColumns />
+        {#if visitedExplorer || store.subTab === 'explorer'}<ExplorerColumns />{/if}
       </div>
 
       <!-- HISTORY -->

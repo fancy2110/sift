@@ -4,15 +4,19 @@
   import { t } from '../i18n.svelte';
   import { formatSize } from '../format';
   import { store } from '../store.svelte';
+  import { streamPage } from '../streamPage.svelte';
   import Icon from './Icon.svelte';
 
   let { children, drill }: { children: Snippet; drill: (path: string, trigger: HTMLElement) => void } = $props();
   const volume = $derived(store.scanVolume);
   const used = $derived(store.usedPercent);
+  const icons = $props.id();
   let visibleCount = $state(300);
   const atRoot = $derived(store.explorerPath === volume?.mountPoint);
-  const folders = $derived(!atRoot ? [] : store.streamedDirs
-    ? store.streamedRows(visibleCount)
+  const active = $derived(atRoot && store.showFolders && (!store.scanning || store.subTab === 'smart'));
+  const pageSize = streamPage(() => active && !!store.streamedDirs?.length);
+  const folders = $derived(!active ? [] : store.streamedDirs
+    ? store.streamedRows(pageSize(visibleCount))
     : store.explorerRight.filter(row => row.isDir).sort((a,b) => b.size - a.size));
   let hover = $state('');
   let focus = $state('');
@@ -73,26 +77,33 @@
       <button onclick={() => store.go('dashboard')}>{t('home.card.dashboardSub')} ›</button>
     </div>
     {#if store.showFolders}
+      <!-- Share the two static Lucide trees across every keyed row. -->
+      <svg width="0" height="0" class="absolute" aria-hidden="true">
+        <defs>
+          <Icon id={icons + '-folder'} name="folder" />
+          <Icon id={icons + '-next'} name="chevronRight" size={14} />
+        </defs>
+      </svg>
       {#each folders as row (row.path)}
         {@const value = ratio(row)}
         <button class="folder" title={row.path} data-path={row.path}
           onpointerenter={() => hover = row.path} onpointerleave={() => hover = ''}
           onfocus={() => focus = row.path} onblur={() => focus = ''}
           onclick={event => drill(row.path, event.currentTarget)}>
-          <Icon name="folder" />
+          <svg width="16" height="16" aria-hidden="true"><use href={'#' + icons + '-folder'}/></svg>
           <span>{row.name}</span>
           {#if value != null}
             <span class="track"><span style:width={value + '%'}></span></span>
           {:else}<span></span>{/if}
           <b>{folderSize(row)}</b>
           <span>{value == null ? '—' : value.toFixed(1) + '%'}</span>
-          <Icon name="chevronRight" size={14} />
+          <svg width="14" height="14" aria-hidden="true"><use href={'#' + icons + '-next'}/></svg>
         </button>
       {:else}
         <p role="status">{store.explorerReadError || (store.explorerQuality === 'rejected' ? t('ctx.noPermission')
           : store.explorerReading ? t('explorer.loading') : t('list.folderEmpty'))}</p>
       {/each}
-      {#if atRoot && store.streamedDirs && store.streamedDirs.length > visibleCount}
+      {#if active && store.streamedDirs && store.streamedDirs.length > visibleCount}
         <button class="btn btn-quiet" onclick={() => visibleCount += 300}>
           {t('explorer.showMore', [String(store.streamedDirs.length - visibleCount)])}
         </button>
@@ -117,7 +128,7 @@
   .warning { color: var(--color-warn); }
   .gauge { width: min(21vh, 190px); aspect-ratio: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; position: relative; font-size: 12px; }
   .gauge b { font-size: clamp(24px, 4vh, 40px); color: var(--color-fg); }
-  svg { position: absolute; inset: 0; }
+  .gauge svg { position: absolute; inset: 0; }
   .choices { display: flex; gap: 24px; color: var(--color-muted); font-weight: 600; }
   .choices button { padding-block: 10px; }
   .choices button:last-child { margin-left: auto; font-size: 12px; }

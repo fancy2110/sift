@@ -38,7 +38,7 @@ pub fn dir_size_debit(
 }
 
 /// Cached totals only (no walking); used to paint instantly.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dir_size_peek(services: State<'_, AppServices>, paths: Vec<String>) -> Vec<DirSizeDto> {
     let folders = services.store.folders();
     let views = folders.sizes_batch(&paths);
