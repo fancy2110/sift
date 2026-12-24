@@ -6,7 +6,7 @@ const read = path => fs.readFileSync('src/lib/' + path, 'utf8');
 const file = ts.createSourceFile('store.ts', read('store.svelte.ts'), ts.ScriptTarget.Latest, true);
 const klass = file.statements.find(n => n.name?.text === 'AppStore');
 const methods = ['currentNode', 'parentNodeOf', 'MAX_CACHED_TREE_NODES', 'cacheNode', 'touch',
-  'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries',
+  'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries', 'sortedDirectories', 'listEntries',
   'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'isProtected'];
 const src = `class Store {
   progress={}; skippedPaths=[]; permissionRequests=[]; protectedPaths=[]; scopePath='/Synthetic/Large';
@@ -67,6 +67,11 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
     assert.equal(store.listEntries.length,n);
     assert.equal(store.listEntries[0].size,n-1);
     assert.equal(store.listEntries.at(-1).size,0);
+    const largest = all.at(-1);
+    store.handleBatch(batch([all[1], all[1]], [{...largest,size:null,status:'denied'}]));
+    assert.equal(store.listEntries.length,n);
+    assert.equal(store.listEntries[0].size,n-1);
+    assert.equal(store.listEntries[0].status,'denied');
     console.log(n,'children OK');
   }
   const lru = new Store();

@@ -15,8 +15,10 @@
         "title": "Sift",
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "width": 1280,
-        "height": 832,
+        "center": true,
+        "preventOverflow": true,
+        "width": 1080,
+        "height": 680,
         "minWidth": 980,
         "minHeight": 640
       }

@@ -37,7 +37,7 @@ impl EnvironmentDto {
 }
 
 /// The last persisted environment snapshot.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn environment_summary(services: State<'_, AppServices>) -> EnvironmentDto {
     EnvironmentDto::from_doc(services.store.environment())
 }

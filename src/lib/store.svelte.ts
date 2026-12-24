@@ -164,7 +164,7 @@ class AppStore {
   // Map iteration order doubles as LRU order, oldest first.
   nodeByPath = new Map<string, Node>();
   /** Directory id -> paths of its directory children (plain index). */
-  childIds = new Map<string, string[]>();
+  childIds = new Map<string, Set<string>>();
   /** Paths whose child listing the scan index has confirmed (a
    * `scan_children` reply with `pending = false`, or the folder's own
    * discovery batch). Only these may render without a fresh IPC round trip. */
@@ -176,8 +176,20 @@ class AppStore {
   currentNodePath = $state<string | null>(null);
   /** File entries of the open folder (fetched live; merged into listEntries). */
   currentFiles: Node[] = [];
-  /** Reactive slice: entries of the open folder, folders first then size. */
-  listEntries = $state.raw<Node[]>([]);
+  private entriesRevision = $state(0);
+  private entrySnapshot?: Node[];
+  // A root installed by scan://batch is a temporary directory preview,
+  // not a request to drain the drill cursor on each Store revision.
+  private streamOnly = false;
+  private publishTimer?: ReturnType<typeof setTimeout>;
+
+  /** The full drill snapshot is only needed on demand. Keep old snapshots immutable. */
+  get listEntries(): Node[] {
+    this.entriesRevision;
+    return this.entrySnapshot ??= [
+      ...this.sortedDirectories(), ...[...this.currentFiles].sort((a, b) => b.size - a.size)
+    ].map(node => ({ ...node }));
+  }
 
   // ---- scan-independent explorer ----
   /** Directory currently opened (breadcrumb + left list). */
@@ -205,13 +217,14 @@ class AppStore {
       && !this.explorerRight.length && !this.explorerReadError && this.explorerQuality !== 'rejected');
   }
 
-  // Scan snapshots are already sorted. Convert only the requested page,
-  // even if a wide folder is discovered before the paged listing arrives.
+  // Only mounted lists rank the plain directory records. The homepage
+  // never needs a sorted snapshot and file rows come from list_dir_entries.
   streamedDirs = $derived.by(() => {
     if (!this.scanning || this.explorerRight.length || this.currentNodePath !== this.explorerPath) {
       return null;
     }
-    return this.listEntries.filter(node => node.isDir);
+    this.entriesRevision;
+    return this.sortedDirectories();
   });
 
   streamedRows(limit: number): DirEntry[] {
@@ -369,7 +382,15 @@ class AppStore {
   editRoutineRequest = $state<Routine | null>(null);
 
   /** Analyzed candidates from the backend. */
-  findings = $state<Finding[]>([]);
+  findings = $state.raw<Finding[]>([]);
+
+  private findingsByPath = $derived.by(() => {
+    const map = new Map<string, Finding>();
+    for (const finding of this.findings) {
+      if (!map.has(finding.path)) map.set(finding.path, finding);
+    }
+    return map;
+  });
 
   /**
    * Node id -> finding lookup, rebuilt whenever findings change. This is the
@@ -584,14 +605,14 @@ class AppStore {
     const pinned = new Set<string>();
     let node = this.currentNode;
     if (!node) return;
-    for (const path of this.childIds.get(node.id) ?? []) pinned.add(path);
+    const children = this.childIds.get(node.id);
     while (node && !pinned.has(node.path)) {
       pinned.add(node.path);
       node = this.parentNodeOf(node);
     }
     for (const path of this.nodeByPath.keys()) {
       if (this.nodeByPath.size <= AppStore.MAX_CACHED_TREE_NODES) break;
-      if (!pinned.has(path)) this.dropNode(path);
+      if (!pinned.has(path) && !children?.has(path)) this.dropNode(path);
     }
   }
 
@@ -603,7 +624,7 @@ class AppStore {
   private rememberChildren(path: string, children: WireNode[]) {
     const folder = this.nodeByPath.get(path);
     if (!folder) return;
-    const list: string[] = [];
+    const list = new Set<string>();
     for (const child of children) {
       const node = this.cacheNode({
         id: child.id,
@@ -614,35 +635,37 @@ class AppStore {
         pending: child.pending,
         status: child.status
       });
-      list.push(node.path);
+      list.add(node.path);
     }
     this.childIds.set(folder.id, list);
     this.evictCache();
   }
 
-  /**
-   * Rebuild the reactive slice for the open folder from the plain records and
-   * the live-fetched files. Publish immutable snapshots only for tree updates.
-   */
-  private rebuildCurrentEntries() {
+  private sortedDirectories(): Node[] {
     const cur = this.currentNode;
-    if (!cur) {
-      this.listEntries = [];
-      return;
-    }
     const dirs: Node[] = [];
-    for (const path of this.childIds.get(cur.id) ?? []) {
-      const node = this.nodeByPath.get(path);
-      if (node) dirs.push(node);
+    if (cur) {
+      for (const path of this.childIds.get(cur.id) ?? []) {
+        const node = this.nodeByPath.get(path);
+        if (node) dirs.push(node);
+      }
     }
-    this.listEntries = [...dirs, ...this.currentFiles]
-      .sort((a, b) => {
-        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-        return b.size - a.size;
-      })
-      // Snapshot copies: published entries stay stable between rebuilds even
-      // though the backing records keep mutating as the scan proceeds.
-      .map((node) => ({ ...node }));
+    return dirs.sort((a, b) => b.size - a.size);
+  }
+
+  private rebuildCurrentEntries() {
+    this.entrySnapshot = undefined;
+    // The Rust 2,000-record cap can flush many times in a single frame.
+    // Apply data synchronously, but publish at most one list update per
+    // normal pump window. Counters, permissions and done never wait here.
+    if (this.scanning && this.view === 'sub') {
+      this.publishTimer ??= setTimeout(() => {
+        this.publishTimer = undefined;
+        this.entriesRevision++;
+      }, 64);
+    } else {
+      this.entriesRevision++;
+    }
   }
 
   // ---- candidate getters ----
@@ -758,7 +781,10 @@ class AppStore {
       this.storeRevision=Math.max(this.storeRevision,s.storeRevision);
       this.observedRevision=Math.max(this.observedRevision,s.storeRevision);
       resetListings(); resetSizes(); this.settledChildren.clear();
-      if(this.currentNodePath){void this.loadChildren(this.currentNodePath,true);void this.refreshCurrentFiles();}
+      if (this.currentNodePath && !this.streamOnly) {
+        void this.loadChildren(this.currentNodePath, true);
+        void this.refreshCurrentFiles();
+      }
       if(this.explorerPath)void this.openExplorer(this.explorerPath,true);
     }
     if (s.stale) this.stale = true;
@@ -1062,8 +1088,12 @@ class AppStore {
     this.findings = [];
     this.rootId = null;
     this.currentNodePath = null;
+    this.streamOnly = false;
     this.currentFiles = [];
-    this.listEntries = [];
+    clearTimeout(this.publishTimer);
+    this.publishTimer = undefined;
+    this.entrySnapshot = undefined;
+    this.entriesRevision++;
     this.selectedIds = new Set();
     this.scannedFiles = 0;
     this.scannedDirs = 0;
@@ -1117,7 +1147,7 @@ class AppStore {
 
   async drillInto(name: string) {
     const target = this.currentNode
-      ? (this.childIds.get(this.currentNode.id) ?? []).find(
+      ? [...(this.childIds.get(this.currentNode.id) ?? [])].find(
           (path) => nameOf(path) === name
         )
       : undefined;
@@ -1143,6 +1173,7 @@ class AppStore {
    */
   private async navigateTo(path: string) {
     this.currentNodePath = path;
+    this.streamOnly = false;
     this.currentFiles = [];
     setScanFocus(path);
     this.watchCurrentDir();
@@ -1302,7 +1333,7 @@ class AppStore {
         this.drillRevision++;
       }).catch(() => undefined);
     }
-    if (this.currentNodePath) {
+    if (this.currentNodePath && !this.streamOnly) {
       void this.loadChildren(this.currentNodePath, true);
       void this.refreshCurrentFiles();
     }
@@ -1315,7 +1346,7 @@ class AppStore {
     // The drill cursor may be parked on this folder waiting for the scan to
     // list it; reload its children so the pending affordance resolves.
     if (
-      this.currentNodePath &&
+      this.currentNodePath && !this.streamOnly &&
       (change.resolved === this.currentNodePath || change.path === this.currentNodePath)
     ) {
       void this.loadChildren(this.currentNodePath, true);
@@ -1455,6 +1486,7 @@ class AppStore {
         // confirm its listing (children are read on demand from now on).
         this.rootId = incoming.id;
         this.currentNodePath = incoming.path;
+        this.streamOnly = true;
         this.cacheNode({
           id: incoming.id,
           path: incoming.path,
@@ -1466,8 +1498,8 @@ class AppStore {
           status: incoming.status
         });
         this.settledChildren.add(incoming.path);
-        this.rebuildCurrentEntries();
-        this.refreshCurrentFiles();
+        // The streaming fallback displays only directories. Reading the
+        // root again here would drain every file page even on the homepage.
         continue;
       }
       // Keep only nodes of the visible subtree: records the cache already
@@ -1495,7 +1527,7 @@ class AppStore {
         });
       }
       if (this.currentNode && incoming.parentId === this.currentNode.id) {
-        visiblePaths ??= new Set(this.childIds.get(this.currentNode.id));
+        visiblePaths ??= this.childIds.get(this.currentNode.id) ?? new Set();
         visiblePaths.add(incoming.path);
       }
       // The folder itself being discovered confirms its listing (its
@@ -1506,8 +1538,9 @@ class AppStore {
       }
     }
 
-    if (visiblePaths && this.currentNode) this.childIds.set(this.currentNode.id, [...visiblePaths]);
-    if (batch.discovered.length) this.evictCache();
+    if (visiblePaths && this.currentNode) this.childIds.set(this.currentNode.id, visiblePaths);
+    // The provisional root admits only its own children, all pinned.
+    if (batch.discovered.length && !this.streamOnly) this.evictCache();
     let sizedCached = false;
     for (const sized of batch.sized) {
       // SizedInfo.path lets the pump update a node by path; a missing path
@@ -2027,7 +2060,10 @@ class AppStore {
       return;
     }
     this.scanPhase = 'completed';
-    if (this.currentNodePath) void this.loadChildren(this.currentNodePath, true);
+    // The committed explorer reads its own ranked page. Retire the
+    // provisional drill index and refetch it only on an explicit drill.
+    if (this.streamOnly) this.settledChildren.clear();
+    else if (this.currentNodePath) void this.loadChildren(this.currentNodePath, true);
     if (this.explorerPath) void this.openExplorer(this.explorerPath, true);
     await this.runAnalysis();
   }
@@ -2453,12 +2489,7 @@ class AppStore {
     }
     for (const [parentId, removedChildren] of detach) {
       const list = this.childIds.get(parentId);
-      if (list) {
-        this.childIds.set(
-          parentId,
-          list.filter((childPath) => !removedChildren.includes(childPath))
-        );
-      }
+      if (list) for (const child of removedChildren) list.delete(child);
     }
 
     this.currentFiles = this.currentFiles.filter((file) => !remove.has(file.path));
@@ -2509,7 +2540,7 @@ class AppStore {
 
   /** Finding already in the queue for this path, if any. */
   findingForPath(path: string) {
-    return this.findings.find((finding) => finding.path === path);
+    return this.findingsByPath.get(path);
   }
 
   /** One-click add/remove from the Explorer (works for files and folders). */

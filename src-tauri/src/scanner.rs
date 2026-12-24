@@ -636,24 +636,36 @@ pub fn scan_running(manager: State<'_, ScanManager>) -> Option<u64> {
 
 /// The pump and watcher publish under start_gate. Queue writers use the
 /// queue fence, in that same lock order, so the cursor belongs to this root.
+/// The webview requests this immediately after start and once per second.
+/// A final index commit or a watcher reconciliation can hold both locks
+/// for many frames. Keep the atomic snapshot, but wait on the blocking pool.
 #[tauri::command]
-pub fn scan_subscription(
-    manager: State<'_, ScanManager>,
-    services: State<'_, AppServices>,
-    watch: State<'_, crate::watcher::FsWatcherState>,
-    queue: State<'_, crate::fetch_queue::FetchQueue>,
-) -> serde_json::Value {
-    let _gate = manager.start_gate.lock().unwrap();
-    queue.read_fenced(||serde_json::json!({
-        "root":manager.last_root(),"epoch":manager.epoch(),"running":manager.is_running(),
-        "storeRevision":services.store.folders().revision(),"revision":watch.revision.load(Ordering::Acquire),
-        "stale":watch.stale.load(Ordering::Acquire),"analysisStale":manager.analysis_stale(),
-        "progress":manager.final_progress.lock().unwrap().clone(),
-        "scope":watch.scope.lock().unwrap().clone(),
-        "failed":manager.failed.load(Ordering::Acquire),
-        "snapshotError":manager.snapshot_error.lock().unwrap().clone(),
-        "cancelled":manager.completed.lock().unwrap().as_ref().is_some_and(|(_,c)|*c)
-    }))
+pub async fn scan_subscription(app: AppHandle) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.state::<ScanManager>();
+        let services = app.state::<AppServices>();
+        let watch = app.state::<crate::watcher::FsWatcherState>();
+        let queue = app.state::<crate::fetch_queue::FetchQueue>();
+        let _gate = manager.start_gate.lock().unwrap();
+        queue.read_fenced(|| {
+            serde_json::json!({
+                "root": manager.last_root(),
+                "epoch": manager.epoch(),
+                "running": manager.is_running(),
+                "storeRevision": services.store.folders().revision(),
+                "revision": watch.revision.load(Ordering::Acquire),
+                "stale": watch.stale.load(Ordering::Acquire),
+                "analysisStale": manager.analysis_stale(),
+                "progress": manager.final_progress.lock().unwrap().clone(),
+                "scope": watch.scope.lock().unwrap().clone(),
+                "failed": manager.failed.load(Ordering::Acquire),
+                "snapshotError": manager.snapshot_error.lock().unwrap().clone(),
+                "cancelled": manager.completed.lock().unwrap().as_ref().is_some_and(|(_,c)| *c)
+            })
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -664,7 +676,8 @@ pub fn scan_completion(manager: State<'_, ScanManager>) -> Option<(u64, bool)> {
 /// Feed the user's decision back to a directory parked pending authorization.
 /// `granted = true` re-walks it; `false` closes it as denied/unknown. When the
 /// user selected an ancestor folder in the panel, `granted_path` carries it.
-#[tauri::command]
+/// May also wait for start_gate while the index is committed.
+#[tauri::command(async)]
 pub fn resolve_permission(
     manager: State<'_, ScanManager>,
     id: String,

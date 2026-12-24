@@ -933,7 +933,7 @@ fn perform_cleanup_with(
 }
 
 /// Current monitor state, for the status area.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn monitor_status(
     services: State<'_, AppServices>,
     manager: State<'_, ScanManager>,
@@ -1400,7 +1400,7 @@ fn ai_prompt_blocking(store: &sift_store::Store, prompt: String) -> Result<Strin
 }
 
 /// Suggest routines from the persisted decisions.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn routine_suggestions(services: State<'_, AppServices>) -> Vec<RoutineSuggestionDto> {
     // Mined suggestions become ordinary (disabled) routines in the list
     // instead of a separate "suggested" block. They start disabled, so a

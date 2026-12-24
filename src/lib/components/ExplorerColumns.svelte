@@ -7,12 +7,14 @@
   import Icon from './Icon.svelte';
   import LocationPicker from './LocationPicker.svelte';
   import { store } from '../store.svelte';
+  import { streamPage } from '../streamPage.svelte';
   import { formatSize } from '../format';
   import { t } from '../i18n.svelte';
-  import { onMount, tick } from 'svelte';
+  import { tick } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
   const narrow = new MediaQuery('(max-width: 1080px)');
 
+  const icons = $props.id();
   let pathBar = $state<HTMLElement>();
   /** Rendered rows; the rest appear on demand so huge folders stay smooth. */
   let visibleCount = $state(300);
@@ -70,17 +72,14 @@
     });
   });
 
-  onMount(() => {
-    if (!store.explorerPath) void store.openExplorer(store.scopePath ?? undefined);
-  });
-
   // Re-read the directory whenever the tab becomes active, so sizes and the
   // largest-first order are fresh each time.
   let wasActive = false;
   $effect(() => {
     const active = store.subTab === 'explorer';
-    if (active && !wasActive && store.explorerPath) {
-      void store.refreshExplorer();
+    if (active && !wasActive) {
+      if (store.explorerPath) void store.refreshExplorer();
+      else void store.openExplorer(store.scopePath ?? undefined);
     }
     wasActive = active;
   });
@@ -148,9 +147,13 @@
       (a, b) => b.size - a.size || Number(b.isDir) - Number(a.isDir)
     )
   );
-  const rowCount = $derived(store.streamedDirs?.length ?? sortedEntries.length);
-  const visibleEntries = $derived(store.streamedDirs
-    ? store.streamedRows(visibleCount) : sortedEntries.slice(0, visibleCount));
+  // The tab pager keeps inactive panels mounted. Do not materialize
+  // another 300 rows behind the overview while the scan is streaming.
+  const hiddenStream = $derived(store.scanning && store.subTab !== 'explorer');
+  const rowCount = $derived(hiddenStream ? 0 : store.streamedDirs?.length ?? sortedEntries.length);
+  const pageSize = streamPage(() => !hiddenStream && !!store.streamedDirs?.length);
+  const visibleEntries = $derived(hiddenStream ? [] : store.streamedDirs
+    ? store.streamedRows(pageSize(visibleCount)) : sortedEntries.slice(0, visibleCount));
   function quantity(size:number|null,quality?:string){
     if(quality==='rejected')return t('ctx.noPermission');
     if(size===null)return '…';
@@ -313,6 +316,12 @@
       </div>
     {/if}
 
+    <svg width="0" height="0" class="absolute" aria-hidden="true">
+      <defs>
+        <Icon id={icons + '-folder'} name="folder" size={14} />
+        <Icon id={icons + '-file'} name="file" size={14} />
+      </defs>
+    </svg>
     <div class="fx-files" bind:this={files} inert={previewOpen && narrow.current}>
       {#if denied || store.explorerReadError}
         <p class="fx-hint" role="status">{denied ? t('explorer.deniedHint') : store.explorerReadError}</p>
@@ -353,7 +362,9 @@
                 next?.querySelector<HTMLElement>('.fx-open')?.focus();
               }}
             >
-              <Icon name={entry.isDir ? 'folder' : 'file'} size={14} />
+              <svg width="14" height="14" aria-hidden="true">
+                <use href={'#' + icons + (entry.isDir ? '-folder' : '-file')}/>
+              </svg>
               <span class="fx-file-name">{entry.name}</span>
               <span class="fx-file-dir">
                 {entry.isDir ? t('explorer.folderBadge') : ''}

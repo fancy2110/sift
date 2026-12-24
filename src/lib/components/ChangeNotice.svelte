@@ -13,7 +13,8 @@
   });
 </script>
 
-{#if visible}
+<!-- Smart suggestions already have a persistent status and rescan action. -->
+{#if visible && !(store.view === 'sub' && store.subTab === 'smart' && !store.showFolders)}
   <aside class="change-notice" class:below={store.view !== 'home'} onpointerenter={() => hover = true} onpointerleave={() => hover = false}
     onfocusin={() => focus = true} onfocusout={() => focus = false}>
     <Icon name="refresh" size={15} />

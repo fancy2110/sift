@@ -220,7 +220,17 @@ function restoreFixture(kind) {
           }
           await shot(kind+'-recovered-'+(i+1));
           await click('.hub-card:nth-child(2)');
-          await page.locator('.smart-scroll .panel-empty').filter({hasText:'文件已变化'}).waitFor();
+          await page.locator('.smart-scroll .scan-state').filter({hasText:'文件已变化'}).waitFor();
+          // The page fade may still be at opacity zero before its first animation frame.
+          await page.waitForFunction(() => {
+            for (let el = document.querySelector('.scan-state'); el; el = el.parentElement) {
+              if (+getComputedStyle(el).opacity !== 1) return false;
+            }
+            return true;
+          });
+          assert.equal(await page.locator('.sheet [aria-haspopup=dialog]').count(), i+1<count ? 1 : 0);
+          assert.equal(await page.getByRole('button',{name:'重新扫描',exact:true}).count(),1);
+          assert.match(await page.locator('.sheet').innerText(),/只读/);
           assert(await page.locator('.sp-confirm').isDisabled());
           await shot(kind+'-stale-'+(i+1));
           await click('.sp-back');

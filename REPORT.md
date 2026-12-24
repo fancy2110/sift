@@ -1,4 +1,259 @@
-# Sift #186 · 整圆扫描开关
+# Sift #305 · 窗口与扫描体验整合回归
+
+在 `fancy2110/integrate-ui-perf-fixes` 上从 main `2ccb8185`（1.0.0）依次 cherry-pick 下列提交。仅两份交付记录冲突，按条目保留了原记录。以独立临时 Git 索引从同一基线重放五份补丁，核对 38 个实现、配置和脚本文件与整合结果完全一致。未引入其他工作树的工作文件、依赖、锁文件变更或构建产物。
+
+| 条目 | 原提交 → 本分支 | 交叉检查 |
+|---|---|---|
+| #298 | `98e5fc13` → `a52609e` | 仅本地 main 窗口添加拖动权限。启动 1080×680、居中、限制溢出，最小 980×640。三页静态标题可拖动，按钮、输入、页签和复核弹窗保持交互。 |
+| #300 | `3b68f92c` → `e045c42`，`bee4953a` → `4ccbd57` | 空闲 12°/秒，双圈时钟就绪后用 680 ms 加速至外圈 185°/秒、内圈 −40.7°/秒。停止、完成、失败用 760 ms 回到慢转，减弱动态暂停。 |
+| #301 | `c025e48d` → `c3d0e92` | 订阅在阻塞线程池读取原子快照，相关命令异步执行，watcher 请求串行。合并列表通知，以 Set 去重。子页延迟挂载，按 48、160、300 行分步显示，验证第 181 行下钻返回焦点。 |
+| #303 | `ba78c761` → `d1cd739` | 智能建议只读状态保留一处提示、一个重扫主按钮和按需出现的权限入口，保留旧建议禁用、未知回执和复核约束。目录占用页保留自身状态。 |
+
+## 在同一构建上的验证
+
+macOS arm64，Node 24.22.3、pnpm 12.18.0、Rust 1.100.1。在 `target/integration/pw` 离线安装 `playwright-core@1.66.1`，设置 `NODE_PATH` 指向其中的 node_modules，截图按脚本使用参数或 `SIFT_SHOTS`。本次日志、图片与指标只保留在本地 `target/integration/`。
+
+- `pnpm check` 通过，0 错误、0 警告，8 种语言各 605 键。 `pnpm build` 通过，Vite 提示主 JS 557.75 kB 超过 500 kB。
+- `window-interaction.cjs` 用锁定的 Tauri 拖动脚本验证三平台分支及 IPC 命令。生成的能力清单确认仅限本地 main。 `smart-scan-status.cjs` 验证权限抽屉、Esc 还焦、键盘重扫及只读保护。另在 target 临时副本扩展视口循环，八语 × 980×640、1080×680、1280×832 × 浅深主题共 48 组过期空态均无溢出。
+- `scan-switch.cjs`、`scan-feedback.cjs`、`scan-restore.cjs`、`cleanup-review.cjs`、`scan-regression.cjs` 通过。覆盖首启和减速中重启、切换减弱动态、取消与恢复、权限变化、深页返回、13 组清理复核、旧扫描代及过期结果的清理拦截。
+- `node scripts/scan-perf.cjs dist target/integration/perf` 七场景通过原预算，帧间隔 P95 均 17 ms，最大 33 ms，长任务与逐帧 SVG 变换写入均为 0。空闲 2,566 ms 内主线程忙碌 79 ms，浏览和目录大小更新分别为 403、344 ms，切页打开 105、108 ms，空格到发出停止命令 29 ms。
+- `cargo check -p sift --locked`、`cargo test --workspace --locked` 通过，486 通过、0 失败、12 默认忽略。另跑 #301「重跑」中列出的五项 ignored 全通过。大目录首代在 91,360 文件处取消，重扫完成 120,080 文件、12,009 目录。百万目录取 10 个子项用时 17 μs。实时管道 `deep_change_latency` → `live-headless.cjs` 四视图各 24 次，P95 为 176–177 ms，最大 179 ms。另一次读取已保存日志只用于核对数据，回读延迟不计作实时指标。
+- `python3 scripts/check-release.py readiness` 及 `python3 -m unittest discover -s scripts/tests -p 'test_*.py'`（28 项）通过。 `git diff --check` 通过。
+
+## 验收范围
+
+Chrome 使用本地生产包、合成 IPC 和隔离数据。真实系统权限、清理和回收站、原生 WebView 鼠标拖动与边角缩放、多屏和跨平台实机、读屏及功耗仍待手测。性能结果是本次样本，原 #300、#301 记录中的额外探针偏差和偶发长帧仍需关注。打包与远端检查结果见对应 PR。
+
+---
+
+下文为各来源分支的历史记录。各自的本地路径、分支状态和实验数据只对应当时的测试环境。
+
+# Sift #303 · 智能建议过期空态
+
+分支 `fancy2110/smart-empty-ui`，基线 `2ccb8185`（Sift 1.0.0）。只改本地工作树的界面、文案、浏览器夹具与交付记录。
+
+## 复现与取舍
+
+对照原附件，用 `scan-feedback.cjs` 的合成桥完成一次扫描，保留一个未授权目录，再发送同时带有 `stale` 和 `analysisStale` 的同代文件变更事件。基线中，`partialScan` 触发紫色横幅，`analysisStale` 清空建议并触发居中空态。底栏又显示过期原因，短时通知还可能给出第二个重扫入口。对比图使用合成卷 `/Synthetic/Small`，基线先关闭短时通知以匹配附件。
+
+- **聚合提示。** 在原有卡片的页签下用一处左对齐状态区说明原因、只读限制和下一步。空态下操作紧跟说明，有建议时改为横向紧凑排列。容量区和底栏不再复述，空态底栏改放扫描范围并隐藏无项目可操作的筛选项，保留禁用的清理确认。切到目录占用仍能看到磁盘状态。
+- **明确操作。** 主按钮沿用 `store.rescan()`。有权限限制时才提供带未读数的「查看权限」，通过 `showPermissions()` 打开共享抽屉，避免暗示所有系统保护目录都能授权。只在智能建议自身已提供重扫操作时隐去浮动通知，其他页面沿用原来的通知时限。
+- **状态优先级。** 未知清理回执单独提示待核实，避免误报文件变化。分析失败或未完成时保留具体状态，额外错误仍用警报呈现，与标题相同的失败原因在状态区只显示一次。正常无建议、仅看已选为空和计划任务提示仍有各自语义。
+- **不变的约束。** 核对过 `src/lib/store.svelte.ts`、`src/lib/review.ts` 和共享权限抽屉。未修改扫描代、范围、授权、复核、清理门槛、重扫确认或后端代码。未改版本、依赖、发布流程和其他工作树。未推送、开 PR、合并或发布。
+
+## 改动文件
+
+| 文件 | 内容 |
+|---|---|
+| `src/views/SubPageView.svelte`、`src/lib/components/{SmartScanStatus,DiskOverview,ChangeNotice}.svelte` | 合并异常状态，按内容切换布局，统一行动入口和读屏提示 |
+| `src/lib/locales/{zh,zh-TW,en,ja,ko,hi,id,ru}.json` | 新增只读说明、部分结果提示、带数量的权限入口三个键 |
+| `scripts/{smart-scan-status,scan-feedback,scan-restore,cleanup-review}.cjs` | 生产包浏览器回归与截图 |
+| `REPORT.md`、`STATE.md` | 交付记录，保留既有报告 |
+
+## 截图与检查
+
+截图和原始日志在本工作树的 `target/ui-303/`，按仓库规则留在本地。基线由 `node target/ui-303/before.cjs` 加载改动前的构建产物生成。
+
+| 视口 | 基线 | 改后 |
+|---|---|---|
+| 980 × 640 | [中文浅色](target/ui-303/screens/before-zh-light-980.png) · [英文深色](target/ui-303/screens/before-en-dark-980.png) | [中文浅色](target/ui-303/screens/after-zh-light-980.png) · [英文深色](target/ui-303/screens/after-en-dark-980.png) |
+| 1280 × 832 | [中文深色](target/ui-303/screens/before-zh-dark-1280.png) · [英文浅色](target/ui-303/screens/before-en-light-1280.png) | [中文深色](target/ui-303/screens/after-zh-dark-1280.png) · [英文浅色](target/ui-303/screens/after-en-light-1280.png) |
+
+[全部截图](target/ui-303/screens/) 还包括两种尺寸的中英文浅深色完整组合、[部分结果](target/ui-303/screens/partial-empty.png)、[权限抽屉](target/ui-303/screens/drawer.png)、[权限已恢复](target/ui-303/screens/scan-restore/two-stale-2.png)、[过期但有列表](target/ui-303/screens/rows-zh-dark-980.png)、[俄语长文](target/ui-303/screens/rows-ru-dark-980.png)、[扫描失败](target/ui-303/screens/scan-feedback/smart-failed.png)和[分析失败](target/ui-303/screens/scan-feedback/smart-analysis-error.png)。
+
+环境为 Node 24.22.3、pnpm 12.18.0 和本机无头 Chrome。默认依赖没有 `playwright-core`，通过 `npm install --offline --prefix target/ui-303/deps --no-audit --no-fund playwright-core@1.66.1` 隔离安装。运行浏览器脚本前设置 `export NODE_PATH="$PWD/target/ui-303/deps/node_modules"`。仅加载本地 dist，拦截外部请求。详见[退出码](target/ui-303/logs/results.txt)和[日志](target/ui-303/logs/)。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm check` | 通过，0 错误、0 警告，8 个字典各 605 键，占位符一致 |
+| `pnpm build` | 通过，Vite 沿用主分块超过 500 kB 的提示（基线 553.82 kB，本次 556.70 kB） |
+| `node scripts/scan-feedback.cjs target/ui-303/screens/scan-feedback` | 通过，停止、未分析、分析失败、扫描失败均有单一重扫入口。两个卷均验证轮询不会自动清理或重启，手动点击仅重扫原范围一次 |
+| `node scripts/scan-restore.cjs target/ui-303/screens/scan-restore` | 通过，部分恢复保留权限入口，全部恢复隐藏入口，建议仍只读 |
+| `node scripts/cleanup-review.cjs` | 13 个场景通过，含取消重扫保留选择与还焦、共享授权、跳过、系统保护、异常回执 |
+| `node scripts/scan-regression.cjs` | 通过，过期、部分、未核实、批次与方式变化仍阻止清理 |
+| `node scripts/scan-switch.cjs` | 通过，首页通知、目录占用、建议、计时、键盘与动效回归正常 |
+| `node scripts/smart-scan-status.cjs target/ui-303/screens` | 新夹具 8 语通过，验证过期提示唯一、主按钮唯一、权限数、抽屉 Esc 还焦、键盘重扫、保留旧列表时禁用勾选，以及窄屏浅深色布局 |
+
+临时预览曾在构建完成前读到旧包，之后宽泛的按钮定位又匹配到了两个入口。构建完成后按主要操作定位，预览正常。初次目检发现部分失败与权限恢复截图处于页面淡入阶段，夹具已改为检查祖先元素透明度并重跑。复查中英文两种尺寸、深浅色、无权限缺口、失败与俄语长文等样例，状态与操作清晰，未见遮挡或溢出。
+
+## 未验证边界
+
+本次仅使用合成事件和浏览器生产包。未执行真实磁盘扫描、系统权限变更、文件清理或原生 Tauri WebView、读屏软件、跨平台字体及放大显示测试。八语已检查键、占位符与布局，未做各语言母语审校。
+
+---
+
+# Sift #301 · 扫描启动、事件突发与提交阶段的主线程阻塞
+
+基线 `2ccb8185`（1.0.0，已含 #196），仅本地分支 `fancy2110/scan-perf-2`。在临时目录复现了两处问题。
+
+* Tauri 的同步 `scan_subscription` 与扫描发布共用 `start_gate` 和队列读屏障。故意让订阅碰上最终索引提交，同步派发卡住 **132.715 ms**。改后派发 **0.017 ms**，快照仍在后台等待完整提交。轮询并非每次都会撞上这把锁。
+* 扫描泵的 64 ms 窗口还会在发现或大小记录达到 2,000 条时提前刷新。实录 59 个间隔里 55 个短于 64 ms，中位 8.003 ms，最短 1.216 ms。原来的定频测试没有覆盖宽目录反复扩张、每批复制及排序全量可见子树、同步更新两个面板、隐式读完全部文件和目录页。基线 Chrome 目录页出现 3 次长任务，WebKit 帧间隔 p95 达 62 ms。
+
+## 启动与后台线程核查
+
+| 路径 | 证据与改动 |
+|---|---|
+| 点击、命令、监听 | `AppStore.init` 注册监听，点击只重置状态、发 `start_scan`，在 epoch 返回前缓存早到事件。原 `src-tauri/src/scanner.rs::start_scan` 已用 `spawn_blocking`，派发仅 0.303 ms。保留拒绝重复启动、安装新代、启动失败终态、停止和完成顺序。没有在扫描就绪前提前确认成功。 |
+| 根与枚举 | Store 在应用初始化时打开。旧 control 关闭、卷剩余空间、路径与策略、平台 watcher 注册、首次 journal 打开、根身份与连续性检查、扫描任务创建均在启动工作线程。watcher 先注册再开始走树以防漏变更，事件循环另启线程。托盘与计划任务分别走 `sift-tray-scan` 和 `sift-schedule`。引擎 coordinator 和 workers 负责枚举、权限、目录大小与聚合。 |
+| 发布与读取 | `sift-tauri-scan` 在后台更新索引、写入、发 batch/done。分页和目录请求走异步命令及 FetchQueue，大小树与 `analyze_current`（规则、分析、持久化）走阻塞池。订阅改为阻塞池内按原顺序加锁、返回同样的原子快照。epoch、revision、快照序号和 generation 校验保留。取消、暂停、恢复、焦点仍只获取短锁发送控制信号，不等提交。 |
+| 邻接命令 | `scanner.rs` 的授权、`watcher.rs` 冷订阅、`size_tree.rs` 缓存批读、`analyze.rs` 监控状态与建议持久化、`apps.rs` 环境快照改用 `#[tauri::command(async)]`。锁定版本的 tauri-macros 走异步运行时，避免同步派发时等待锁、平台调用或数据库。前端 `src/lib/ipc.ts` 串行发 watcher 请求，维护切页时焦点、验证票据与取消顺序。这些旁路是代码审查发现的潜在阻塞，未逐项计时。 |
+| Tauri → WebView | 锁定的 Tauri 3 alpha 在调用者侧 `EmitArgs::new` 序列化，`emit_js_script` 生成 JS 字面量交给 WebView eval。新录制到 done 前 60 次 Rust batch emit 含序列化和本地监听合计 24.212 ms，最大 2.149 ms，约占扫描墙钟的 1.7%，发生在泵线程。原生 Wry 调度与 WK 跨进程成本未测。WebView 必须接收事件、解析数据并更新 DOM。 |
+
+## 实录与复现
+
+`scripts/record-scan-trace.py` 在 target 下创建一次性源码副本，装入 `scripts/scan-trace.rs`。Tauri MockRuntime 的 `on_message` 走真实命令宏和 Rust 的 `app.listen`，隔离 Store、journal、原生 watcher、扫描泵、分析和分页。不开原生窗口，不扫用户目录。测试只在新建的临时树中造数据，扫描时只读，结束后移除。非 root Unix 用户运行，需可用约 1 GiB 临时数据空间及编译空间。
+
+- 24,000 个一级项目，各 5 个文件，6,000 个含 node_modules，60 个 9 MiB 文件。另有 10,000 个散文件、3 个 16 MiB 文件和一个 mode 000 目录。两版均得到 **130,003 文件、30,002 目录、862,076,928 字节、1 待授权、0 拒绝、63 个分析候选**，完成 100%，无取消或失败。
+- 基线实录从 started 到 done 共 62 条事件。60 个 batch 共 23,022,831 字节，最大 648,447 字节，含 24,002 条 discovered、76,628 条 sized、1 条权限和 4 个 progress。单批最多 2,000 条 discovered 或 2,004 条 sized（事件处理完后检查阈值）。首批 124.8 ms，首次计数进度 650.0 ms。另录实际 `list_dir_entries`、`list_dir_files`、`scan_children` 及分析回复。旧 UI 每轮读 114+81 页共 18,711,020 字节，完成与新 Store revision 使合计达到 **390 页、37,422,040 字节**。首个文件页 54.87 ms、目录子页 102.28 ms，都是异步等待。
+- 启动派发 / 收到 epoch / 首批 / 首次进度 / done / 分析命令耗时（ms）基线 0.303 / 55.73 / 124.8 / 650.0 / 1370.36 / 47.54，修改后 0.255 / 47.96 / 118.5 / 713.0 / 1452.46 / 46.60。扫描约 9.49 万 → 8.95 万文件/秒，另一次修改后 1723.27 ms。吞吐有波动，未证实加速。首批与提交时的订阅派发从 2.161 / 132.715 降至 0.016 / 0.017 ms，含等待的回复为 2.238 / 143.874 ms。另一轮派发 0.022 / 0.020 ms。测试主动对齐提交，量的是最坏时序风险。
+- `scripts/scan-trace.cjs` 加载生产 dist，复用 `scan-feedback.cjs` 的 bridge，把同一录制按原相对时刻用定时器派发，经 JS 字面量解析和真实 Svelte 监听器。读页按请求回复，轮询用最终 revision，分析用实际响应及耗时，监控、建议等外围接口用夹具。每视图单独打开，200 ms 后点击目录或浏览器。采集到分析返回、轮询完成后再等 350 ms。另起一页在首次进度后按 Space 停止。原生后台与回放并非同时运行。回放命令返回时间由录制驱动。
+
+## 同轨回放前后对照
+
+基线录制，1280 × 832，Chrome 159.0.8154.113 和 WebKit 27.2。表中时间均为 ms。busy 是 CDP TaskDuration 差值。长任务与 LoAF 来自 PerformanceObserver，WebKit 不支持的项记为 —。打开耗时从触发切页计到 rAF 见到首行，帧间隔取 rAF 回调实到时间。
+
+| 场景 | busy | 长任务数 / 最长 | LoAF 数 | 帧间隔 p95 / 最大 | 打开 | 事件最大延后 | DOM 变更记录 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Chrome 首页 | 486→182 | 0/0→0/0 | 0→0 | 21/29→22/24 | — | 23→5 | 36→36 |
+| Chrome 目录 | 907→279 | 3/68→0/0 | 4→0 | 44/76→23/27 | 66→21 | 81→8 | 21078→2677 |
+| Chrome 浏览器 | 787→319 | 0/0→0/0 | 1→0 | 26/55→23/33 | 51→23 | 60→11 | 19032→5353 |
+| WebKit 首页 | — | — | — | 26/31→19/28 | — | 14→6 | 36→36 |
+| WebKit 目录 | — | — | — | 62/131→27/41 | 141→33 | 108→15 | 21378→2677 |
+| WebKit 浏览器 | — | — | — | 32/66→23/44 | 66→35 | 53→12 | 19332→5353 |
+
+- Chrome 目录页 busy 降 69%。脚本 658→161（占 busy 73%→58%），样式与布局 76→44（8%→16%）。事件解析 87→87、同步处理 207→13、回调返回到下一个微任务 253→4，基线分别约 10%、23%、28%。微任务是 Svelte 即时刷新近似值，延时合并后的列表成本计在 busy 内。各计时口径交叠，不相加估算 CPU。目录页隐藏的 300 行降至 0。WebKit 目录解析 185→195、同步处理 148→15、微任务 387→7，解析仍占明显成本，未压缩或丢弃事件。
+- 首页点击处理 / 首帧 / 命令返回 / 首次进度，Chrome 6/28/62/653→6/26/62/653，WebKit 3/15/58/656→3/14/57/656。点击后 0–1 ms 内发命令。Chrome 首页 done / 分析后触发建议 1371/1420→1373/1424。Space 到取消 IPC（含 Playwright 往返）Chrome 3→2，WebKit 7→7。启动同步路径未见稳定长任务，无法断言已复现 owner 机器上的每一种首帧卡顿。
+
+## 修复范围
+
+- `src/lib/store.svelte.ts` 增量维护子路径 Set，根预览全为固定工作集，不再逐批遍历复制做淘汰。明细快照按需生成，历史快照保持不可变。自动根只消费目录流，显式下钻仍走原有文件与子目录分页，正式浏览仍取 `list_dir_entries`。仅在挂载时排序，合并 64 ms 内列表通知，原始批记录、权限、进度与完成仍即时处理。重扫会清理计时器。分析结果按数组替换，按路径首次命中建索引，避免逐行查找全表。
+- `src/views/SubPageView.svelte`、`src/lib/components/{DiskOverview,ExplorerColumns}.svelte`、`src/lib/streamPage.svelte.ts` 延后非活动页首次挂载，扫描时只生成活动页的行，复用 SVG 图标定义。流式首屏先显示 48 行，32/64 ms 后扩到 160/300 行。再次进入保留已渲染深度以便找回焦点。没有增加逐帧 JS 写入或改变转环、扫描协议、清理逻辑、设置和版本。
+- `scripts/scan-regression.cjs` 与 `scripts/live-headless.cjs` 跟踪实际 getter 与排序方法，回归重复路径、状态更新与快照。原 `scripts/scan-perf.cjs` 增加流式第 181 行下钻返回焦点校验，原预算不变。
+
+## 重跑
+
+在已安装项目依赖、本机 Chrome 及 Rust 工具链的 macOS 普通用户下执行。脚本依赖另装在 target，仓库无需更改依赖。使用锁定依赖编译后，录制器可离线运行。
+
+```sh
+pnpm check
+pnpm build
+cargo check -p sift --locked
+cargo test --workspace --locked
+npm install --prefix target/301/tools playwright-core@1.66.1
+export NODE_PATH="$PWD/target/301/tools/node_modules"
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/target/301/pw"
+node "$NODE_PATH/playwright-core/cli.js" install webkit
+SIFT_ASSERT_DISPATCH=1 python3 scripts/record-scan-trace.py
+node scripts/scan-trace.cjs target/scan-trace.json dist target/replay-ch
+node scripts/scan-trace.cjs target/scan-trace.json dist target/replay-wk --webkit
+for test in scan-regression scan-switch scan-feedback scan-restore cleanup-review scan-perf
+do
+  node "scripts/$test.cjs"
+done
+for test in stop_then_rescan_large_fixture scan_children_latency_probe audit_cold_unchanged_then_same_size_replace cold_browse_cost
+do
+  cargo test -p sift --lib --locked "$test" -- --ignored --nocapture
+done
+cargo test -p sift --lib --locked deep_change_latency -- --ignored --nocapture 2>&1 | node scripts/live-headless.cjs
+```
+
+比较旧版时先在独立临时副本中构建 `2ccb8185`，用上述两个回放命令替换 dist 参数并加 `--record`（仅跳过性能预算），两版必须共用一份 trace。若要重新采集旧后端，复制本次录制脚本到该副本，去掉 SIFT_ASSERT_DISPATCH。录制器只对临时副本打开 Tauri test 特性并补上锁定的 3.0.0-alpha.2 mock_context 遗漏的 `app_directories_override` 默认值。首次直接启用该特性编译失败，临时补全后通过。应用依赖及 Cargo.lock 未改动。
+
+断言覆盖启动及订阅同步派发 <16 ms，点击处理与进入 invoke 各 ≤16 ms，首帧 ≤50 ms，首次进度相对实录延后 ≤75 ms，批处理峰值 ≤25 ms，帧间隔 p95 ≤34 ms、最大 ≤75 ms，事件延后 ≤75 ms，Space 到取消命令 <150 ms，Chrome 主线程 <550 ms 且无长任务。还核验完整批次、大小与首行排序、图标、权限详情、停止代号、无多余整目录读页及无隐藏流式行。
+
+## 验证与边界
+
+- `pnpm check` 0 错误、0 警告，八种语言各 602 键通过。`pnpm build` 成功，Vite 仍提示主 chunk 超过 500 kB。`cargo check -p sift --locked` 成功，`cargo test --workspace --locked` 486 通过、0 失败、12 默认忽略。另跑上列 5 个 ignored 均通过。第 1 代在 46,610 文件处取消，第 2 代完成 120,080 文件和 12,009 目录。1,111,111 个目录索引每次取 10 个子项 20 μs。deep_change_latency 经 live-headless 四视图各 24 次，p95 168–169 ms，最大 169 ms。
+- `scan-regression`、`scan-switch`、`scan-feedback`、`scan-restore`、`cleanup-review` 全通过。覆盖错误、旧 epoch、停止、切页、权限、复核与回执、深页恢复。最终 `scan-perf` 六场景长任务与逐帧旋转写入均为 0，p95/最大均为 17/17 ms，大小场景主线程 Explorer 140 ms、目录 126 ms，滚动 67 ms、停止 25 ms。增加下钻焦点断言后曾有一轮首页 seed 1098 ms 超过 200 ms，未放宽预算，同版本复跑 37 ms，焦点断言两轮均通过。
+- 本机 macOS、bench-fast 优化构建与无头浏览器。使用临时 Store 预打开 journal、注入隔离环境缓存，避免真实应用清单、外部模型或用户文件。未计入冷启动首次开库、真实系统权限弹窗、大规模权限风暴、海量分析候选、整盘及慢卷竞争。未做原生 WKWebView 窗口、GPU、Tauri Wry 全链路或打包签名验证。系统权限用普通 POSIX 拒读模拟，停止响应计到发命令，实际取消与重扫另由 Rust 测试验证。
+- 额外的新录制回放（23,294,296 字节）WebKit 三视图通过。Chrome 共四次，两次完整通过，两次首页帧间隔超标。一次在点击后约 49 ms 起出现 259 ms 长帧，首个数据批延后约 191 ms，长任务 0。另一次在约 1.1 秒处出现 162 ms 间隔，LoAF 139.8 ms、blockingDuration 0、scripts 为空、样式 0.1 ms、事件最大延后 6 ms。补存 LoAF 明细后不再只有时长。相同浏览器单独 12 秒空白页 rAF 对照峰值 24.7 ms。后一次完整回放三视图最大间隔 25/34/29 ms，长任务 0。**仍有偶发长帧，无法从这些样本归因到具体的原生调度、渲染或应用逻辑**。没有放宽预算、排除长帧或把 WebKit 不支持的指标算成零。
+- 结果与日志保留于本地 `target/301`（基线实录 `real.json`，回放 `ch-base`、`wk-base`、`ch-check`、`wk-check`，异常 `ch-new`、`ch-r2-new`，通过 `ch-r1-new`、`ch-r3-new`、`wk-r1-new`），新实录在 `target/scan-trace.json`，均不纳入 Git。
+
+---
+
+# Sift #300 · 扫描开关空闲慢转
+
+基于 Sift 1.0.0 `2ccb8185`，仅在本地分支 `fancy2110/scan-idle-motion` 修改。
+
+## 行为与文件
+
+- `src/lib/components/ScanSwitch.svelte` 复用外弧和内圈各自的 Web Animations 时钟。初始空闲时外弧顺时针 12°/秒，30 秒一圈。启动扫描后从当前角度和转速平滑加速，680 ms 达到 185°/秒，内圈反向转速为外弧的 22%。请求停止、完成或失败时用 760 ms 降至 12°/秒，内圈停转。已停止、分析中和展示建议时继续慢转。
+- 仅在加减速期间用帧回调调整播放速率。匀速时由浏览器持续播放。开启减弱动态会取消调速、暂停双层旋转并清除回弹，关闭后按当前扫描状态恢复。进度、中心内容、计时、焦点和点击范围沿用原逻辑。
+- `scripts/scan-switch.cjs` 使用浏览器动画时间和矩阵角度验证方向、速度及加减速中途的角位移，覆盖跨越 ±180° 的情况。另测分析等待、失败和运行时切换减弱动态。`scripts/scan-perf.cjs` 新增启动扫描前的空闲采样，沿用原预算。`REPORT.md`、`STATE.md` 记录本次交付。
+
+## 首次启动时的内圈修复
+
+独立验收在 `3b68f92` 发现首次启动时内圈偶尔冻结。用同一探针复测该构建，15 次首启中有 8 次在约 350 ms 时仍为 `pending`，播放速率已经升高，动画时间却停在 0。对旧构建单独运行新增的首启测试也在第一个采样点捕获了该缺陷，见 [对照日志](target/inner-fix/logs/control.log)。
+
+`ScanSwitch.svelte` 在任一动画等待启动时暂缓写入速率，避免每帧调整速率反复推迟播放。两个时钟就绪后按原时间轴一起调速，保留当前角度和 680/760 ms 时长。内圈从静止加速至 −40.7°/秒。`scripts/scan-switch.cjs` 在调速时长的 25%、50%、75%、100% 检查两圈实际矩阵角度和内圈各段平均速度，覆盖首次启动、停稳后重启和取消应答后等待 150、300、450 ms 的三次快速重启。
+
+独立验收探针在两个独立目录各跑一次 `inner`，合计 30 次首启（鼠标、键盘、脚本点击和长按）与 6 次停稳后重启均平滑。30 次首启在约 350 ms 时内圈均已转过 2.30° 至 2.66°，无待启动动画，约 750 ms 时已转过 15.92° 至 17.18°。另跑 `ramp`、`rapid`、`reduced` 均通过，实测 680 ms 内圈位移 −13.13°，扫描匀速采样期间应用帧回调为 0 次。原始记录见[旧构建](target/inner-fix/before/inner-ramp.json)、[修复后第一轮](target/inner-fix/probe/inner-ramp.json)及[第二轮](target/inner-repeat/probe/inner-ramp.json)。
+
+## 修复后本地验证
+
+使用 Node 24.22.3 和 Chrome 159.0.8154.113。浏览器脚本通过合成 Tauri 桥访问本地构建产物。独立安装 playwright-core 1.66.1，执行时设置 `export NODE_PATH="$PWD/target/scan-idle/node_modules" SIFT_SHOTS="$PWD/target/inner-fix/screens"`。[日志](target/inner-fix/logs/)、[截图](target/inner-fix/screens/)与[性能数据](target/inner-fix/scan-perf/)均未提交。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm check` | 通过，0 错误、0 警告，8 个字典各 602 键。 |
+| `pnpm build` | 通过，Vite 提示主分块 553.84 kB 超过 500 kB。 |
+| `node scripts/scan-switch.cjs "$SIFT_SHOTS"` | 通过。空闲、取消等待、已停止、分析、建议就绪、失败及恢复慢转时外弧和内圈分别为 12 和 0°/秒。扫描中为 185 和 −41°/秒。减弱动态时均为 0。按压回弹峰值 1.01185，角度连续性、计时、进度、圆边点击、Enter、Space 和焦点恢复通过。检查 1280×832 与 980×640 截图及溢出断言，未见布局回归。 |
+| `node scripts/scan-feedback.cjs` | 通过，覆盖慢启动取消、快速完成、失败恢复和失效重扫。 |
+| `node scripts/cleanup-review.cjs` | 13 个复核场景通过。 |
+| `node scripts/scan-regression.cjs` | 通过，覆盖目录规模、过期事件、取消与回执校验。 |
+| `node scripts/scan-restore.cjs` | 通过，覆盖冷启动、权限恢复、深层导航及窗口宽窄切换。 |
+| `node scripts/scan-perf.cjs dist target/inner-fix/scan-perf` | 7 个场景及交互预算通过。空闲采样 2562 ms，主线程忙碌 28 ms（预算 250 ms），脚本 2 ms，DOM 变更 0 次。所有场景长任务与 SVG `transform` 属性写入均为 0，帧间隔 P95 为 17 ms。 |
+
+额外运行独立验收的 `perf` 探针未通过。首次及单独复跑的空闲回调间隔 P95 均为 22 ms，超过该探针的 20 ms 限值。串行对照[旧构建](target/inner-fix/logs/perf-pair-before.log)与[修复后](target/inner-fix/logs/perf-pair-probe.log)也均为 22 ms，5 秒空闲期间应用帧回调、DOM 变更和长任务均为 0。该探针以回调内的 `performance.now()` 计时，到空闲断言处中止。仓库的 `scan-perf.cjs` 采用浏览器提供的帧时间戳，两项检查均保留原阈值。
+
+本次未在原生 Tauri WebView 或真实磁盘扫描中验证动效和功耗。未改版本、依赖或发布流程，未推送、开 PR、合并或发布。
+
+---
+
+# Sift #298 · 恢复窗口拖动并缩小初始尺寸
+
+基线为 main `2ccb8185`（Sift 1.0.0），本地分支 `fancy2110/window-drag-size-fix`。仅修改本工作树，不改发布流程、版本、依赖或用户应用。
+
+## 诊断与改动
+
+- **移动窗口**。macOS 使用原生装饰、`titleBarStyle: Overlay` 和 `hiddenTitle: true`，内容覆盖标题栏。当前仓库实际锁定 Tauri Rust/API `3.0.0-alpha.2`、CLI `3.0.0-alpha.3`，配置 schema 为 3。查验该版本的 `src/window/scripts/drag.js` 和构建生成的 ACL，`core:default` 包含双击用的 `allow-internal-toggle-maximize`，缺少拖动用的 `allow-start-dragging`。在 `src-tauri/capabilities/default.json` 仅给本地 main 窗口补齐后者。没有额外 JS 监听器、重复调用 `startDragging()` 或新增调整尺寸权限。
+- **命中范围**。当前没有共享 TopBar。原首页和子页的无值属性只命中元素本身，仪表盘没有拖动区。`src/views/HomeView.svelte` 和 `DashboardView.svelte` 的页头改用 `data-tauri-drag-region="deep"`，覆盖空白、品牌、卷名、图标和静态标题。Tauri 沿事件路径遇到按钮、输入等交互元素即停止。`SubPageView.svelte` 保留页头直接拖动，仅对左侧卷名组开启 deep，避免标签条和嵌在页头内的清理复核弹窗成为拖动区。未更改布局。`src/App.svelte` 和 `src/app.css` 原有 macOS 顶部留白继续生效，背景层忽略指针，未发现常驻拦截层或 CSS 拖动逻辑。
+- **缩放**。原生 `decorations`、`resizable`、`maximizable` 默认均为 true，`transparent` 为 false，无最大宽高、启动最大化或后端尺寸覆盖。没有证据表明边缘缩放被关闭，原尺寸过大会使部分边缘难以触及。保留系统边框、窗口控制和边角缩放。Windows/Linux 保留原生标题栏，Linux 的最大化和位置也受窗口管理器控制。
+- **初始尺寸**。`src-tauri/tauri.conf.json` 从 1280×832 改为 **1080×680** 逻辑像素，原高度已超过 800，未发现物理像素倍乘。启用 `center` 和 `preventOverflow`，由 Wry 按显示器可用工作区约束初始尺寸并居中。1280×800 和 1440×900 分别留出 120 和 220 逻辑像素的总高度供菜单栏、Dock 等使用。保留 **980×640** 的可读下限，沿用现有紧凑布局。可用空间低于最小尺寸加系统边框时仍无法保证完全容纳。
+
+## 验证
+
+以下命令在本工作树 macOS arm64 上通过。[日志](target/window-298/logs/) 和 [截图](target/window-298/screens/) 仅留本地。浏览器测试使用独立无头 Chrome、合成数据和本地 dist，拦截外部请求。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm check` | 0 错误，0 警告，8 种语言各 602 键通过。 |
+| `pnpm build` | 通过。主 JS 553.83 kB，Vite 提示分块超过 500 kB。 |
+| `cargo check -p sift --locked` | 通过，构建生成的 main 能力清单含拖动权限。 |
+| `cargo test -p sift --lib --locked` | 81 通过，0 失败，8 默认忽略。 |
+| `CI=true pnpm tauri build` | 通过。生成本地 [Sift.app](target/release/bundle/macos/Sift.app) 和 [arm64 DMG](target/release/bundle/dmg/Sift_1.0.0_aarch64.dmg)。另有既有标识符 `com.sift.app` 以 .app 结尾的提示。未安装、发布或启动该应用。 |
+| `node scripts/window-interaction.cjs target/window-298/screens` | 新增夹具验证配置和权限，从 Cargo 锁定依赖加载真实拖动脚本，模拟 IPC。macOS 分支 1080×680、980×640，Windows/Linux 分支 980×640 全通过。三页空白双击发出拖动和最大化切换命令，静态标题可拖动，设置、输入、标签、返回正常且不发拖动命令，复核弹窗无 deep 祖先。检查关键控件边界和 macOS 左上 80×24 留白。 |
+| `node scripts/scan-switch.cjs target/window-298/screens/scan` | 既有 1280×832、980×640 的扫描开关、深浅主题、目录、建议、键盘和溢出检查通过。 |
+| `node scripts/cleanup-review.cjs` | 复核弹窗等 13 场景通过。 |
+| `git diff --cached --check` | 通过。 |
+
+复跑浏览器检查前先执行上表前端构建和 Cargo 检查，再运行 `npm install --prefix "$PWD/target/window-298" --ignore-scripts --no-audit --no-fund playwright-core@1.66.1`，设置 `export NODE_PATH="$PWD/target/window-298/node_modules"`。已目检 [默认首页](target/window-298/screens/macos-1080-hub.png)、[小窗子页](target/window-298/screens/macos-980-sp-head.png) 和 [小窗仪表盘](target/window-298/screens/macos-980-d-head.png)。
+
+**原生隔离检查**。使用本次 debug 依赖临时编译 [独立 Wry 探针](target/window-298/native.rs)，运行 `target/window-298/native`，读取同一窗口配置并覆盖为隐藏、无焦点，独立标识符，无 WebView、业务服务或托盘。[实测记录](target/window-298/logs/native.log) 显示 2× 屏幕可用区为 1728×1084，起点 (0, 33)，内外尺寸均为 1080×680，居中位置 (324, 235)。AppKit 最小尺寸为 980×640，三个原生按钮范围在 x=9–69、y=9–23。可移动、可调整大小、有装饰、允许最大化均为真。程序移至 (336, 245)，依次调整为 980×640、1100×700、1080×680，窗口始终隐藏。首次立即读取位置时仍是旧值，确认 Tao 异步处理后让主线程事件循环处理队列再读取，复测通过。探针与编译产物仅留本地。
+
+## 仍需手动验收
+
+未操作用户桌面或正在运行的 Sift。浏览器验证到 IPC 命令边界，隐藏窗口验证原生几何属性。真实 WKWebView 鼠标拖动、边角命中、最大化/还原、不同屏幕及 Windows/Linux 原生行为仍需在隔离桌面检查。
+
+1. 在 1280×800、1440×900 逻辑分辨率下分别冷启动，显示菜单栏和 Dock，检查居中、四边可触达、红黄绿按钮无遮挡。切换缩放比例复查。
+2. 在首页空白、品牌、卷名，子页空白和卷名，仪表盘标题处按住左键移动并松开。用设置按钮、输入框、标签、返回和复核弹窗确认点击、输入与选择不会带动窗口。
+3. 拖动四边和四角，缩至 980×640 后继续缩小应受限，再拉大。确认首页四卡、扫描圆、标签和子页操作区可用。双击页头空白进行最大化和还原，检查系统窗口按钮。Windows/Linux 同时检查原生标题栏与边框。
+
+---
+
+以下为既有记录。
+
+# Sift #186 · 整圆扫描开关（历史记录）
 
 在 `fancy2110/ui-redesign-impl` 上基于 0.6.6 的 `64e6efde` 实现。对照同仓库只读工作树 `../ui-redesign/redesign/` 的 PROPOSAL、prototype、视频抽帧和图录。未修改后端接口、版本号、依赖、发布脚本、工作流或其他工作树。未推送、开 PR、合并或发布。
 

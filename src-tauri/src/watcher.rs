@@ -90,7 +90,7 @@ impl FsWatcherState {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn watch_fs(
     app: AppHandle,
     state: State<'_, FsWatcherState>,

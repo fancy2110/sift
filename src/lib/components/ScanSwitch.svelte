@@ -28,11 +28,13 @@
     return parts.map(n => String(n).padStart(2, '0')).join(':');
   });
 
-  // Each SVG keeps its own animation clock. Only the short speed ramp
-  // needs a frame callback, even when the stopped rotor coasts indefinitely.
+  // Keep both animation clocks across phase changes. Only speed ramps need
+  // frame callbacks; the outer arc coasts clockwise between scans.
   let rotor: SVGSVGElement;
   let ticks: SVGSVGElement;
-  const goal = $derived(running ? 185 : stopping || store.scanPhase === 'stopped' ? 12 : 0);
+  let rebound = $state(false);
+  const scanSpeed = 185;
+  const idleRate = 12 / scanSpeed;
   function spin(layer: SVGSVGElement, degreesPerSecond: number) {
     const animation = layer.animate(
       { transform: ['rotate(0deg)', `rotate(${Math.sign(degreesPerSecond) * 360}deg)`] },
@@ -43,32 +45,41 @@
     return animation;
   }
   $effect(() => {
-    const outer = spin(rotor, 185);
-    const inner = spin(ticks, -185 * .22);
+    const outer = spin(rotor, scanSpeed);
+    const inner = spin(ticks, -scanSpeed * .22);
     $effect(() => {
-      const target = goal;
       if (reduced.current) {
+        rebound = false;
         outer.pause();
         inner.pause();
         outer.playbackRate = inner.playbackRate = 0;
         return;
       }
+      const active = running;
       const from = outer.playbackRate, innerFrom = inner.playbackRate;
-      if (!from && !innerFrom && !target) return;
-      const duration = target === 185 ? 680 : 760;
+      if (!active && !from) {
+        outer.playbackRate = idleRate;
+        outer.play();
+        return;
+      }
+      const target = active ? 1 : idleRate;
+      const duration = active ? 680 : 760;
       const start = performance.now();
       outer.play();
-      if (target === 185) inner.play();
+      if (active) inner.play();
       function ramp(time: number) {
+        // Changing a pending play's rate can defer its start on every frame.
+        // Let both clocks start before adjusting either one.
+        if (outer.pending || inner.pending) {
+          frame = requestAnimationFrame(ramp);
+          return;
+        }
         const u = Math.min(1, Math.max(0, (time - start) / duration));
         const eased = u * u * (3 - 2 * u);
-        outer.playbackRate = from + (target / 185 - from) * eased;
-        inner.playbackRate = innerFrom + ((target === 185 ? 1 : 0) - innerFrom) * eased;
+        outer.playbackRate = from + (target - from) * eased;
+        inner.playbackRate = innerFrom + ((active ? 1 : 0) - innerFrom) * eased;
         if (u < 1) frame = requestAnimationFrame(ramp);
-        else {
-          if (!target) outer.pause();
-          if (target !== 185) inner.pause();
-        }
+        else if (!active) inner.pause();
       }
       let frame = requestAnimationFrame(ramp);
       return () => cancelAnimationFrame(frame);
@@ -77,7 +88,6 @@
   });
 
   let button: HTMLButtonElement;
-  let rebound = $state(false);
   let restoreFocus = $state(false);
   $effect(() => {
     // Native disabled buttons lose focus. Only restore a keyboard user's
@@ -89,7 +99,7 @@
   });
   function toggle(event: MouseEvent) {
     restoreFocus = running && event.detail === 0;
-    rebound = true;
+    rebound = !reduced.current;
     if (running) void store.cancelCurrentScan();
     else if (store.scopePath) void store.rescan();
     else if (volume) void store.selectDisk(volume.id);

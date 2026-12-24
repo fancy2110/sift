@@ -138,6 +138,23 @@ if (require.main === module) (async () => {
       await page.evaluate(m => test.mode = m, mode);
       await click('.orbit');
     };
+    async function waitForRescanButton() {
+      // A locator can be visible during a Svelte fade even at opacity 0.
+      // Wait for both the page and the smart panel, including all ancestors.
+      await page.waitForFunction(() => {
+        const button = document.querySelector('.smart-scroll .scan-state .btn-primary:enabled');
+        if (!button || document.hidden || !document.hasFocus()) return false;
+        for (let el = button; el; el = el.parentElement) {
+          const style = getComputedStyle(el);
+          if (+style.opacity !== 1 || style.visibility !== 'visible') return false;
+          if (el.getAnimations().some(a => a.playState === 'running' &&
+              a.effect.getTiming().iterations !== Infinity)) return false;
+        }
+        const { left, top, width, height } = button.getBoundingClientRect();
+        return width > 0 && height > 0 &&
+          button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+      });
+    }
     async function checkStaleRescan(root, label, mode) {
       await page.bringToFront();
       await click('.hub-card:nth-child(2)');
@@ -150,24 +167,12 @@ if (require.main === module) (async () => {
         return { starts: starts.length, analyses };
       });
 
-      // A locator can be visible during a Svelte fade even at opacity 0.
-      // Wait for both the page and the smart panel, including all ancestors.
-      const panel = page.locator('.smart-scroll .panel-empty');
+      const panel = page.locator('.smart-scroll .scan-state');
       const retry = panel.getByRole('button', { name: '重新扫描', exact: true });
       await panel.getByRole('status').filter({ hasText: '文件已变化，结果已过期' }).waitFor();
-      await page.waitForFunction(() => {
-        const button = document.querySelector('.smart-scroll .panel-empty button:enabled');
-        if (!button || document.hidden || !document.hasFocus()) return false;
-        for (let el = button; el; el = el.parentElement) {
-          const style = getComputedStyle(el);
-          if (+style.opacity !== 1 || style.visibility !== 'visible') return false;
-          if (el.getAnimations().some(a => a.playState === 'running' &&
-              a.effect.getTiming().iterations !== Infinity)) return false;
-        }
-        const { left, top, width, height } = button.getBoundingClientRect();
-        return width > 0 && height > 0 &&
-          button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
-      });
+      assert.equal(await panel.locator('[aria-haspopup=dialog]').count(), 0);
+      assert.equal(await page.getByRole('button', { name: '重新扫描', exact: true }).count(), 1);
+      await waitForRescanButton();
       assert(await confirm.isDisabled());
       assert.doesNotMatch(await page.locator('.subpage').innerText(), /持续分析中|没有待处理/);
       // Click the disabled control by screen coordinates. Observe two
@@ -195,6 +200,19 @@ if (require.main === module) (async () => {
       await shot(label + '-rescan', 'allow');
     }
 
+    async function checkFailure(title, label) {
+      await page.locator('[aria-live=assertive]').last().waitFor({ state: 'hidden', timeout: 7000 });
+      await click('.hub-card:nth-child(2)');
+      const sheet = page.locator('.sheet');
+      await sheet.getByRole('status').filter({ hasText: title }).waitFor();
+      assert.equal((await sheet.innerText()).split(title).length - 1, 1);
+      assert.equal(await sheet.getByRole('button', { name: '重新扫描' }).count(), 1);
+      assert(await page.locator('.sp-confirm').isDisabled());
+      await waitForRescanButton();
+      await shot(label, 'allow');
+      await click('.sp-back');
+    }
+
     await page.locator('.hub-scope[title="/Synthetic/Small"]').waitFor();
     await status('点击启动', 'idle');
     await start('slowStart');
@@ -204,6 +222,7 @@ if (require.main === module) (async () => {
     await page.waitForFunction(() => test.cancels[0] === 1);
     await act(() => test.finish({ cancelled: true, progress: { ...test.progress, files: 12, dirs: 3, bytes: 49152 } }));
     await status('已停止', 'stopped');
+    await checkFailure('扫描已停止', 'smart-stopped');
     assert.equal(await act(() => test.analyses), 0);
     await start('fast');
     await status('暂无整理建议', 'fast');
@@ -231,19 +250,21 @@ if (require.main === module) (async () => {
     await act(() => test.finish());
     await page.waitForFunction(() => test.analyses === 4);
     await act(() => { test.invalidate(); test.resolve({ findings: [test.finding] }); });
-    await page.locator('.panel-empty').filter({hasText:'文件已变化'}).waitFor();
+    await page.locator('.scan-state').filter({hasText:'文件已变化'}).waitFor();
     assert(await page.locator('.sp-confirm').isDisabled());
     await click('.sp-back');
     await status('文件已变化');
     await start('missing');
     await act(() => test.finish());
     await status('尚未分析', 'not-analyzed');
+    await checkFailure('尚未分析', 'smart-pending');
     await start('error');
     await act(() => test.finish());
     await status('分析失败', 'analysis-error');
-    await page.locator('[aria-live=assertive]').last().waitFor({ state: 'hidden', timeout: 7000 });
+    await checkFailure('分析失败', 'smart-analysis-error');
     await start('snapshotError');
     await status('扫描失败', 'failure');
+    await checkFailure('扫描失败', 'smart-failed');
     await start('startError');
     await status('扫描失败');
     await page.locator('[aria-live=assertive]').last().waitFor({ state: 'hidden', timeout: 7000 });
@@ -254,7 +275,7 @@ if (require.main === module) (async () => {
     await page.locator('.drawer .ro-foot').first().waitFor();
     await page.keyboard.press('Escape');
     await click('.hub-card:nth-child(2)');
-    await click('.smart-scroll .sched-banner-btn:last-child');
+    await click('.smart-scroll .scan-state .btn-primary');
     await click('.sp-back');
     await act(() => {
       test.batch({ permissions: [{ id: 'x', path: '/Synthetic/Small/restricted', name: 'restricted', tcc: false }] });

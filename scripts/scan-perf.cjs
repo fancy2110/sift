@@ -13,7 +13,7 @@ function fixture() {
   const invoke = window.__TAURI_INTERNALS__.invoke;
   const root = '/Synthetic/Small';
   window.__TAURI_INTERNALS__.invoke = async (cmd, args) =>
-    cmd === 'list_dir_entries' ? { path: root, pending: true, entries: [] } : invoke(cmd, args);
+    cmd === 'list_dir_entries' ? { path: args.path || root, pending: true, entries: [] } : invoke(cmd, args);
   test.seed = () => {
     const discovered = Array.from({ length: 12009 }, (_, i) => ({
       id: 'i' + i, parentId: i ? 'i0' : null, path: i ? root + '/' + i : root,
@@ -121,6 +121,7 @@ async function measure(page, cdp, name, mode) {
       if (view === 'folders' && record && !await page.locator('.orbit').count()) break;
       const cdp = await page.context().newCDPSession(page);
       await cdp.send('Performance.enable');
+      if (view === 'home') results['home-idle'] = await measure(page, cdp, 'home-idle', 'spin');
       await page.locator('.hub-cta').first().click();
       await page.waitForFunction(() => test.starts.length === 1);
       const times = interactions[view] = {};
@@ -156,6 +157,12 @@ async function measure(page, cdp, name, mode) {
           await page.waitForFunction(s => document.querySelector(s).scrollTop > 0, selector);
         });
         if (!record && view === 'folders') {
+          // Return to a trigger below the initial streamed viewport.
+          const trigger = rows.nth(180);
+          const path = await trigger.getAttribute('title');
+          await trigger.click();
+          await page.locator('.return-source').click();
+          await page.waitForFunction(p => document.activeElement.title === p, path, {timeout:2000});
           await page.locator('.sheet > .btn').click();
           assert.equal(await rows.count(), 600);
         }
