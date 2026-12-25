@@ -1969,8 +1969,23 @@ impl FolderIndex {
         }
     }
 
-    /// Make a live revision visible to a separate connection before notifying
-    /// readers. A failed commit must leave the view marked stale.
+    /// Memory-only fallback for a single-root scan. Preserve the engine's
+    /// measured totals and forget ancestors that were not remeasured.
+    pub fn finish_memory_scan(&self, root: &std::path::Path) -> Result<(), String> {
+        let _view = self.visibility.write().unwrap();
+        let _gate = self.spill.gate.lock().unwrap();
+        if self.db().is_some() {
+            return Err("scan index changed during memory scan".into());
+        }
+        let mut tree = self.tree.lock().unwrap();
+        for parent in root.ancestors().skip(1) {
+            let path = parent.to_str().ok_or("invalid scan path")?;
+            tree.sizes.remove(path);
+            tree.size_ticks.remove(path);
+        }
+        Ok(())
+    }
+
     pub fn finish_scan(&self) -> Result<(), String> {
         self.recompute_all_sizes();
         if self.commit_revision() {

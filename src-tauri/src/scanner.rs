@@ -946,8 +946,12 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     if !entry.is_dir {
                         continue;
                     }
-                    dir_paths.insert(entry.key.to_string(), join_path(&dir.path, &entry.name));
                     let path = join_path(&dir.path, &entry.name);
+                    if !entry.untracked {
+                        dir_paths.insert(entry.key.to_string(), path.clone());
+                    } else if writer.is_none() && !stream_failed {
+                        index.remove_path(&path);
+                    }
                     discovered.push(NodeInfo {
                         quality: SizeQuality::observed(!entry.pending),
                         id: entry.key.to_string(),
@@ -1039,6 +1043,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 key,
                 size: new_size,
                 pending,
+                partial,
                 estimated,
                 ..
             } => {
@@ -1055,6 +1060,10 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     } else {
                         NodeStatus::Ok
                     });
+                let exact = !partial
+                    && !pending
+                    && status == NodeStatus::Ok
+                    && !retained.contains(&key_text);
                 if !pending {
                     if let Some(path) = path.as_deref() {
                         if let Some(services) = app.try_state::<AppServices>() {
@@ -1065,11 +1074,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                                 let result = if rejected {
                                     w.reject(path)
                                 } else {
-                                    w.sized(
-                                        path,
-                                        new_size.contribution(cfg!(unix)),
-                                        status == NodeStatus::Ok && !retained.contains(&key_text),
-                                    )
+                                    w.sized(path, new_size.contribution(cfg!(unix)), exact)
                                 };
                                 if let Err(e) = result {
                                     if !stream_failed {
@@ -1085,7 +1090,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                                 folders.apply_measured_size(
                                     path,
                                     new_size.contribution(cfg!(unix)),
-                                    status == NodeStatus::Ok && !retained.contains(&key_text),
+                                    exact,
                                 );
                             }
                         }
@@ -1101,9 +1106,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     quality: match status {
                         NodeStatus::Denied | NodeStatus::Awaiting => SizeQuality::Rejected,
                         NodeStatus::Estimated => SizeQuality::Estimated,
-                        NodeStatus::Ok => {
-                            SizeQuality::observed(!pending && !retained.contains(&key_text))
-                        }
+                        NodeStatus::Ok => SizeQuality::observed(exact),
                     },
                     id: key_text,
                     path,
@@ -1304,7 +1307,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                         if let Some(w) = writer.take() {
                             w.finish().map(|_| ()).map_err(|e| e.to_string())
                         } else {
-                            index.finish_scan()
+                            index.finish_memory_scan(&root)
                         }
                     });
                     if let Err(e) = committed {
@@ -1902,6 +1905,43 @@ mod tests {
     #[cfg(unix)]
     fn running_as_root() -> bool {
         unsafe { geteuid() == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deep_denial_blocks_cleanup_without_a_permission_card() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("sift-deep-denied-{}", std::process::id()));
+        let mut locked = root.clone();
+        for _ in 0..100 {
+            locked.push("d");
+        }
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        let scan = ScanEngine::new()
+            .scan(ScanRequest::new(ScanId(7), &root))
+            .unwrap();
+        let progress = loop {
+            if let ScanEvent::Finished {
+                outcome, progress, ..
+            } = scan.events.recv().unwrap()
+            {
+                assert_eq!(outcome, ScanOutcome::Completed);
+                break build_progress(&scan, progress, 0);
+            }
+        };
+        scan.control().shutdown();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!((progress.denied, progress.awaiting), (1, 0));
+        let manager = ScanManager::new();
+        manager.simulate_scan(7, false);
+        *manager.completed.lock().unwrap() = Some((7, false));
+        *manager.final_progress.lock().unwrap() = Some(progress);
+        assert!(!manager.cleanup_ready(7));
     }
 
     #[cfg(unix)]

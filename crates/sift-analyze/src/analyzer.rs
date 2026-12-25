@@ -145,7 +145,7 @@ impl Analyzer {
             let Some(node) = tree.node(index) else {
                 continue;
             };
-            if !node.is_dir() {
+            if !node.is_dir() || node.partial {
                 continue;
             }
             let parent = node.parent;
@@ -432,7 +432,7 @@ mod tests {
         let modules = add_dir(&mut tree, root, "node_modules", 500 * 1024 * 1024);
         // A nested node_modules must not become a second candidate.
         let nested = add_dir(&mut tree, modules, "node_modules", 400 * 1024 * 1024);
-        let _ = nested;
+
         add_dir(&mut tree, root, "src", 1024);
         add_dir(&mut tree, root, "trash", 2048);
 
@@ -445,6 +445,8 @@ mod tests {
             candidates[0].kind,
             CandidateKind::RebuildableCache { .. }
         ));
+        tree.mark_partial(nested);
+        assert!(analyzer.dir_candidates(&mut tree, 0).is_empty());
     }
 
     #[test]

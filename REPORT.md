@@ -1,3 +1,45 @@
+# Sift #309 · 扫描计数、覆盖状态与局部重扫
+
+工作树 `fancy2110/scan-correctness-fix`，基线 main `f0cafeaf`。本地修复 #304、#306 的两项清理前提。没有加入快速扫描入口，没有改动版本、依赖、发布流程或清理回执。
+
+## 复现与结果
+
+在本机 macOS 的合成临时目录上，先在基线跑同进程、同一 SQLite 索引的六轮扫描，再用相同夹具复跑。每个普通小文件写入 1 B，以下体积按 `symlink_metadata` 的分配块数 × 512 计算。目录数含根和尝试读取但被拒绝的目录。
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| 深 200 层，每层 100 文件 | 树与索引 81,920,000 B，进度只报 6,400 文件、66 目录、26,214,400 B | 进度 20,000 文件、201 目录、逻辑 20,000 B，分配 81,920,000 B，与树及索引一致 |
+| 第 100 层 chmod 000 | 树与索引降到 40,550,400 B，仍为 exact、verified，拒绝和待授权均为 0 | 9,900 文件、101 目录、逻辑 9,900 B、分配 40,550,400 B，denied=1、awaiting=0。根和已记录祖先为 Partial，两项证明均失效，清理被阻止 |
+| 恢复权限再整扫 | 进度仍低报 | 回到 20,000 文件、81,920,000 B，无拒绝，根恢复两项证明 |
+| 100 叶整树 253,411,328 B，删除 128 MiB 后只扫 b0/l00 | 叶变为 409,600 B，整树仍为 253,411,328 B，两项证明均为真 | 叶仍精确，整树为 119,193,600 B，两项证明均为假。再整扫保持该体积并恢复精确 |
+
+原始日志见[基线](target/before309.log)及[修复后](target/after309.log)。本机 `target/replay309.sh` 可在对应源码上用 `sh target/replay309.sh before` 或 `sh target/replay309.sh after` 复跑。脚本临时放入 `repro309.rs`，执行 `cargo test -p sift-store --locked --test repro309 -- --nocapture` 后移除。两版探针的差别是读取新增的 partial 标记。脚本、日志和构建产物均不提交。新检出可直接运行下方已提交的集成测试。
+
+## 根因与实现
+
+- [engine.rs](crates/sift-scan/src/engine.rs) 的 `walk_untracked` 先前只返回普通文件数与大小，丢掉尾页读取错误。`process_result` 又只算一次目录工作量。现在按实际遍历合并目录、文件、两种字节、拒绝和跨卷跳过，已发页只记一次。Link 在 Sized 之前单独经 `account_file` 和全局硬链接表计费。父目录收到汇总时直接入账，所有子任务结束后再向上结算。跟踪列表已出页后失败会中止提交。
+- [dir.rs](crates/sift-platform/src/dir.rs) 为不建树的遍历关闭 macOS 子目录预开，并检查名称边界。[scan.rs](crates/sift-core/src/scan.rs) 与 [tree.rs](crates/sift-core/src/tree.rs) 区分未建树的子项与不完整的测量。深度和节点预算限制常驻记录，成功遍历仍能得到精确的父级合计。未建树子项没有独立证明或直接删除许可，旧子树记录会清掉。读取失败、名称不能无损表示、Unix 卷身份不明、硬链接表满等情况保守降级。`mark_partial` 沿父链标记，`flush_progress` 和授权刷新都会传递覆盖状态。
+- [scanner.rs](src-tauri/src/scanner.rs) 将 partial 与权限状态一起用于写库和展示。深层无法提供授权卡时计入 denied，沿用 `cleanup_ready` 的拒绝门禁。100% 仍表示本轮工作已结算。[analyzer.rs](crates/sift-analyze/src/analyzer.rs) 跳过部分覆盖的目录，[analyze.rs](src-tauri/src/analyze.rs) 在原有检查外要求范围根同时 exact 和 verified。
+- 原 SQLite 重算只修复精确父级低于子项合计的情况，无法证明旧高值是否仍可信。[scan_write.rs](crates/sift-store/src/scan_write.rs) 的 `finish` 保留范围内本轮引擎测量，[folder_db.rs](crates/sift-store/src/folder_db.rs) 的 `refresh_scan_ancestors` 在同一事务从近到远重算现有外层祖先，保留直属文件贡献，撤销 exact、verified、旧签名及普通 live 列表。仅子项的后续监听更新不能重建丢失的父级证明。单根整卷扫描无需再为此遍历全库。[folders.rs](crates/sift-store/src/folders.rs) 的纯内存回退直接使外层祖先大小未知。
+
+## 验证
+
+| 命令或场景 | 本机结果 |
+|---|---|
+| `cargo test -p sift-store --locked --test scan_integrity` | [两项集成测试](crates/sift-store/tests/scan_integrity.rs)通过。同一 Store 与真实引擎，独立按设备号、inode 去重，对照深层父链及进度、树、索引。覆盖拒绝与恢复、旧范围记录、缩小、删除、改名、新增和硬链接 |
+| `cargo test --workspace --locked` | [493 通过、0 失败、12 默认忽略](target/workspace309.log)。含硬链接表耗尽、多个分支共享 inode、分页后注入失败、清理准入、SQLite 回滚、数据库重开、根 / 和多级祖先失效 |
+| `cargo check -p sift --locked` | [通过](target/cargo-check309.log) |
+| `cargo test -p sift --lib --locked <测试名> -- --ignored --nocapture` | [stop_then_rescan_large_fixture](target/stop_then_rescan_large_fixture.log) 首代在 90,590 文件取消，重扫 120,080 文件、12,009 目录，0 拒绝。[scan_children_latency_probe](target/scan_children_latency_probe.log)、[audit_cold_unchanged_then_same_size_replace](target/audit_cold_unchanged_then_same_size_replace.log)、[cold_browse_cost](target/cold_browse_cost.log) 通过 |
+| 同上运行 [deep_change_latency](target/deep_change_latency.log)，合并标准输出和错误流并实时传给 `node scripts/live-headless.cjs` | [四视图各 24 次](target/live-headless.log)通过，P95 176–177 ms |
+| `pnpm check`、`pnpm build` | [0 错误、0 警告，8 语各 605 键](target/pnpm-check309.log)。[构建成功](target/pnpm-build309.log)，Vite 仍提示主 JS 557.75 kB 超过 500 kB |
+| `node scripts/<脚本名>.cjs` | [scan-regression](target/js-scan309.log)、[cleanup-review](target/cleanup-review.log)、[scan-feedback](target/scan-feedback.log)、[scan-restore](target/scan-restore.log) 均通过。浏览器测试首次与构建重叠，找不到 dist/index.html，构建结束后重跑通过。Playwright Core 1.66.1 离线装入 target/pw，NODE_PATH 指向其 node_modules |
+
+## 边界
+
+当前每个 ScanWrite 对应一个扫描根。外层合计会混用旧兄弟与直属文件，故只作部分结果，不能证明新的去重归属。未做多根、跨设备、真实整盘/TCC 授权、Windows/Linux 实机或原生 WebView 和真实删除验证。拒绝测试使用本机临时目录权限与引擎注入，表满用缩小的硬链接表测试，未实际耗尽 400 万节点。上述计时是本机样本。
+
+---
+
 # Sift #305 · 窗口与扫描体验整合回归
 
 在 `fancy2110/integrate-ui-perf-fixes` 上从 main `2ccb8185`（1.0.0）依次 cherry-pick 下列提交。仅两份交付记录冲突，按条目保留了原记录。以独立临时 Git 索引从同一基线重放五份补丁，核对 38 个实现、配置和脚本文件与整合结果完全一致。未引入其他工作树的工作文件、依赖、锁文件变更或构建产物。

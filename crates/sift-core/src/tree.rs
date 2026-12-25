@@ -85,6 +85,8 @@ pub struct TreeNode {
     pub mtime_ms: i64,
     /// Files anywhere in this subtree.
     pub file_count: u32,
+    /// At least one contribution is missing or could not be deduplicated.
+    pub partial: bool,
     /// Kind (2 bits) plus boolean flags, packed so a node stays at one cache
     /// line. See the `KIND_*` and `FLAG_*` constants below.
     flags: u8,
@@ -226,11 +228,15 @@ impl Default for TreeConfig {
 impl TreeConfig {
     /// A config matching a scan policy's detail and dedupe settings.
     pub fn from_scan_policy(policy: &crate::ScanPolicy) -> Self {
-        Self {
+        let mut config = Self {
             file_detail_min_bytes: policy.file_detail_min_bytes,
             dedupe_hardlinks: policy.dedupe_hardlinks,
             ..Self::default()
+        };
+        if policy.max_depth != 0 {
+            config.max_depth = config.max_depth.min(policy.max_depth);
         }
+        config
     }
 
     /// Everything recorded: every directory, every file at or above 1 MiB.
@@ -334,6 +340,7 @@ impl ScanTree {
         let root = TreeNode {
             key: root_key,
             parent: NONE,
+            partial: false,
             first_child: NONE,
             next_sibling: NONE,
             name,
@@ -434,6 +441,7 @@ impl ScanTree {
         self.nodes.push(TreeNode {
             key,
             parent,
+            partial: false,
             first_child: NONE,
             next_sibling: NONE,
             name,
@@ -469,6 +477,7 @@ impl ScanTree {
                     self.hardlinks.insert(id, self.hardlink_epoch);
                 } else {
                     self.hardlink_table_full = true;
+                    self.mark_partial(parent);
                 }
             }
         }
@@ -501,6 +510,7 @@ impl ScanTree {
         self.nodes.push(TreeNode {
             key,
             parent,
+            partial: false,
             first_child: NONE,
             next_sibling: NONE,
             name,
@@ -685,6 +695,19 @@ impl ScanTree {
         }
         changed.reverse();
         changed
+    }
+
+    /// Persistent coverage debt has no authorization card. Only a new walk
+    /// can clear it. Stop on an already marked path to bound repeated errors.
+    pub fn mark_partial(&mut self, mut index: u32) {
+        while let Some(node) = self.node_mut(index) {
+            if node.partial {
+                break;
+            }
+            node.partial = true;
+            node.set_deletable(false);
+            index = node.parent;
+        }
     }
 
     pub fn add_unrecorded(&mut self, parent: u32, size: ByteSize, files: u32) {
@@ -928,6 +951,7 @@ impl ScanTree {
         self.nodes.push(TreeNode {
             key,
             parent,
+            partial: false,
             first_child: NONE,
             next_sibling: NONE,
             name,
@@ -1104,6 +1128,24 @@ mod tests {
         assert_eq!(tree.node(a).unwrap().size.logical, 1 << 30);
         assert_eq!(tree.node(a).unwrap().size.physical, 4096);
         assert_eq!(tree.node(a).unwrap().size.reclaimable(), 4096);
+    }
+
+    #[test]
+    fn full_link_table_marks_the_entire_branch_partial() {
+        let mut tree = tree();
+        tree.config.max_hardlink_entries = 1;
+        let root = tree.root();
+        let a = tree
+            .open_dir(root, key("/a"), b"a", 0, true, false)
+            .unwrap();
+        let size = ByteSize::new(1, 4096);
+        assert!(tree.record_file(a, size, Some(FileId::new(1, 1))));
+        assert!(tree.record_file(a, size, Some(FileId::new(1, 2))));
+        assert!(tree.stats().hardlink_table_full);
+        assert!(tree.node(a).unwrap().partial);
+        assert!(!tree.node(a).unwrap().deletable());
+        assert!(tree.node(root).unwrap().partial);
+        assert!(!tree.record_file(a, size, Some(FileId::new(1, 1))));
     }
 
     #[test]

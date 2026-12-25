@@ -1243,9 +1243,30 @@ fn recompute_derived(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(Strin
     Ok(changed)
 }
 
-pub(crate) fn recompute_in_transaction(
+/// Refresh only existing ancestors outside this scan, nearest first. Even
+/// equal totals cannot prove that direct files and siblings are current.
+/// Invalidate the listing signature too, so a later watcher audit must read
+/// the directory before it can certify that baseline again.
+pub(crate) fn refresh_scan_ancestors(
     conn: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<(String, u64)>> {
+    root: &std::path::Path,
+) -> rusqlite::Result<()> {
+    for parent in root.ancestors().skip(1) {
+        let path = parent.to_str().ok_or(rusqlite::Error::InvalidQuery)?;
+        conn.prepare_cached(
+            "UPDATE sizes SET exact=0,verified=0,signature=NULL,
+                size=direct_files + (SELECT COALESCE(SUM(s.size),0)
+                    FROM nodes n JOIN sizes s ON s.path=n.path
+                    WHERE n.parent=?1 AND n.path NOT IN ('/System/Volumes/Data','/System/Volumes/Data/'))
+             WHERE path=?1",
+        )?.execute([path])?;
+        conn.prepare_cached("DELETE FROM live WHERE path=?1 AND rejected=0")?
+            .execute([path])?;
+    }
+    Ok(())
+}
+
+fn recompute_in_transaction(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, u64)>> {
     const STATEMENT: &str = "WITH sums AS (\n\
              SELECT n.parent AS p,\n\
                     COALESCE(SUM(s.size), 0) AS total,\n\
@@ -1472,14 +1493,18 @@ fn write_live(
         if rejected.contains(&p) {
             continue;
         }
-        let own = if let Some(v) = direct.get(&p) {
-            *v
+        let (own, baseline) = if let Some(v) = direct.get(&p) {
+            (*v, true)
         } else {
             use rusqlite::OptionalExtension;
             let Some(n) = tx
-                .query_row("SELECT direct_files FROM sizes WHERE path=?1", [&p], |r| {
-                    r.get::<_, u64>(0)
-                })
+                .query_row(
+                    "SELECT direct_files, (exact AND verified) OR signature IS NOT NULL
+                       OR EXISTS(SELECT 1 FROM live WHERE path=?1 AND listing IS NOT NULL)
+                     FROM sizes WHERE path=?1",
+                    [&p],
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, bool>(1)?)),
+                )
                 .optional()?
             else {
                 continue;
@@ -1498,8 +1523,8 @@ fn write_live(
             &[SizeRow {
                 path: p.clone(),
                 size: sum.saturating_add(own),
-                exact: unknown == 0,
-                verified: unknown == 0,
+                exact: baseline && unknown == 0,
+                verified: baseline && unknown == 0,
                 direct_files: own,
                 at_ms: now,
             }],

@@ -589,6 +589,14 @@ impl Drop for CleanupGuard<'_> {
     }
 }
 
+fn cleanup_scope_verified(folders: &sift_store::FolderIndex, root: &std::path::Path) -> bool {
+    root.to_str().is_some_and(|path| {
+        let view = folders.size(path);
+        view.exact && view.verified
+    }) && folders.rejected_under(root).is_empty()
+        && !folders.analysis_blocked()
+}
+
 /// Admit a reviewed snapshot on the blocking worker. Never re-read the
 /// removal method or substitute a remembered verdict after admission.
 #[tauri::command]
@@ -605,12 +613,7 @@ pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<Cleanup
                 || manager.last_root().as_ref() != Some(&batch.root)
                 || watch.stale.load(Ordering::Acquire)
                 || watch.revision.load(Ordering::Acquire) != batch.revision
-                || !store
-                    .folders()
-                    .size(batch.root.to_str().ok_or("err.deleteNotConfirmed")?)
-                    .exact
-                || !store.folders().rejected_under(&batch.root).is_empty()
-                || store.folders().analysis_blocked()
+                || !cleanup_scope_verified(&store.folders(), &batch.root)
             {
                 return Err("home.scan.outdated".into());
             }
@@ -2392,6 +2395,21 @@ mod tests {
             last_report: Mutex::new(HashMap::new()),
             cleanup_cancel: Mutex::new(None),
         }
+    }
+
+    #[test]
+    fn scoped_rescan_blocks_cleanup_of_the_previous_root() {
+        let index = sift_store::FolderIndex::default();
+        let root = std::path::Path::new("/scope");
+        index.apply_measured_size("/scope", 8192, true);
+        assert!(cleanup_scope_verified(&index, root));
+        index.apply_measured_size("/scope/leaf", 4096, true);
+        index.finish_memory_scan(&root.join("leaf")).unwrap();
+        assert!(!cleanup_scope_verified(&index, root));
+        index.apply_measured_size("/scope", 4096, false);
+        assert!(!cleanup_scope_verified(&index, root));
+        index.apply_measured_size("/scope", 4096, true);
+        assert!(cleanup_scope_verified(&index, root));
     }
 
     #[test]

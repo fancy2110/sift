@@ -118,9 +118,8 @@ pub struct ScanPolicy {
     pub file_detail_min_bytes: u64,
     /// Hardlink deduplication. Costs a hash entry per multiply-linked file.
     pub dedupe_hardlinks: bool,
-    /// Optional depth ceiling for an overview scan. `0` means "no limit"
-    /// (a full, exact walk). A positive value truncates discovery at that
-    /// depth for a fast first pass; an exact pass can deepen afterwards.
+    /// Optional ceiling on recorded directory depth, within the tree budget.
+    /// Zero uses the default budget. Deeper entries still contribute to totals.
     pub max_depth: u16,
 }
 
@@ -217,7 +216,7 @@ pub struct Progress {
     pub files: u64,
     /// Directories closed.
     pub dirs: u64,
-    /// Directories that could not be read.
+    /// Directories that could not be read or fully accounted for.
     pub denied: u64,
     /// Entries skipped because they were already counted hardlinks.
     pub hardlinks_skipped: u64,
@@ -342,6 +341,8 @@ pub enum ScanEvent {
         size: ByteSize,
         files: u32,
         pending: bool,
+        /// Some entries could not be covered. This is independent of calibration.
+        partial: bool,
         /// Totals are still an estimate pending exact calibration.
         estimated: bool,
     },
@@ -395,7 +396,7 @@ pub enum ScanEvent {
 /// How a directory's final close is presented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirCloseStatus {
-    /// Walked completely; its size is exact.
+    /// Listing closed without a permission decision. See DirectorySized for coverage.
     Ok,
     /// Unreadable or explicitly skipped by the user; size is unknown.
     Denied,
@@ -473,6 +474,8 @@ pub struct DirectoryEntry {
     pub size: ByteSize,
     pub mtime_ms: i64,
     pub pending: bool,
+    /// Only the enclosing aggregate is measured. No child listing will follow.
+    pub untracked: bool,
     pub deletable: bool,
 }
 
@@ -495,6 +498,7 @@ impl DirectoryEntry {
             size,
             mtime_ms,
             pending,
+            untracked: false,
             deletable,
         }
     }
