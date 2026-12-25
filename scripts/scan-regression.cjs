@@ -87,10 +87,14 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
   Object.assign(stale,{scanPhase:'completed',analysisPhase:'ready',cleanupMethod:'delete',
     candidates:[{path:'/Synthetic/Large/sample.tmp',size:4096,fingerprint:'1:10'}]});
   const plan = stale.review();
-  assert(plan && stale.matches(plan));
+  assert(plan && stale.matches(plan) && plan.purpose === 'formal');
+  stale.adoptSnapshot({epoch:2 ** 52 + 1,root:'/Synthetic/Other',running:false});
+  assert.equal(stale.scanEpoch,1);
+  await stale.clean({...plan,purpose:'preview'},true);
+  assert(!stale.cleaning && !stale.receipt);
   for (const change of [{analysisStale:true},{stale:true},{explorerUnverified:true},
     {progress:{denied:1}},{liveScope:{rejected:[],exact:false}},{permissionRequests:[{}]},
-    {scanEpoch:2},{revision:1},{cleanupMethod:'trash'},{analysisPhase:'error'},
+    {quickView:'locations'},{scanEpoch:2 ** 52 + 1},{scanEpoch:2},{revision:1},{cleanupMethod:'trash'},{analysisPhase:'error'},
     {candidates:[{...plan.items[0],fingerprint:'1:11'}]}]) {
     const changed = Object.assign(new Store(),stale,change);
     assert(!changed.matches(plan));

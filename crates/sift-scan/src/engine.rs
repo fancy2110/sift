@@ -57,8 +57,8 @@ use sift_core::{
 #[cfg(unix)]
 use sift_platform::dir::close_raw_fd;
 use sift_platform::dir::{
-    read_chunked, read_chunked_untracked, BulkBuffer, ChildFdMap, DirReader, RawEntry,
-    ReadErrorKind,
+    read_chunked, read_chunked_untracked, BulkBuffer, ChildFdMap, DirReader, PreviewRoot, RawEntry,
+    ReadErrorKind, ReadOutcome,
 };
 
 use crate::priority::{category, JobKind, OrdDir, QueuedDir};
@@ -339,6 +339,24 @@ impl ScanEngine {
         request: ScanRequest,
         journal: Arc<dyn ScanJournal>,
     ) -> std::io::Result<ScanHandle> {
+        self.start(request, journal, None)
+    }
+
+    /// A pinned directory, no journal, no realpath focus lookup, no writable
+    /// probe, and no post-scan permission refresh. Both worker paths use the
+    /// same constrained reader, including subtrees beyond the arena budget.
+    pub fn preview(&self, id: ScanId, scope: Arc<PreviewRoot>) -> std::io::Result<ScanHandle> {
+        let request = ScanRequest::new(id, scope.path()).with_policy(ScanPolicy::thorough());
+        self.start(request, Arc::new(NullJournal), Some(scope))
+    }
+
+    fn start(
+        &self,
+        request: ScanRequest,
+        journal: Arc<dyn ScanJournal>,
+        scope: Option<Arc<PreviewRoot>>,
+    ) -> std::io::Result<ScanHandle> {
+        let preview = scope.is_some();
         // An explicitly pinned policy wins; otherwise the engine's count (the
         // recommended performance-core count for a default engine) applies.
         let workers = if request.policy.threads > 0 {
@@ -349,7 +367,13 @@ impl ScanEngine {
         let config = tree_config_for(&request.policy);
 
         let root_key = NodeKey::from_path(&request.root);
-        let (root_dev, root_ino) = root_identity(&request.root);
+        let (root_dev, root_ino) = match &scope {
+            // The Windows portable listing has no device field. The guarded
+            // reader checks the actual serial on each opened directory.
+            Some(root) if cfg!(unix) => root.identity(),
+            Some(_) => (0, 0),
+            None => root_identity(&request.root),
+        };
 
         let root_text = request
             .root
@@ -480,6 +504,7 @@ impl ScanEngine {
         // receiver is shared by clone; each worker blocks on it independently.
         let want_physical = request.policy.want_physical_size;
         for _ in 0..workers {
+            let scope = scope.clone();
             let dispatch_rx = dispatch_rx.clone();
             let result_tx = result_tx.clone();
             let cancel = Arc::clone(&cancel);
@@ -494,7 +519,14 @@ impl ScanEngine {
                             break;
                         }
                         let busy_start = Instant::now();
-                        let result = read_job(job, want_physical, &cancel, &mut buffer, &result_tx);
+                        let result = read_job(
+                            job,
+                            want_physical,
+                            &cancel,
+                            &mut buffer,
+                            &result_tx,
+                            scope.as_deref(),
+                        );
                         let busy = busy_start.elapsed().as_nanos() as u64;
                         WORKER_BUSY_NS.fetch_add(busy, AtomicOrdering::Relaxed);
                         if result_tx.send(result).is_err() {
@@ -521,6 +553,7 @@ impl ScanEngine {
             .spawn(move || {
                 promote_thread_qos();
                 run_coordinator(CoordinatorInputs {
+                    preview,
                     #[cfg(test)]
                     await_skip,
                     scan_id: request.id,
@@ -547,7 +580,12 @@ impl ScanEngine {
                     dispatch_tx,
                     result_rx,
                     event_tx,
-                    permission_rx,
+                    // A preview cannot accept a grant or initiate a refresh.
+                    permission_rx: if preview {
+                        crossbeam_channel::never()
+                    } else {
+                        permission_rx
+                    },
                     stop: stop_co,
                     finished: finished_co,
                     completion: completion_co,
@@ -571,6 +609,7 @@ impl ScanEngine {
 }
 
 struct CoordinatorInputs {
+    preview: bool,
     #[cfg(test)]
     await_skip: bool,
     scan_id: ScanId,
@@ -715,6 +754,7 @@ struct AwaitingDir {
 
 fn run_coordinator(inputs: CoordinatorInputs) {
     let CoordinatorInputs {
+        preview,
         #[cfg(test)]
         await_skip,
         scan_id,
@@ -764,7 +804,11 @@ fn run_coordinator(inputs: CoordinatorInputs) {
     // the real root, so a focus given through a symlink alias would never
     // match; canonicalize it once for priority comparisons. `initial_focus`
     // keeps the user's spelling for the focus-relation check.
-    let initial_focus_real = std::fs::canonicalize(&focus_path).ok();
+    let initial_focus_real = if preview {
+        None
+    } else {
+        std::fs::canonicalize(&focus_path).ok()
+    };
     let priority_focus = initial_focus_real
         .clone()
         .unwrap_or_else(|| focus_path.clone());
@@ -903,7 +947,7 @@ fn run_coordinator(inputs: CoordinatorInputs) {
             depth: 0,
             seq: root_seq,
             kind: JobKind::Tracked,
-            writable: DirReader::probe_writable(&root_path),
+            writable: !preview && DirReader::probe_writable(&root_path),
         },
         category: category(&root_path, &focus_path),
         focus: focus_path,
@@ -956,7 +1000,8 @@ fn run_coordinator(inputs: CoordinatorInputs) {
     // settled at zero during the walk; a grant now starts a small refresh walk,
     // driven through the same worker pool (which is why `dispatch_tx` is kept),
     // and the patched totals arrive as DirectorySized + RefreshFinished.
-    while outcome == ScanOutcome::Completed && !state.stop.load(AtomicOrdering::SeqCst) {
+    while !preview && outcome == ScanOutcome::Completed && !state.stop.load(AtomicOrdering::SeqCst)
+    {
         match state.permission_rx.recv_timeout(PROGRESS_INTERVAL) {
             Ok(decision) => {
                 apply_permission_decision(&mut state, &tree, decision);
@@ -2490,6 +2535,7 @@ fn read_job(
     cancel: &AtomicBool,
     buffer: &mut BulkBuffer,
     tx: &mpsc::SyncSender<DirResult>,
+    scope: Option<&PreviewRoot>,
 ) -> DirResult {
     match &mut job {
         DirJob::Tracked {
@@ -2502,28 +2548,28 @@ fn read_job(
             // the finished tree is exact with every parent equal to the sum of
             // its children. A tied worker is hidden by the rest of the pool.
             let index = *index;
-            let writable = *writable;
+            let writable = scope.is_none() && *writable;
             let mut preopened = preopened.take();
             let path = std::mem::take(path);
-            let outcome = read_chunked(
-                preopened.take(),
-                &path,
-                want_physical,
-                buffer,
-                8192,
-                |entries| {
-                    !cancel.load(AtomicOrdering::Acquire)
-                        && tx
-                            .send(DirResult::Tracked {
-                                index,
-                                writable,
-                                entries: Ok(entries),
-                                child_fds: ChildFdMap::default(),
-                                more: true,
-                            })
-                            .is_ok()
+            let emit = |entries| {
+                !cancel.load(AtomicOrdering::Acquire)
+                    && tx
+                        .send(DirResult::Tracked {
+                            index,
+                            writable,
+                            entries: Ok(entries),
+                            child_fds: ChildFdMap::default(),
+                            more: true,
+                        })
+                        .is_ok()
+            };
+            let outcome = match scope {
+                Some(root) => ReadOutcome {
+                    entries: root.read(&path, buffer, emit),
+                    child_fds: ChildFdMap::default(),
                 },
-            );
+                None => read_chunked(preopened.take(), &path, want_physical, buffer, 8192, emit),
+            };
             #[cfg(test)]
             let outcome = {
                 let mut result = outcome;
@@ -2553,6 +2599,7 @@ fn read_job(
                 want_physical,
                 cancel,
                 buffer,
+                scope,
                 |id, size| {
                     let _ = tx.send(DirResult::Link { parent, id, size });
                     false
@@ -2585,6 +2632,7 @@ fn size_only_walk(
         want_physical,
         cancel,
         buffer,
+        None,
         |id, _| seen_links.insert(id),
     );
     (totals.bytes, totals.files.try_into().unwrap())
@@ -2607,6 +2655,7 @@ fn walk_untracked(
     want_physical: bool,
     cancel: &AtomicBool,
     buffer: &mut BulkBuffer,
+    scope: Option<&PreviewRoot>,
     mut charge: impl FnMut(FileId, ByteSize) -> bool,
 ) -> WalkTotals {
     let mut totals = WalkTotals::default();
@@ -2655,7 +2704,10 @@ fn walk_untracked(
         };
         // A failed tail does not undo already emitted pages or their link
         // claims. Keep the observed totals, but never certify the prefix.
-        let tail = read_chunked_untracked(&dir, want_physical, buffer, 8192, &mut fold);
+        let tail = match scope {
+            Some(root) => root.read(&dir, buffer, &mut fold),
+            None => read_chunked_untracked(&dir, want_physical, buffer, 8192, &mut fold),
+        };
         #[cfg(test)]
         let tail = {
             let mut tail = tail;
@@ -3910,6 +3962,7 @@ mod tests {
             true,
             &AtomicBool::new(false),
             &mut BulkBuffer::new(),
+            None,
             |_, _| true,
         );
         assert_eq!(totals.denied, 1);

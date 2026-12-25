@@ -1,3 +1,43 @@
+# Sift #310 · 快速查看与指定目录只读扫描
+
+分支 `fancy2110/scan-correctness-fix` 在 P0 #309 的 `d8da458` 上追加 P1。保留两次 P0 提交。本次仅本地交付，未改版本、依赖、锁文件或发布流程。下面的 #309 及更早记录是各阶段当时的状态。
+
+## 用户流程与范围
+
+- [首页](src/views/HomeView.svelte)保留[整卷扫描开关](src/lib/components/ScanSwitch.svelte)，增加快速查看与选择文件夹。正式扫描、分析、切换和清理进行中禁用两个预览入口。通过[已有单选对话框](src/lib/dialog.ts)添加目录，直接入口取消选择会返回首页。下载、桌面、用户缓存由系统已知目录 API 解析，全部默认不勾选。不会递归搜索 home 或自动补扫其他位置。
+- [QuickView.svelte](src/lib/components/QuickView.svelte) 使用原生模态框，明确说明范围和只读限制。勾选后按顺序逐根实测，同一路径只列一次，嵌套目录各自展示，不做共同父目录、跨根加总或整卷估算。每根展示状态，完整行另有时间、大小、文件数及本地目录规则命中数。未扫、拒绝、需权限、失败、部分及停止均以 — 表示未知。只有完整测量能显示 0 B。没有清理、批准或加入复核入口。
+- 可以停止当前读取和余下任务、重新选择、Esc 返回。进入正式扫描会清空预览并走原有切换与清空选择确认。多个卷按已知挂载点最长组件前缀分别提供整卷入口，按钮显示实际扫描的挂载点。无法匹配时不代选其他卷。界面只保留这次对话框的数据，未提供后台补全、历史学习、增量回放或远端 AI。
+
+## 隔离和硬门禁
+
+| 落点 | 约束和验证 |
+|---|---|
+| [quick_view.rs](src-tauri/src/quick_view.rs)、[lib.rs](src-tauri/src/lib.rs) | 单独注册 quick_locations、begin_quick_view、measure_folder、close_quick_view。原生端分配 2⁵² 以上的独立代号，每次请求绑定递增序号和根，旧关闭命令不能取消新代。测量器只持有控制句柄和本地树，不持有正式 Store 或 AppHandle。结果以 purpose=preview 单次返回，不发正式批次，不安装正式树、订阅、链接账本、权限卡或历史记录。 |
+| [engine.rs](crates/sift-scan/src/engine.rs)、[dir.rs](crates/sift-platform/src/dir.rs)、[scoped.rs](crates/sift-platform/src/dir/scoped.rs) | 复用 thorough 策略和 P0 计数，使用 NullJournal，禁用真实路径焦点查找、授权决策和结束后刷新。普通与超深目录均走同一限定读取器。拒绝相对路径、上跳和别名，Unix 固定根描述符并逐级 openat 禁止跟随链接、核对设备号，macOS 根另用 O_NOFOLLOW_ANY。Windows 按目录句柄检查重解析点和卷序列号。结束复核根身份，任何缺口不发布完整数字。 |
+| [rules.rs](crates/sift-analyze/src/rules.rs)、quick_view::classify | 只记录树内完整且非根、非受保护位置、非包内的目录名称命中数。通过注入的目录分类器检查传入路径。废纸篓规则不调用 home、数据目录或挂载卷探测。路径没有交给正式 Analyzer、环境盘点、文件或重复检测、命令、模型及网络。没有候选路径、判定或可回收量。 |
+| [scanner.rs](src-tauri/src/scanner.rs)、[analyze.rs](src-tauri/src/analyze.rs) | cleanup_ready 同时检查正式代区间和无活动预览。clean_paths 在原有 gate 内通过 ReviewedBatch::admitted 再核对用途、代与正式根，validate 也独立拒绝预览。未带 purpose 的旧协议仍需满足正式代条件。mark_path 和正式分析入口在预览中拒绝。P0 的完整性、订阅版本、对象身份及删除方式校验保留。 |
+| [schedule.rs](src-tauri/src/schedule.rs)、现有 tray 和 monitor | 计划在已有扫描或预览时延后，启动自己的系统卷扫描，按正式根和代复查。独立授权规则仍走其原有执行器。托盘仍只读正式 last_root，显式启动正式扫描会取消预览。monitor 继续只读正式 Store 的 CleanupSource，未收到预览数据。没有替换或暂停正式 watcher。 |
+| [store.svelte.ts](src/lib/store.svelte.ts)、[review.ts](src/lib/review.ts)、[ipc.ts](src/lib/ipc.ts)、[mock](src/lib/mock/backend.ts)、[八语](src/lib/locales/) | canClean、eligible、review、clean 和 IPC 分层拒绝预览。预览不复用正式进度、容量、选中项、分析或缓存。检查本地代、原生代、序号、用途和根。离开时释放控制句柄，迟到响应直接丢弃。 |
+
+## 本地验证
+
+测试使用 macOS 合成目录和 Chrome 合成 Tauri IPC。日志与截图仅保留在本工作树 [target/310/](target/310/)。浏览器沿用工作树隔离的 Playwright Core，运行时设置 `export NODE_PATH="$PWD/target/pw/node_modules"`。
+
+| 命令 | 结果 |
+|---|---|
+| `cargo check -p sift --locked`、`cargo test --workspace --locked` | [编译检查](target/310/cargo-check.log)通过，[502 通过、0 失败、12 默认忽略](target/310/workspace-final.log)。新增 7 项，另扩展正式准入与批次测试。覆盖真实引擎取消、换代、链接和替换根、深层 chmod 000 拒绝后恢复、规则输入、正式树和索引保留、权限计数、环境时间、verdict、cleanable、history、计划、托盘和监控源。 |
+| `cargo test -p sift-store --locked --test scan_integrity` | [P0 三项均通过](target/310/scan-integrity.log)，含深层计数和拒绝、局部缩小及失去根记录。 |
+| `cargo test -p sift --lib --locked <测试名> -- --ignored --nocapture` | [另跑五项通过](target/310/ignored-status)。[大夹具](target/310/stop_then_rescan_large_fixture.log)首轮 79,560 文件取消，重扫 120,080 文件、12,009 目录。另有[百万索引](target/310/scan_children_latency_probe.log)、[监听审计](target/310/audit_cold_unchanged_then_same_size_replace.log)、[冷启动](target/310/cold_browse_cost.log)。[deep_change_latency](target/310/deep_change_latency.log) 合并标准输出和错误流实时传给 `node scripts/live-headless.cjs`，[四视图各 24 次 P95 均为 172 ms](target/310/live-headless.log)。 |
+| `pnpm check`、`pnpm build` | [0 错误、0 警告，8 语各 626 键](target/310/check.log)。[构建成功](target/310/build.log)，Vite 仍提示主 JS 576.00 kB 超过 500 kB。 |
+| `node scripts/quick-view.cjs target/310/screens` | [新增夹具](scripts/quick-view.cjs)和[最终结果](target/310/quick-view-final.log)。验证默认不勾选、目录选择和取消、单根、跨卷、未知与真空目录、权限、部分、失败、旧序号、停止余下任务、重选、离开时迟到响应、恢复正式结果及外部正式扫描接管。首轮发现 Esc 焦点未恢复，已修复。8 语 × 浅深 × 980×640 和 1280×832 共 32 组，检查长路径、无溢出、无原始键和无清理调用。共 69 张[截图](target/310/screens/)，示例为[首页](target/310/screens/zh-980-light-home.png)、[选择](target/310/screens/en-980-dark-selection.png)、[结果](target/310/screens/zh-1280-light-results.png)及[异常](target/310/screens/edge-cases.png)。 |
+| `node scripts/<脚本名>.cjs` | [退出码](target/310/final-status)均为 0。[scan-regression](target/310/scan-regression.log)增加模拟绕过 UI 的拒绝测试。[scan-switch](target/310/scan-switch.log)、[scan-feedback](target/310/scan-feedback.log)、[scan-restore](target/310/scan-restore.log)、[cleanup-review](target/310/cleanup-review.log)、[smart-scan-status](target/310/smart-scan-status.log)、[scan-perf](target/310/scan-perf.log)通过。七个性能场景无长任务，帧间隔 P95 均为 17 ms。 |
+
+## 边界
+
+未在真实桌面 Tauri 窗口操作系统选择面板、TCC、读屏或真实清理。托盘和定时入口验证覆盖共享状态及门禁，未触发真实无人值守删除。未实测 Windows、Linux、网络盘、云占位文件、移动卷热插拔或特殊挂载。Windows 预览保守拒绝 UNC 和设备路径，Linux 描述符读取依赖 /proc。预览按测量时点显示，期间并发编辑不保证原子快照。深度和树预算外的文件仍参与测量，规则只计入已建树的目录。没有进行整卷速度对照，未宣称提速比例。
+
+---
+
 # Sift #309 · 扫描计数、覆盖状态与局部重扫
 
 工作树 `fancy2110/scan-correctness-fix`，基线 main `f0cafeaf`。本地修复 #304、#306 的两项清理前提。没有加入快速扫描入口，没有改动版本、依赖、发布流程或清理回执。

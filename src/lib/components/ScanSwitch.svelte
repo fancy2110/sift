@@ -12,7 +12,7 @@
   const percent = $derived(completed ? 100 : Math.min(99, Math.max(0, Math.round(store.progress.percent))));
   const volume = $derived(store.scanVolume);
   const label = $derived(stopping ? t('home.scan.cancelling') : running ? t('home.stopScan')
-    : !store.scopePath && !volume ? t('env.refresh') : store.scanPhase === 'idle' ? t('home.ctaScan') : t('home.scan.rescan'));
+    : !store.scopePath && !volume ? t('env.refresh') : store.scanPhase === 'idle' && volume ? t('quick.full') : t('home.scan.rescan'));
 
   let now = $state(0);
   $effect(() => {

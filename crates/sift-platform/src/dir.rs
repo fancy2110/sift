@@ -11,6 +11,9 @@
 //! engine is identical above this seam. The fast path is verified against the
 //! portable path by tests that run on a real directory tree.
 
+mod scoped;
+pub use scoped::PreviewRoot;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io;

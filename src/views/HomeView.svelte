@@ -5,6 +5,9 @@
   import { t } from '../lib/i18n.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import ScanSwitch from '../lib/components/ScanSwitch.svelte';
+  import QuickView from '../lib/components/QuickView.svelte';
+
+  const busy = $derived(store.scanning || store.switching || store.cleaning || store.analysisPhase === 'analyzing');
 
   let SettingsDialog = $state<Component | null>(null);
   $effect(() => {
@@ -28,7 +31,7 @@
 
   onMount(() => {
     void store.refreshVolumes();
-    const timer = setInterval(() => void store.refreshVolumes(), 60_000);
+    const timer = setInterval(() => { if (!store.quickView) void store.refreshVolumes(); }, 60_000);
     return () => clearInterval(timer);
   });
 </script>
@@ -49,7 +52,7 @@
   <div class="hub-stats" id="scan-state">
     <span class="hub-eyebrow" role="status" class:sr-only={suggestions}
       class:problem={store.scanPhase === 'failed' || store.scanStatus === 'error'}>
-      {store.scanPhase === 'idle' ? t('disk.start') : store.awaitingVerification ? t('batch.unknown') : status}
+      {store.scanPhase === 'idle' ? t('disk.start') + ' · ' + t('quick.full') : store.awaitingVerification ? t('batch.unknown') : status}
     </span>
     {#if suggestions}
       <button class="btn btn-primary suggestions" onclick={() => store.goSub('smart')}>
@@ -68,6 +71,16 @@
     {/if}
     {#if store.scanError}<span class="problem" title={store.scanError}>{store.scanError}</span>{/if}
   </div>
+
+  <div class="quick-actions">
+    <button class="btn btn-ghost quick-open" disabled={busy} onclick={() => store.quickView = 'locations'}>
+      <Icon name="bolt" />{t('quick.title')}
+    </button>
+    <button class="btn btn-ghost quick-pick" disabled={busy} onclick={() => store.quickView = 'picker'}>
+      <Icon name="folder" />{t('quick.pick')}
+    </button>
+  </div>
+  {#if store.quickView}<QuickView picker={store.quickView === 'picker'} />{/if}
 
   <div class="hub-cards">
     <button class="hub-card" onclick={() => store.goFolders()}>
@@ -140,6 +153,9 @@
     color: var(--color-muted);
     font-variant-numeric: tabular-nums;
   }
+  .quick-actions { display: flex; gap: 10px; margin-bottom: 15px; }
+  .quick-actions :global(svg) { color: var(--color-pri); }
+  .quick-actions button:disabled { opacity: .5; }
   .suggestions { height: 36px; padding: 0 18px; border-radius: 12px; }
   .problem { color: var(--color-danger); }
   .warning { color: var(--color-warn); }

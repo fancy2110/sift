@@ -218,6 +218,9 @@ pub(crate) fn analyze_current_with(
     manager: &ScanManager,
 ) -> Result<AnalysisSummaryDto, String> {
     let epoch = manager.epoch();
+    if manager.quick.active() || !crate::quick_view::ScanPurpose::Formal.formal(epoch) {
+        return Err("err.noScanYet".into());
+    }
     let tree = manager
         .last_tree()
         .ok_or_else(|| "err.noScanYet".to_string())?;
@@ -518,6 +521,8 @@ pub struct ReviewedItem {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewedBatch {
+    #[serde(default)]
+    purpose: crate::quick_view::ScanPurpose,
     revision: u64,
     epoch: u64,
     root: PathBuf,
@@ -533,13 +538,20 @@ pub struct CleanupReceipt {
 }
 
 impl ReviewedBatch {
+    fn admitted(&self, manager: &ScanManager) -> bool {
+        self.purpose.formal(self.epoch)
+            && manager.cleanup_ready(self.epoch)
+            && manager.last_root().as_ref() == Some(&self.root)
+    }
+
     fn validate(
         &self,
         report: &HashMap<PathBuf, ReportItem>,
         setting: &str,
         protected: &[String],
     ) -> Result<Vec<String>, String> {
-        if self.items.is_empty()
+        if !self.purpose.formal(self.epoch)
+            || self.items.is_empty()
             || setting != self.setting
             || (self.permanent && setting != "delete")
         {
@@ -609,8 +621,7 @@ pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<Cleanup
         let cancel = sift_platform::trash::TrashCancel::new();
         let (report, paths) = {
             let _gate = manager.start_gate.lock().unwrap();
-            if !manager.cleanup_ready(batch.epoch)
-                || manager.last_root().as_ref() != Some(&batch.root)
+            if !batch.admitted(&manager)
                 || watch.stale.load(Ordering::Acquire)
                 || watch.revision.load(Ordering::Acquire) != batch.revision
                 || !cleanup_scope_verified(&store.folders(), &batch.root)
@@ -1082,6 +1093,9 @@ pub fn mark_path(
 ) -> Result<FindingDto, String> {
     use sift_core::deletable::classify_with_permissions;
 
+    if manager.quick.active() {
+        return Err("err.deleteNotConfirmed".into());
+    }
     let as_path = PathBuf::from(&path);
     let verdict = classify_with_permissions(&as_path);
     if !verdict.is_yes() {
@@ -2542,6 +2556,7 @@ mod tests {
             safety: Safety::Review,
         };
         let mut batch = ReviewedBatch {
+            purpose: crate::quick_view::ScanPurpose::Formal,
             revision: 0,
             epoch: 7,
             root: std::env::temp_dir(),
@@ -2557,6 +2572,10 @@ mod tests {
         };
         let report = HashMap::from([(path.clone(), item)]);
         assert!(batch.validate(&report, "trash", &[]).is_ok());
+        batch.purpose = crate::quick_view::ScanPurpose::Preview;
+        assert!(!batch.admitted(&ScanManager::new()));
+        assert!(batch.validate(&report, "trash", &[]).is_err());
+        batch.purpose = crate::quick_view::ScanPurpose::Formal;
         assert!(batch.validate(&report, "delete", &[]).is_err());
         batch.permanent = true;
         assert!(batch.validate(&report, "trash", &[]).is_err());

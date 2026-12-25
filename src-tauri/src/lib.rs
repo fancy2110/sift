@@ -12,6 +12,7 @@ mod explorer;
 mod pages;
 mod fetch_queue;
 mod preview;
+mod quick_view;
 mod size_tree;
 mod analyze;
 mod cleanup;
@@ -111,6 +112,10 @@ pub fn run() {
             // volumes and scanning
             list_volumes,
             home_dir,
+            quick_view::quick_locations,
+            quick_view::begin_quick_view,
+            quick_view::close_quick_view,
+            quick_view::measure_folder,
             start_scan,
             cancel_scan,
             pause_scan,
