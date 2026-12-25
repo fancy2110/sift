@@ -301,9 +301,9 @@ impl ScanWrite<'_> {
             }
             self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files,signature)
              VALUES(?1,?2,?3,?3,?4,?5,?6) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,direct_files=excluded.direct_files,signature=excluded.signature")?
-             .execute(params![path,size,exact,self.now,page.direct,page.signature as i64])?;
+             .execute(params![path,size,exact,self.now,page.direct,exact.then_some(page.signature as i64)])?;
         } else {
-            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms")?.execute(params![path,size,exact,self.now])?;
+            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,signature=NULL")?.execute(params![path,size,exact,self.now])?;
         }
         self.metrics.writes += 1;
         self.metrics.write_ns += start.elapsed().as_nanos() as u64;
@@ -329,6 +329,18 @@ impl ScanWrite<'_> {
         self.failed = false;
         Ok(())
     }
+    /// Commit a completed engine scan against its requested root. An unreadable
+    /// root may produce no listing, so do not depend on a key-to-path mapping
+    /// from listing events to revoke the previous measurement.
+    pub fn finish_for_root(mut self, root: &str) -> Result<ScanMetrics> {
+        match self.root.as_deref() {
+            None => self.reject(root)?,
+            Some(observed) if observed != root => return Err(rusqlite::Error::InvalidQuery),
+            Some(_) => {}
+        }
+        self.finish()
+    }
+
     pub fn finish(mut self) -> Result<ScanMetrics> {
         if self.failed || !self.pending.is_empty() {
             return Err(rusqlite::Error::InvalidQuery);
@@ -527,6 +539,82 @@ mod tests {
     }
     #[test]
     #[cfg(unix)]
+    fn partial_scan_cannot_regain_proof_from_a_child_live_update() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        let mut root = listing("/");
+        root.dir_count = 1;
+        root.signature = 123;
+        root.entries.push(sift_core::DirectoryEntry::new(
+            NodeKey::from_path(Path::new("/a")),
+            "a",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        let scan = |exact| {
+            let mut w = index.begin_scan().unwrap().unwrap();
+            w.listed(&root).unwrap();
+            w.listed(&listing("/a")).unwrap();
+            w.sized("/a", 4096, true).unwrap();
+            w.sized("/", 4096, exact).unwrap();
+            w.finish().unwrap();
+        };
+        scan(true);
+        assert_eq!(index.signature("/"), Some((123, 0)));
+        scan(false);
+        assert_eq!(index.signature("/"), None);
+        let sql = Connection::open(&db).unwrap();
+        let signature_cleared = || {
+            sql.query_row(
+                "SELECT signature IS NULL FROM sizes WHERE path='/'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(signature_cleared());
+        let child_event = || {
+            index
+                .reconcile_live(index.live_revision(), vec![("/a".into(), vec![])], &[])
+                .unwrap();
+            assert!(index.size("/a").verified);
+            let after = index.size("/");
+            assert_eq!(after.size, Some(0));
+            assert!(!after.exact && !after.verified);
+            assert_eq!(after.quality, sift_core::SizeQuality::Partial);
+        };
+        assert!(!index.size("/").exact);
+        child_event();
+        assert_eq!(index.signature("/"), None);
+
+        // A pre-fix database can contain a stale signature even if the
+        // corresponding measurement was never verified.
+        for exact in [false, true] {
+            sql.execute(
+                "UPDATE sizes SET exact=?1,verified=0,signature=123 WHERE path='/'",
+                [exact],
+            )
+            .unwrap();
+            assert_eq!(index.signature("/"), None);
+            child_event();
+            assert!(signature_cleared());
+        }
+        scan(true);
+        assert!(index.size("/").verified);
+        // A measurement without a fresh listing cannot borrow its old signature.
+        let mut w = index.begin_scan().unwrap().unwrap();
+        w.sized("/", 0, false).unwrap();
+        w.finish_for_root("/").unwrap();
+        assert!(signature_cleared());
+        child_event();
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn scoped_proof_is_atomic_persistent_and_not_revived_by_a_leaf_event() {
         let t = tempfile::tempdir().unwrap();
         let db = t.path().join("db");
@@ -577,7 +665,11 @@ mod tests {
         }
         let mut w = i.begin_scan().unwrap().unwrap();
         w.reject("/a/b").unwrap();
-        w.finish().unwrap();
+        assert!(w.finish_for_root("/a").is_err());
+        assert!(open(&db).size("/a/b").verified);
+        let mut w = i.begin_scan().unwrap().unwrap();
+        w.reject("/a/b").unwrap();
+        w.finish_for_root("/a/b").unwrap();
         assert_eq!(i.size("/a/b").quality, sift_core::SizeQuality::Rejected);
         assert!(!i.size("/").exact);
     }

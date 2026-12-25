@@ -422,6 +422,7 @@ fn watch_job(
             let mut semantic = false;
             let mut unknown = false;
             let mut renew = Vec::new();
+            let mut unverified = Vec::new();
             let mut bytes = 0usize;
             let slice = Instant::now();
             // A single transaction keeps siblings and ancestor sums coherent.
@@ -560,6 +561,9 @@ fn watch_job(
                                 semantic |= previous != sorted;
                             }
                         }
+                        if epoch != 0 && dir != root && !current.verified {
+                            unverified.push(path.clone());
+                        }
                         signatures.insert(path.clone(), signature);
                         updates.push((path, rows));
                     }
@@ -674,6 +678,25 @@ fn watch_job(
                     pending.extend(updates.into_iter().map(|(p, _)| PathBuf::from(p)));
                     pending.extend(rejected.into_iter().map(PathBuf::from));
                     continue;
+                }
+            }
+            // Imports and permission recovery can span multiple batches. A
+            // newly verified child cannot certify its partial parent. Schedule
+            // an actual parent read, keeping the usual live work limits.
+            if !unverified.is_empty() {
+                let parents = folders
+                    .sizes_batch(&unverified)
+                    .into_iter()
+                    .filter(|row| row.exact && row.verified)
+                    .filter_map(|row| Path::new(&row.path).parent().map(Path::to_path_buf))
+                    .filter(|p| p.starts_with(&root))
+                    .collect::<HashSet<_>>();
+                for parent in parents {
+                    if folders.size(&parent.to_string_lossy()).quality
+                        == sift_core::SizeQuality::Partial
+                    {
+                        pending.insert(parent);
+                    }
                 }
             }
             if pending.is_empty() && audit.is_empty() && !again && watched.is_some() {
@@ -937,7 +960,9 @@ mod tests {
             fs::write(deep.join("f"), [1; 8192]).unwrap();
             let start = Instant::now();
             fs::rename(tmp.join("outside"), root.join("in")).unwrap();
-            wait(&|| size(&root) == Some(20480));
+            // The byte total can settle before all parent listings have
+            // been re-read and certified after a multi-batch import.
+            wait(&|| size(&root) == Some(20480) && idx.size(root.to_str().unwrap()).verified);
             let mut check = root.join("in");
             let mut levels = Vec::new();
             for _ in 0..28 {

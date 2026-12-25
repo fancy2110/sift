@@ -83,7 +83,7 @@ fn scan(idx: &FolderIndex, root: &Path) -> Progress {
     };
     h.control().shutdown();
     assert!(paths.is_empty());
-    writer.finish().unwrap();
+    writer.finish_for_root(root.to_str().unwrap()).unwrap();
     assert_eq!(progress.files, expected.files);
     assert_eq!(progress.dirs, expected.dirs);
     assert_eq!(progress.bytes, expected.bytes);
@@ -108,6 +108,71 @@ fn scan(idx: &FolderIndex, root: &Path) -> Progress {
         }
     }
     progress
+}
+
+#[test]
+fn failed_scan_root_without_a_listing_revokes_cached_sizes() {
+    use sift_core::{DirCloseStatus, NodeKey};
+
+    let t = tempfile::tempdir().unwrap();
+    let state = StorePaths::at(t.path().join("state"));
+    let (store, _) = Store::open(state.clone());
+    let idx = store.folders();
+    let outer = t.path().join("tree");
+    let leaf = outer.join("mid/leaf");
+    let path = leaf.to_str().unwrap();
+    for replaced in [false, true] {
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("blob"), b"x").unwrap();
+        scan(&idx, &outer);
+        assert!(idx.size(path).verified);
+        fs::remove_dir_all(&leaf).unwrap();
+        if replaced {
+            fs::write(&leaf, b"no longer a directory").unwrap();
+        }
+        let writer = idx.begin_scan().unwrap().unwrap();
+        let handle = ScanEngine::new()
+            .scan(ScanRequest::new(ScanId(9), &leaf))
+            .unwrap();
+        let mut denied = false;
+        let mut partial = false;
+        loop {
+            match handle.events.recv().unwrap() {
+                ScanEvent::DirectoryListed { .. } => panic!("failed root was listed"),
+                ScanEvent::DirectoryClosed { key, status, .. } => {
+                    assert_eq!(key, NodeKey::from_path(&leaf));
+                    denied = status == DirCloseStatus::Denied;
+                }
+                ScanEvent::DirectorySized {
+                    partial: p,
+                    pending: false,
+                    ..
+                } => partial = p,
+                ScanEvent::Finished {
+                    progress, outcome, ..
+                } => {
+                    assert_eq!(outcome, ScanOutcome::Completed);
+                    assert_eq!((progress.denied, progress.awaiting), (1, 0));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.control().shutdown();
+        assert!(denied && partial);
+        // Simulate a consumer with no path mapping until DirectoryListed.
+        writer.finish_for_root(path).unwrap();
+        let (reopened, _) = Store::open(state.clone());
+        for index in [&idx, &reopened.folders()] {
+            assert_eq!(index.size(path).size, None);
+            assert_eq!(index.size(path).quality, SizeQuality::Rejected);
+            for parent in [leaf.parent().unwrap(), &outer] {
+                let view = index.size(parent.to_str().unwrap());
+                assert!(!view.exact && !view.verified);
+                assert_eq!(view.size, Some(0));
+            }
+        }
+    }
 }
 
 #[test]

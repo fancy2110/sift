@@ -2,7 +2,17 @@
 
 工作树 `fancy2110/scan-correctness-fix`，基线 main `f0cafeaf`。本地修复 #304、#306 的两项清理前提。没有加入快速扫描入口，没有改动版本、依赖、发布流程或清理回执。
 
-## 复现与结果
+## 独立验收后的加固
+
+在 `f9e4237` 上追加修复。以下复现和日志位于本工作树的 `target/harden309/`，不随 Git 提交。
+
+- **父级证明**。将独立脚本 `target/verify309/proof_revival_tmp.rs` 临时放入 Store 集成测试目录，执行 `cargo test -p sift-store --locked --test proof_revival_tmp -- --nocapture`。仅更新 `/a` 时，[原先](target/harden309/proof-before.log)根的 exact、verified 从双假变为双真。[复测](target/harden309/proof-after.log)仅把前置签名断言改为应为空，更新后根可显示 0 B，仍为双假、Partial。正式回归还注入了旧库残留签名和 exact 为真但未验证的行。
+- **写入和读取**。[scan_write.rs](crates/sift-store/src/scan_write.rs) 和 [folder_db.rs](crates/sift-store/src/folder_db.rs) 在部分测量、分页暂存及重算降级时清空签名。查询忽略旧库未验证或非精确行的签名。仅有子项变化时，`write_live` 必须有原本精确且已验证的父级基线，旧签名或已有列表都不能替代。直接重读父目录也须子目录均已验证且精确才能确认，内存索引采用相同子项条件。
+- **跨批监听**。收紧条件后，[原先的 27 层移入测试](target/harden309/watcher.log)暴露了对旧列表复用的依赖。[watcher.rs](src-tauri/src/watcher.rs) 在子目录新获证明时将仍为 Partial 的父目录放回正常读取队列，沿用原有时间和字节限制。测试等待根证明和大小同时收敛，再核验每层。单跑[约 294 ms](target/harden309/watcher-after.log)，仍在原 2 秒上限内。
+- **根读取失败**。现有 [scanner.rs](src-tauri/src/scanner.rs) 已预存根键路径，正常拒绝事件可调用 `reject`。在集成测试模拟仅从列表取路径的消费者，移除目录时空事务[仍留下 4,096 B](target/harden309/root-before.log)。现在完成扫描时调用 `finish_for_root`，无根记录就按请求根写入拒绝，并在同一事务撤销外层证明。根路径不符则回滚。真实引擎分别测试根被删除、根被普通文件替换，均无列表、denied=1、awaiting=0。当前索引和重开后均显示根 Rejected、无大小，两级祖先 0 B、双假。取消和失败的扫描仍不提交。
+- **验证**。[工作区 Rust 测试](target/harden309/workspace-final.log) 495 通过、0 失败、12 默认忽略。`cargo check -p sift --locked` 通过。按下表命令单跑五项 ignored 全部通过，首轮在 95,290 文件取消，重扫 120,080 文件、12,009 目录。百万目录读取 10 个子项约 17 μs，实时四视图各 24 次 P95 为 178 ms。`pnpm check`、`pnpm build`、scan-regression、cleanup-review、scan-feedback 和 scan-restore 通过，Vite 仍提示主分块超过 500 kB。沿用下文实机验证边界。
+
+## 首次修复的复现与结果
 
 在本机 macOS 的合成临时目录上，先在基线跑同进程、同一 SQLite 索引的六轮扫描，再用相同夹具复跑。每个普通小文件写入 1 B，以下体积按 `symlink_metadata` 的分配块数 × 512 计算。目录数含根和尝试读取但被拒绝的目录。
 

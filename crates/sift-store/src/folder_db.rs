@@ -656,7 +656,7 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
             Msg::Signature(p, reply) => {
                 let _ = reply.send(
                     tx.query_row(
-                        "SELECT signature,direct_files FROM sizes WHERE path=?1",
+                        "SELECT signature,direct_files FROM sizes WHERE path=?1 AND exact AND verified",
                         [p],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
@@ -1019,7 +1019,9 @@ fn upsert_sizes(tx: &rusqlite::Transaction<'_>, rows: &[SizeRow]) -> rusqlite::R
         "INSERT INTO sizes(path, size, exact, verified, at_ms, direct_files) VALUES (?1,?2,?3,?4,?5,?6)\n\
          ON CONFLICT(path) DO UPDATE SET size=excluded.size, exact=excluded.exact,\n\
          verified=excluded.verified, at_ms=excluded.at_ms,\n\
-         direct_files=excluded.direct_files",
+         direct_files=excluded.direct_files,
+         signature=CASE WHEN sizes.exact AND sizes.verified AND excluded.exact AND excluded.verified
+                        THEN sizes.signature END",
     )?;
     for row in rows {
         stmt.execute(rusqlite::params![
@@ -1303,7 +1305,7 @@ fn recompute_in_transaction(conn: &rusqlite::Connection) -> rusqlite::Result<Vec
         let mut upsert = conn.prepare_cached(
             "INSERT INTO sizes(path, size, exact, verified, at_ms, direct_files)\n\
              VALUES (?1,?2,0,0,?3,0)\n\
-             ON CONFLICT(path) DO UPDATE SET size=excluded.size, exact=0, verified=0,\n\
+             ON CONFLICT(path) DO UPDATE SET size=excluded.size, exact=0, verified=0, signature=NULL,\n\
              at_ms=excluded.at_ms",
         )?;
         for (path, size) in &batch {
@@ -1406,9 +1408,6 @@ fn stage_page(
                 direct_files: bytes,
             }],
         )?;
-        if bytes == 0 {
-            tx.execute("UPDATE sizes SET signature=0 WHERE path=?1 AND NOT EXISTS(SELECT 1 FROM scan_page WHERE parent=?1)",[path])?;
-        }
         tx.execute("DELETE FROM scan_page WHERE parent=?1", [path])?;
     }
     tx.commit()
@@ -1499,9 +1498,9 @@ fn write_live(
             use rusqlite::OptionalExtension;
             let Some(n) = tx
                 .query_row(
-                    "SELECT direct_files, (exact AND verified) OR signature IS NOT NULL
-                       OR EXISTS(SELECT 1 FROM live WHERE path=?1 AND listing IS NOT NULL)
-                     FROM sizes WHERE path=?1",
+                    // A cached listing describes direct entries only. A child
+                    // update cannot restore proof lost by a partial scan.
+                    "SELECT direct_files, exact AND verified FROM sizes WHERE path=?1",
                     [&p],
                     |r| Ok((r.get::<_, u64>(0)?, r.get::<_, bool>(1)?)),
                 )
@@ -1518,18 +1517,19 @@ fn write_live(
             [&p],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let exact = baseline && unknown == 0;
         upsert_sizes(
             tx,
             &[SizeRow {
                 path: p.clone(),
                 size: sum.saturating_add(own),
-                exact: baseline && unknown == 0,
-                verified: baseline && unknown == 0,
+                exact,
+                verified: exact,
                 direct_files: own,
                 at_ms: now,
             }],
         )?;
-        if direct.contains_key(&p) {
+        if exact && direct.contains_key(&p) {
             tx.execute(
                 "UPDATE sizes SET signature=?2 WHERE path=?1",
                 rusqlite::params![p, signatures.get(&p).map(|v| *v as i64)],

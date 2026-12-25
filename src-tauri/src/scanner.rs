@@ -1305,7 +1305,9 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     let services = app.state::<AppServices>();
                     let committed = app.state::<crate::fetch_queue::FetchQueue>().advance(|| {
                         if let Some(w) = writer.take() {
-                            w.finish().map(|_| ()).map_err(|e| e.to_string())
+                            w.finish_for_root(&root_text)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
                         } else {
                             index.finish_memory_scan(&root)
                         }
