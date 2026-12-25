@@ -19,6 +19,7 @@ import {
   aiRoutine as apiAiRoutine,
   getAiConfig,
   saveAiProfile,
+  type AiProfileDraft,
   saveRoutineDraft as apiSaveRoutineDraft,
   selectAiProfile,
   deleteAiProfile,
@@ -81,7 +82,6 @@ import {
 import { findSurvivingAncestor, prunedSizeDeltas } from './tree-prune';
 import type {
   AiConfig,
-  AiProfile,
   AiRoutineDraft,
   Finding,
   HistoryEntry,
@@ -2264,13 +2264,7 @@ class AppStore {
    * so the sheet can stay open for correction.
    */
   async saveAiProfile(
-    draft: {
-      id: string | null;
-      name: string;
-      provider: string;
-      endpoint: string;
-      model: string;
-    },
+    draft: AiProfileDraft,
     token?: string,
   ): Promise<boolean> {
     try {

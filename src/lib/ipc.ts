@@ -4,6 +4,7 @@ import { isTauri } from './runtime';
 import type {
   SizeQuality,
   AiConfig,
+  AiWireApi,
   AiRoutineDraft,
   AnalysisSummary,
   MonitorStatus,
@@ -616,6 +617,9 @@ export interface AiProfileDraft {
   provider: string;
   endpoint: string;
   model: string;
+  wireApi: AiWireApi;
+  requiresOpenaiAuth: boolean;
+  headers: { name: string; value: string | null }[];
 }
 
 /**

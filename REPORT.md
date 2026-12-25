@@ -1,3 +1,34 @@
+# Sift #315 · 自定义请求头认证与 Responses API
+
+基线 `main f0cafeaf`，本地分支 `fancy2110/ai-auth-mode`。未改依赖、版本、发布流程、规则引擎或清理授权。
+
+## 配置、协议和隐私
+
+- `crates/sift-store/src/{settings,lib}.rs` 的 `ai.profiles[]` 保留 `endpoint`、`model`、`apiKeyEnv`。新增 `wireApi`（`chat`、`responses`、`anthropic`）与 `requiresOpenaiAuth`。旧单配置仍迁移到 default，老配置缺字段时保留 Key 认证和原来的 Claude 自动识别。自定义请求头对应 `requiresOpenaiAuth: false`，完全跳过环境变量、历史 Key 和 ARK Plan Key 重试。普通 Key 仍支持配置的环境变量（默认 `SIFT_AI_API_KEY`）优先。
+- `src-tauri/src/{lib,ai_provider,credentials,analyze,ai_explain,ai_routine}.rs` 统一解析候选裁决、助手、目录解释和例行任务草稿的认证与协议。只在启用且已同意时创建远程配置。保存不触发网络、不自动启用。限流退避和后续批次复核启用状态、同意和当前配置，已发出的请求无法撤回。保留既有批次、提示、脱敏、超时、重试预算、模型护栏及本地回退。
+- 请求头值只在写入 IPC 和后端私有凭据文件中传递，`headers: [{name, value}]` 中的 null 仅允许保留同一配置、地址和同名头。应用数据目录 `ai-token-ai-headers-<profile-id>` 保存 JSON（endpoint、fields），Unix 以 0600 创建并原子替换，Windows 沿用用户目录权限。文件未加密。切换认证并保存会移除上一方式的本机凭据，删除配置清理对应凭据。读取仅返回 `headerNames` 和 `hasToken` 等非敏感信息。
+- `crates/sift-analyze/src/remote.rs` 共用请求构造，校验 HTTP 名称、大小写重复、控制字符、换行及保留头，标记头值敏感。仅显式配置才会在自定义模式发送 Authorization。自定义认证要求 HTTPS 或本机回环地址。禁止自动重定向，避免转发未知敏感头。HTTP 错误仅报告状态，传输与解析错误使用固定摘要，不回传响应正文、完整 URL 或底层错误链。配置的 Debug 输出隐藏凭据，成功回复中检测到明显凭据回显时拒收。
+- Responses 在基础地址后补一次 `/responses`，保留查询参数。请求使用 `model`、`instructions`、`input` 和 `store: false`。三个结构化用途使用 [JSON 模式](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses)的 `text.format.type = json_object`。只接受非流式 `output[].content[]` 中类型为 `output_text` 的 `text` 字段，跳过 reasoning，拒绝未完成、拒答、缺失文本和不支持的工具输出，继续使用原有 JSON 解析与校验。
+- `src/lib/components/SettingsDialog.svelte`、`src/lib/{ipc,types,store.svelte,mock/backend}.ts`、`src/lib/locales/*.json` 提供协议、认证、增删及掩码编辑、单行粘贴检查、切换凭据提醒和授权后主动测试。测试只发短提示词，忽略模型内容。中英文 README 说明提供方字段和三行占位请求头的界面映射。没有新增 TOML 导入器。
+
+## 本地验证
+
+| 命令或夹具 | 结果 |
+| --- | --- |
+| `pnpm check` | 0 错误、0 警告，zh、zh-TW、en、ja、ko、hi、id、ru 各 618 键，键和占位符一致 |
+| `pnpm build` | 通过。Vite 主分块 563.30 kB，仍有超过 500 kB 提示 |
+| `node scripts/ai-settings.cjs` | 生产包 + 合成 IPC，8 语 × 980×640 和 1280×832 × 浅深色共 32 组通过。覆盖旧配置、添加、切换、保留及删除请求头、无明文回填、非法名称/重复/保留头/换行粘贴、关闭时不测试、启用后测试和横向溢出 |
+| 既有 JS 回归 | `node scripts/<名称>.cjs` 分别运行 window-interaction、smart-scan-status、scan-switch、scan-feedback、scan-restore、cleanup-review、scan-regression、scan-perf，八组通过 |
+| `cargo check -p sift --locked` | 通过。另加 `--no-default-features` 也通过，后者有 14 条未使用变量和代码警告 |
+| `cargo test --workspace --locked` | 498 通过、0 失败、12 默认忽略。新增 12 项，含环回 HTTP、响应解析、超时、限流与撤回同意、重定向、Key 和自定义认证、旧配置、权限和存储隔离 |
+| `git diff --check` | 通过 |
+
+浏览器使用独立 `playwright-core@1.62.1` 的 `NODE_PATH` 及本机无头 Chrome。测试只用虚构凭据，断言序列化设置、公开 DTO、调试输出、错误、隔离 Store 实际写出的文件、浏览器可见文本、localStorage 和控制台不含测试凭据。构建与脚本输出保留在忽略目录 `target/ai315/`，未提交。另抽查 980×640 简体中文浅色与深色截图，三行示例值均由密码框遮蔽。
+
+未连接真实网关、未使用真实密钥，未验证特定服务商的模型权限、计费、数据留存或特有响应格式。未做原生 WebView、跨平台实机和 Windows ACL 验收。未打包、推送、创建 PR、合并或发布。
+
+---
+
 # Sift #309 和 #310 · 统一提交与独立验收
 
 [PR #201](https://github.com/fancy2110/sift/pull/201) 从 `fancy2110/scan-correctness-fix` 提交到 `main`。推送前 fetch 核对基线仍为 `f0cafeaf`。P0 保留 `f9e4237`、`d8da458` 两次完整性修复，P1 为 `ca6e58b`。未合并、打标签或发布。各阶段的本地记录保留在下方。

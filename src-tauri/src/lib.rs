@@ -6,6 +6,7 @@
 //! commands and translates event vocabularies.
 
 mod ai_explain;
+mod ai_provider;
 mod ai_routine;
 mod apps;
 mod explorer;

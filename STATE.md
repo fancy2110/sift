@@ -1,3 +1,12 @@
+# #315 自定义请求头认证与 Responses API
+
+- 基于 `main f0cafeaf` 在本地 `fancy2110/ai-auth-mode` 实现。设置支持 API Key 和自定义请求头、Chat Completions、Responses 和 Claude Messages。旧配置继续工作。默认离线、启用和同意检查、本地回退及清理护栏保留。
+- 自定义模式不读 API Key，按用户配置发送请求头。敏感值仅存本机私有凭据文件（Unix 0600），设置只回显名称与掩码。配置、改动文件和安全验证详见 [报告](REPORT.md) 与 [使用说明](README.md#用自定义请求头连接-responses-网关)。
+- `pnpm check`、构建、八语双尺寸浅深色 32 组浏览器测试、八组既有 JS 回归及 Cargo 检查通过。Rust 工作区 498 通过、0 失败、12 默认忽略。Vite 主分块仍超 500 kB，无 remote-ai 构建有未使用代码警告。
+- 仅本地模拟验证，未用真实服务或凭据，未做原生及跨平台实机验收。未推送、合并或发布。
+
+---
+
 # #309 和 #310 · 统一 PR
 
 - [PR #201](https://github.com/fancy2110/sift/pull/201) 已从 `fancy2110/scan-correctness-fix` 推送至 GitHub，目标 `main`，基线 `f0cafeaf`。保留 `f9e4237`、`d8da458`、`ca6e58b` 三次实现提交。未合并或发布。

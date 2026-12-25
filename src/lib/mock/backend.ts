@@ -384,14 +384,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
       language: 'zh' as 'zh' | 'en',
       analysisPrompt: '',
       activeProfile: '',
-      profiles: [] as Array<{
-        id: string;
-        name: string;
-        provider: string;
-        endpoint: string;
-        model: string;
-        hasToken: boolean;
-      }>
+      profiles: [] as import('../types').AiProfile[]
     },
     /** Absolute paths "moved to trash"; hidden from later scans. */
     deletedPaths: new Set<string>(),
@@ -1251,14 +1244,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
           break;
         }
         case 'save_ai_profile': {
-          const draft = args.profile as {
-            id: string | null;
-            name: string;
-            provider: string;
-            endpoint: string;
-            model: string;
-            token: string | null;
-          };
+          const draft = args.profile as import('../ipc').AiProfileDraft & {token: string | null};
           const id = draft.id || `profile-${state.ai.profiles.length + 1}`;
           const existing = state.ai.profiles.find((profile) => profile.id === id);
           const profile = {
@@ -1267,9 +1253,13 @@ export function createMockBackend(bus: EventBus): MockBackend {
             provider: draft.provider,
             endpoint: draft.endpoint,
             model: draft.model,
-            hasToken:
-              draft.token === null
-                ? (existing?.hasToken ?? false)
+            wireApi: draft.wireApi,
+            requiresOpenaiAuth: draft.requiresOpenaiAuth,
+            headerNames: draft.headers.map(field => field.name),
+            hasToken: !draft.requiresOpenaiAuth
+              ? draft.headers.length > 0
+              : draft.token === null
+                ? (existing?.requiresOpenaiAuth !== false && !!existing?.hasToken)
                 : draft.token !== ''
           };
           const creating = !state.ai.profiles.some((item) => item.id === id);

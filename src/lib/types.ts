@@ -68,6 +68,8 @@ export interface AnalysisSummary {
   remoteNeedsConsent: boolean;
 }
 
+export type AiWireApi = 'chat' | 'responses' | 'anthropic';
+
 /** AI provider configuration from the backend (never includes the token). */
 export interface AiProfile {
   id: string;
@@ -76,7 +78,10 @@ export interface AiProfile {
   provider: string;
   endpoint: string;
   model: string;
-  /** Whether this profile has a token (environment or stored). */
+  wireApi?: AiWireApi;
+  requiresOpenaiAuth?: boolean;
+  headerNames?: string[];
+  /** Whether the selected authentication method is configured. */
   hasToken: boolean;
 }
 
