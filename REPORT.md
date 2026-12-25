@@ -1,3 +1,168 @@
+# Sift #316 · 扫描修复、快速查看与 AI 认证整合
+
+[PR #201](https://github.com/fancy2110/sift/pull/201) 继续使用 `fancy2110/scan-correctness-fix`。在 `195dd68` 上将 #315 的 `166ea4f` 拣选为 `e3db6a1`，保留 #309 的 `f9e4237`、`d8da458` 和 #310 的 `ca6e58b`。仅 REPORT.md 和 STATE.md 的开头冲突，按阶段保留原文。下方各阶段的分支、推送状态和测试数字均为当时记录。
+
+## 整合核对
+
+- 以共同基线 `f0cafeaf` 生成两侧补丁，在临时 Git 索引中分别向另一侧重放。除上述两份记录外，结果均与整合树逐字节一致。相对基线共 49 个文件，未改版本、依赖、锁文件或发布工作流。VERIFY.md 仍在本地未跟踪，回归日志保存在忽略目录 `target/verify316/`。
+- 核对了 [分析与清理入口](src-tauri/src/analyze.rs) 和 [只读测量](src-tauri/src/quick_view.rs)。预览仍使用独立代号和本地规则，不能作为正式分析或清理依据。清理仍要求正式范围、最新订阅修订、完整且已核实的根、无拒绝项，并校验已复核的对象和删除方式。
+- [AI 配置](src-tauri/src/ai_provider.rs)仍须启用并同意才可用于远程调用。自定义请求头不读取旧 Key 或环境 Key，值与公开设置隔离。[请求层](crates/sift-analyze/src/remote.rs)保留脱敏裁决、禁止重定向和错误信息过滤。测试使用合成 IPC、环回 HTTP 和虚构凭据，未连接真实网关。扫描本次变更与测试日志未发现真实凭据。
+
+## 整合后回归
+
+| 验证 | macOS 本地结果 |
+| --- | --- |
+| `pnpm check`、`pnpm build` | 检查 0 错误、0 警告，八语各 639 键。构建通过，Vite 仍提示主分块 581.55 kB 超过 500 kB。 |
+| `node scripts/<名称>.cjs` | 构建后使用 `NODE_PATH="$PWD/target/pw/node_modules"` 的 playwright-core 1.66.1。ai-settings、quick-view、window-interaction、smart-scan-status、scan-switch、scan-feedback、scan-restore、cleanup-review、scan-regression、scan-perf 共 10 组全部通过。前两组各覆盖八语、两种尺寸与浅深色共 32 组布局。性能脚本 7 组样本均无长任务，帧间隔 P95 为 17 ms。 |
+| `cargo check -p sift --locked` | 默认及追加 `--no-default-features` 均通过，后者有 14 条未使用变量和代码警告。 |
+| `cargo test --workspace --locked` | 514 通过、0 失败、12 默认忽略。包含 scan_integrity 3 项、quick_view 6 项和 #315 新增的 12 项测试，逐项核对通过。 |
+| 单独运行 5 项 ignored | 停止后重扫、子目录读取、冷启动审计与同大小替换、冷浏览及深层变动监听均通过。首次在 106,460 个文件取消，重扫完成 120,080 文件、12,009 目录，拒绝和等待均为 0。deep_change_latency 实时接入 live-headless，四个视图各 24 次，P95 为 173–174 ms。 |
+| 发布检查 | `python3 scripts/check-release.py readiness` 通过，脚本自测 28 项通过。 |
+
+[PR 检查页](https://github.com/fancy2110/sift/pull/201/checks)按最新提交显示 release-readiness 与 Windows build。后者构建前端、检查 Rust 工作区并编译测试程序。未实测 Windows 运行时、原生 WebView、系统权限、真实清理或在线服务。各阶段的限制详见下文。
+
+---
+
+# Sift #315 · 自定义请求头认证与 Responses API
+
+基线 `main f0cafeaf`，本地分支 `fancy2110/ai-auth-mode`。未改依赖、版本、发布流程、规则引擎或清理授权。
+
+## 配置、协议和隐私
+
+- `crates/sift-store/src/{settings,lib}.rs` 的 `ai.profiles[]` 保留 `endpoint`、`model`、`apiKeyEnv`。新增 `wireApi`（`chat`、`responses`、`anthropic`）与 `requiresOpenaiAuth`。旧单配置仍迁移到 default，老配置缺字段时保留 Key 认证和原来的 Claude 自动识别。自定义请求头对应 `requiresOpenaiAuth: false`，完全跳过环境变量、历史 Key 和 ARK Plan Key 重试。普通 Key 仍支持配置的环境变量（默认 `SIFT_AI_API_KEY`）优先。
+- `src-tauri/src/{lib,ai_provider,credentials,analyze,ai_explain,ai_routine}.rs` 统一解析候选裁决、助手、目录解释和例行任务草稿的认证与协议。只在启用且已同意时创建远程配置。保存不触发网络、不自动启用。限流退避和后续批次复核启用状态、同意和当前配置，已发出的请求无法撤回。保留既有批次、提示、脱敏、超时、重试预算、模型护栏及本地回退。
+- 请求头值只在写入 IPC 和后端私有凭据文件中传递，`headers: [{name, value}]` 中的 null 仅允许保留同一配置、地址和同名头。应用数据目录 `ai-token-ai-headers-<profile-id>` 保存 JSON（endpoint、fields），Unix 以 0600 创建并原子替换，Windows 沿用用户目录权限。文件未加密。切换认证并保存会移除上一方式的本机凭据，删除配置清理对应凭据。读取仅返回 `headerNames` 和 `hasToken` 等非敏感信息。
+- `crates/sift-analyze/src/remote.rs` 共用请求构造，校验 HTTP 名称、大小写重复、控制字符、换行及保留头，标记头值敏感。仅显式配置才会在自定义模式发送 Authorization。自定义认证要求 HTTPS 或本机回环地址。禁止自动重定向，避免转发未知敏感头。HTTP 错误仅报告状态，传输与解析错误使用固定摘要，不回传响应正文、完整 URL 或底层错误链。配置的 Debug 输出隐藏凭据，成功回复中检测到明显凭据回显时拒收。
+- Responses 在基础地址后补一次 `/responses`，保留查询参数。请求使用 `model`、`instructions`、`input` 和 `store: false`。三个结构化用途使用 [JSON 模式](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses)的 `text.format.type = json_object`。只接受非流式 `output[].content[]` 中类型为 `output_text` 的 `text` 字段，跳过 reasoning，拒绝未完成、拒答、缺失文本和不支持的工具输出，继续使用原有 JSON 解析与校验。
+- `src/lib/components/SettingsDialog.svelte`、`src/lib/{ipc,types,store.svelte,mock/backend}.ts`、`src/lib/locales/*.json` 提供协议、认证、增删及掩码编辑、单行粘贴检查、切换凭据提醒和授权后主动测试。测试只发短提示词，忽略模型内容。中英文 README 说明提供方字段和三行占位请求头的界面映射。没有新增 TOML 导入器。
+
+## 本地验证
+
+| 命令或夹具 | 结果 |
+| --- | --- |
+| `pnpm check` | 0 错误、0 警告，zh、zh-TW、en、ja、ko、hi、id、ru 各 618 键，键和占位符一致 |
+| `pnpm build` | 通过。Vite 主分块 563.30 kB，仍有超过 500 kB 提示 |
+| `node scripts/ai-settings.cjs` | 生产包 + 合成 IPC，8 语 × 980×640 和 1280×832 × 浅深色共 32 组通过。覆盖旧配置、添加、切换、保留及删除请求头、无明文回填、非法名称/重复/保留头/换行粘贴、关闭时不测试、启用后测试和横向溢出 |
+| 既有 JS 回归 | `node scripts/<名称>.cjs` 分别运行 window-interaction、smart-scan-status、scan-switch、scan-feedback、scan-restore、cleanup-review、scan-regression、scan-perf，八组通过 |
+| `cargo check -p sift --locked` | 通过。另加 `--no-default-features` 也通过，后者有 14 条未使用变量和代码警告 |
+| `cargo test --workspace --locked` | 498 通过、0 失败、12 默认忽略。新增 12 项，含环回 HTTP、响应解析、超时、限流与撤回同意、重定向、Key 和自定义认证、旧配置、权限和存储隔离 |
+| `git diff --check` | 通过 |
+
+浏览器使用独立 `playwright-core@1.62.1` 的 `NODE_PATH` 及本机无头 Chrome。测试只用虚构凭据，断言序列化设置、公开 DTO、调试输出、错误、隔离 Store 实际写出的文件、浏览器可见文本、localStorage 和控制台不含测试凭据。构建与脚本输出保留在忽略目录 `target/ai315/`，未提交。另抽查 980×640 简体中文浅色与深色截图，三行示例值均由密码框遮蔽。
+
+未连接真实网关、未使用真实密钥，未验证特定服务商的模型权限、计费、数据留存或特有响应格式。未做原生 WebView、跨平台实机和 Windows ACL 验收。未打包、推送、创建 PR、合并或发布。
+
+---
+
+# Sift #309 和 #310 · 统一提交与独立验收
+
+[PR #201](https://github.com/fancy2110/sift/pull/201) 从 `fancy2110/scan-correctness-fix` 提交到 `main`。推送前 fetch 核对基线仍为 `f0cafeaf`。P0 保留 `f9e4237`、`d8da458` 两次完整性修复，P1 为 `ca6e58b`。未合并、打标签或发布。各阶段的本地记录保留在下方。
+
+独立验收在 `ca6e58b` 通过。工作树的 VERIFY.md 记录 18 项通过、0 失败、2 受限、3 不支持，未发现阻断问题。验收文件和 target/verify310/ 原始日志留在本地。独立 Rust 探针检查了替换根、越界、深层拒绝和只读行为，前端探针直接调用 Store 与 IPC 检查绕过 UI 的清理请求。正式结果未被预览覆盖。
+
+- macOS arm64 独立复跑 Rust 工作区 502 通过、0 失败、12 默认忽略。P0 scan_integrity 三项、停止后重扫 120,080 文件的夹具、前端检查和构建、八组 JS 回归均通过。独立验收仅复跑一项 ignored 大夹具，下文另列实现方的五项结果。
+- [PR 当前检查](https://github.com/fancy2110/sift/pull/201/checks)按提交更新。release-readiness 核对版本、变更日志、发布说明并运行自测。Windows build 构建前端、检查 Rust 工作区并编译测试程序，不执行 Windows 测试用例。
+
+## 非阻断风险与实测边界
+
+- macOS 同一 PreviewRoot 重读根会共享游标。当前每次测量新开根且仅读一次。规则命中仅统计已建树目录，深层命中可能少计，文件和字节仍计入实测。
+- 计划检查与登记执行日期之间存在竞态，当日计划可能被跳过。预览可能与已开始的正式分析、清理或独立授权规则短暂并行，不向这些路径提供清理依据。关闭预览后若立即清理，后端可能仍拒绝请求。
+- Windows 固定目录后仍按路径枚举，目录被替换的竞态尚未实机验证。未在真实 WebView、选择面板、TCC、读屏、回收站或无人值守清理环境验收。未验证 Windows 和 Linux 运行时、网络卷、云占位、卷热插拔、完整预算耗尽及整卷速度对照。
+
+---
+
+# Sift #310 · 快速查看与指定目录只读扫描
+
+分支 `fancy2110/scan-correctness-fix` 在 P0 #309 的 `d8da458` 上追加 P1。保留两次 P0 提交。本次仅本地交付，未改版本、依赖、锁文件或发布流程。下面的 #309 及更早记录是各阶段当时的状态。
+
+## 用户流程与范围
+
+- [首页](src/views/HomeView.svelte)保留[整卷扫描开关](src/lib/components/ScanSwitch.svelte)，增加快速查看与选择文件夹。正式扫描、分析、切换和清理进行中禁用两个预览入口。通过[已有单选对话框](src/lib/dialog.ts)添加目录，直接入口取消选择会返回首页。下载、桌面、用户缓存由系统已知目录 API 解析，全部默认不勾选。不会递归搜索 home 或自动补扫其他位置。
+- [QuickView.svelte](src/lib/components/QuickView.svelte) 使用原生模态框，明确说明范围和只读限制。勾选后按顺序逐根实测，同一路径只列一次，嵌套目录各自展示，不做共同父目录、跨根加总或整卷估算。每根展示状态，完整行另有时间、大小、文件数及本地目录规则命中数。未扫、拒绝、需权限、失败、部分及停止均以 — 表示未知。只有完整测量能显示 0 B。没有清理、批准或加入复核入口。
+- 可以停止当前读取和余下任务、重新选择、Esc 返回。进入正式扫描会清空预览并走原有切换与清空选择确认。多个卷按已知挂载点最长组件前缀分别提供整卷入口，按钮显示实际扫描的挂载点。无法匹配时不代选其他卷。界面只保留这次对话框的数据，未提供后台补全、历史学习、增量回放或远端 AI。
+
+## 隔离和硬门禁
+
+| 落点 | 约束和验证 |
+|---|---|
+| [quick_view.rs](src-tauri/src/quick_view.rs)、[lib.rs](src-tauri/src/lib.rs) | 单独注册 quick_locations、begin_quick_view、measure_folder、close_quick_view。原生端分配 2⁵² 以上的独立代号，每次请求绑定递增序号和根，旧关闭命令不能取消新代。测量器只持有控制句柄和本地树，不持有正式 Store 或 AppHandle。结果以 purpose=preview 单次返回，不发正式批次，不安装正式树、订阅、链接账本、权限卡或历史记录。 |
+| [engine.rs](crates/sift-scan/src/engine.rs)、[dir.rs](crates/sift-platform/src/dir.rs)、[scoped.rs](crates/sift-platform/src/dir/scoped.rs) | 复用 thorough 策略和 P0 计数，使用 NullJournal，禁用真实路径焦点查找、授权决策和结束后刷新。普通与超深目录均走同一限定读取器。拒绝相对路径、上跳和别名，Unix 固定根描述符并逐级 openat 禁止跟随链接、核对设备号，macOS 根另用 O_NOFOLLOW_ANY。Windows 按目录句柄检查重解析点和卷序列号。结束复核根身份，任何缺口不发布完整数字。 |
+| [rules.rs](crates/sift-analyze/src/rules.rs)、quick_view::classify | 只记录树内完整且非根、非受保护位置、非包内的目录名称命中数。通过注入的目录分类器检查传入路径。废纸篓规则不调用 home、数据目录或挂载卷探测。路径没有交给正式 Analyzer、环境盘点、文件或重复检测、命令、模型及网络。没有候选路径、判定或可回收量。 |
+| [scanner.rs](src-tauri/src/scanner.rs)、[analyze.rs](src-tauri/src/analyze.rs) | cleanup_ready 同时检查正式代区间和无活动预览。clean_paths 在原有 gate 内通过 ReviewedBatch::admitted 再核对用途、代与正式根，validate 也独立拒绝预览。未带 purpose 的旧协议仍需满足正式代条件。mark_path 和正式分析入口在预览中拒绝。P0 的完整性、订阅版本、对象身份及删除方式校验保留。 |
+| [schedule.rs](src-tauri/src/schedule.rs)、现有 tray 和 monitor | 计划在已有扫描或预览时延后，启动自己的系统卷扫描，按正式根和代复查。独立授权规则仍走其原有执行器。托盘仍只读正式 last_root，显式启动正式扫描会取消预览。monitor 继续只读正式 Store 的 CleanupSource，未收到预览数据。没有替换或暂停正式 watcher。 |
+| [store.svelte.ts](src/lib/store.svelte.ts)、[review.ts](src/lib/review.ts)、[ipc.ts](src/lib/ipc.ts)、[mock](src/lib/mock/backend.ts)、[八语](src/lib/locales/) | canClean、eligible、review、clean 和 IPC 分层拒绝预览。预览不复用正式进度、容量、选中项、分析或缓存。检查本地代、原生代、序号、用途和根。离开时释放控制句柄，迟到响应直接丢弃。 |
+
+## 本地验证
+
+测试使用 macOS 合成目录和 Chrome 合成 Tauri IPC。日志与截图仅保留在本工作树 [target/310/](target/310/)。浏览器沿用工作树隔离的 Playwright Core，运行时设置 `export NODE_PATH="$PWD/target/pw/node_modules"`。
+
+| 命令 | 结果 |
+|---|---|
+| `cargo check -p sift --locked`、`cargo test --workspace --locked` | [编译检查](target/310/cargo-check.log)通过，[502 通过、0 失败、12 默认忽略](target/310/workspace-final.log)。新增 7 项，另扩展正式准入与批次测试。覆盖真实引擎取消、换代、链接和替换根、深层 chmod 000 拒绝后恢复、规则输入、正式树和索引保留、权限计数、环境时间、verdict、cleanable、history、计划、托盘和监控源。 |
+| `cargo test -p sift-store --locked --test scan_integrity` | [P0 三项均通过](target/310/scan-integrity.log)，含深层计数和拒绝、局部缩小及失去根记录。 |
+| `cargo test -p sift --lib --locked <测试名> -- --ignored --nocapture` | [另跑五项通过](target/310/ignored-status)。[大夹具](target/310/stop_then_rescan_large_fixture.log)首轮 79,560 文件取消，重扫 120,080 文件、12,009 目录。另有[百万索引](target/310/scan_children_latency_probe.log)、[监听审计](target/310/audit_cold_unchanged_then_same_size_replace.log)、[冷启动](target/310/cold_browse_cost.log)。[deep_change_latency](target/310/deep_change_latency.log) 合并标准输出和错误流实时传给 `node scripts/live-headless.cjs`，[四视图各 24 次 P95 均为 172 ms](target/310/live-headless.log)。 |
+| `pnpm check`、`pnpm build` | [0 错误、0 警告，8 语各 626 键](target/310/check.log)。[构建成功](target/310/build.log)，Vite 仍提示主 JS 576.00 kB 超过 500 kB。 |
+| `node scripts/quick-view.cjs target/310/screens` | [新增夹具](scripts/quick-view.cjs)和[最终结果](target/310/quick-view-final.log)。验证默认不勾选、目录选择和取消、单根、跨卷、未知与真空目录、权限、部分、失败、旧序号、停止余下任务、重选、离开时迟到响应、恢复正式结果及外部正式扫描接管。首轮发现 Esc 焦点未恢复，已修复。8 语 × 浅深 × 980×640 和 1280×832 共 32 组，检查长路径、无溢出、无原始键和无清理调用。共 69 张[截图](target/310/screens/)，示例为[首页](target/310/screens/zh-980-light-home.png)、[选择](target/310/screens/en-980-dark-selection.png)、[结果](target/310/screens/zh-1280-light-results.png)及[异常](target/310/screens/edge-cases.png)。 |
+| `node scripts/<脚本名>.cjs` | [退出码](target/310/final-status)均为 0。[scan-regression](target/310/scan-regression.log)增加模拟绕过 UI 的拒绝测试。[scan-switch](target/310/scan-switch.log)、[scan-feedback](target/310/scan-feedback.log)、[scan-restore](target/310/scan-restore.log)、[cleanup-review](target/310/cleanup-review.log)、[smart-scan-status](target/310/smart-scan-status.log)、[scan-perf](target/310/scan-perf.log)通过。七个性能场景无长任务，帧间隔 P95 均为 17 ms。 |
+
+## 边界
+
+未在真实桌面 Tauri 窗口操作系统选择面板、TCC、读屏或真实清理。托盘和定时入口验证覆盖共享状态及门禁，未触发真实无人值守删除。未实测 Windows、Linux、网络盘、云占位文件、移动卷热插拔或特殊挂载。Windows 预览保守拒绝 UNC 和设备路径，Linux 描述符读取依赖 /proc。预览按测量时点显示，期间并发编辑不保证原子快照。深度和树预算外的文件仍参与测量，规则只计入已建树的目录。没有进行整卷速度对照，未宣称提速比例。
+
+---
+
+# Sift #309 · 扫描计数、覆盖状态与局部重扫
+
+工作树 `fancy2110/scan-correctness-fix`，基线 main `f0cafeaf`。本地修复 #304、#306 的两项清理前提。没有加入快速扫描入口，没有改动版本、依赖、发布流程或清理回执。
+
+## 独立验收后的加固
+
+在 `f9e4237` 上追加修复。以下复现和日志位于本工作树的 `target/harden309/`，不随 Git 提交。
+
+- **父级证明**。将独立脚本 `target/verify309/proof_revival_tmp.rs` 临时放入 Store 集成测试目录，执行 `cargo test -p sift-store --locked --test proof_revival_tmp -- --nocapture`。仅更新 `/a` 时，[原先](target/harden309/proof-before.log)根的 exact、verified 从双假变为双真。[复测](target/harden309/proof-after.log)仅把前置签名断言改为应为空，更新后根可显示 0 B，仍为双假、Partial。正式回归还注入了旧库残留签名和 exact 为真但未验证的行。
+- **写入和读取**。[scan_write.rs](crates/sift-store/src/scan_write.rs) 和 [folder_db.rs](crates/sift-store/src/folder_db.rs) 在部分测量、分页暂存及重算降级时清空签名。查询忽略旧库未验证或非精确行的签名。仅有子项变化时，`write_live` 必须有原本精确且已验证的父级基线，旧签名或已有列表都不能替代。直接重读父目录也须子目录均已验证且精确才能确认，内存索引采用相同子项条件。
+- **跨批监听**。收紧条件后，[原先的 27 层移入测试](target/harden309/watcher.log)暴露了对旧列表复用的依赖。[watcher.rs](src-tauri/src/watcher.rs) 在子目录新获证明时将仍为 Partial 的父目录放回正常读取队列，沿用原有时间和字节限制。测试等待根证明和大小同时收敛，再核验每层。单跑[约 294 ms](target/harden309/watcher-after.log)，仍在原 2 秒上限内。
+- **根读取失败**。现有 [scanner.rs](src-tauri/src/scanner.rs) 已预存根键路径，正常拒绝事件可调用 `reject`。在集成测试模拟仅从列表取路径的消费者，移除目录时空事务[仍留下 4,096 B](target/harden309/root-before.log)。现在完成扫描时调用 `finish_for_root`，无根记录就按请求根写入拒绝，并在同一事务撤销外层证明。根路径不符则回滚。真实引擎分别测试根被删除、根被普通文件替换，均无列表、denied=1、awaiting=0。当前索引和重开后均显示根 Rejected、无大小，两级祖先 0 B、双假。取消和失败的扫描仍不提交。
+- **验证**。[工作区 Rust 测试](target/harden309/workspace-final.log) 495 通过、0 失败、12 默认忽略。`cargo check -p sift --locked` 通过。按下表命令单跑五项 ignored 全部通过，首轮在 95,290 文件取消，重扫 120,080 文件、12,009 目录。百万目录读取 10 个子项约 17 μs，实时四视图各 24 次 P95 为 178 ms。`pnpm check`、`pnpm build`、scan-regression、cleanup-review、scan-feedback 和 scan-restore 通过，Vite 仍提示主分块超过 500 kB。沿用下文实机验证边界。
+
+## 首次修复的复现与结果
+
+在本机 macOS 的合成临时目录上，先在基线跑同进程、同一 SQLite 索引的六轮扫描，再用相同夹具复跑。每个普通小文件写入 1 B，以下体积按 `symlink_metadata` 的分配块数 × 512 计算。目录数含根和尝试读取但被拒绝的目录。
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| 深 200 层，每层 100 文件 | 树与索引 81,920,000 B，进度只报 6,400 文件、66 目录、26,214,400 B | 进度 20,000 文件、201 目录、逻辑 20,000 B，分配 81,920,000 B，与树及索引一致 |
+| 第 100 层 chmod 000 | 树与索引降到 40,550,400 B，仍为 exact、verified，拒绝和待授权均为 0 | 9,900 文件、101 目录、逻辑 9,900 B、分配 40,550,400 B，denied=1、awaiting=0。根和已记录祖先为 Partial，两项证明均失效，清理被阻止 |
+| 恢复权限再整扫 | 进度仍低报 | 回到 20,000 文件、81,920,000 B，无拒绝，根恢复两项证明 |
+| 100 叶整树 253,411,328 B，删除 128 MiB 后只扫 b0/l00 | 叶变为 409,600 B，整树仍为 253,411,328 B，两项证明均为真 | 叶仍精确，整树为 119,193,600 B，两项证明均为假。再整扫保持该体积并恢复精确 |
+
+原始日志见[基线](target/before309.log)及[修复后](target/after309.log)。本机 `target/replay309.sh` 可在对应源码上用 `sh target/replay309.sh before` 或 `sh target/replay309.sh after` 复跑。脚本临时放入 `repro309.rs`，执行 `cargo test -p sift-store --locked --test repro309 -- --nocapture` 后移除。两版探针的差别是读取新增的 partial 标记。脚本、日志和构建产物均不提交。新检出可直接运行下方已提交的集成测试。
+
+## 根因与实现
+
+- [engine.rs](crates/sift-scan/src/engine.rs) 的 `walk_untracked` 先前只返回普通文件数与大小，丢掉尾页读取错误。`process_result` 又只算一次目录工作量。现在按实际遍历合并目录、文件、两种字节、拒绝和跨卷跳过，已发页只记一次。Link 在 Sized 之前单独经 `account_file` 和全局硬链接表计费。父目录收到汇总时直接入账，所有子任务结束后再向上结算。跟踪列表已出页后失败会中止提交。
+- [dir.rs](crates/sift-platform/src/dir.rs) 为不建树的遍历关闭 macOS 子目录预开，并检查名称边界。[scan.rs](crates/sift-core/src/scan.rs) 与 [tree.rs](crates/sift-core/src/tree.rs) 区分未建树的子项与不完整的测量。深度和节点预算限制常驻记录，成功遍历仍能得到精确的父级合计。未建树子项没有独立证明或直接删除许可，旧子树记录会清掉。读取失败、名称不能无损表示、Unix 卷身份不明、硬链接表满等情况保守降级。`mark_partial` 沿父链标记，`flush_progress` 和授权刷新都会传递覆盖状态。
+- [scanner.rs](src-tauri/src/scanner.rs) 将 partial 与权限状态一起用于写库和展示。深层无法提供授权卡时计入 denied，沿用 `cleanup_ready` 的拒绝门禁。100% 仍表示本轮工作已结算。[analyzer.rs](crates/sift-analyze/src/analyzer.rs) 跳过部分覆盖的目录，[analyze.rs](src-tauri/src/analyze.rs) 在原有检查外要求范围根同时 exact 和 verified。
+- 原 SQLite 重算只修复精确父级低于子项合计的情况，无法证明旧高值是否仍可信。[scan_write.rs](crates/sift-store/src/scan_write.rs) 的 `finish` 保留范围内本轮引擎测量，[folder_db.rs](crates/sift-store/src/folder_db.rs) 的 `refresh_scan_ancestors` 在同一事务从近到远重算现有外层祖先，保留直属文件贡献，撤销 exact、verified、旧签名及普通 live 列表。仅子项的后续监听更新不能重建丢失的父级证明。单根整卷扫描无需再为此遍历全库。[folders.rs](crates/sift-store/src/folders.rs) 的纯内存回退直接使外层祖先大小未知。
+
+## 验证
+
+| 命令或场景 | 本机结果 |
+|---|---|
+| `cargo test -p sift-store --locked --test scan_integrity` | [两项集成测试](crates/sift-store/tests/scan_integrity.rs)通过。同一 Store 与真实引擎，独立按设备号、inode 去重，对照深层父链及进度、树、索引。覆盖拒绝与恢复、旧范围记录、缩小、删除、改名、新增和硬链接 |
+| `cargo test --workspace --locked` | [493 通过、0 失败、12 默认忽略](target/workspace309.log)。含硬链接表耗尽、多个分支共享 inode、分页后注入失败、清理准入、SQLite 回滚、数据库重开、根 / 和多级祖先失效 |
+| `cargo check -p sift --locked` | [通过](target/cargo-check309.log) |
+| `cargo test -p sift --lib --locked <测试名> -- --ignored --nocapture` | [stop_then_rescan_large_fixture](target/stop_then_rescan_large_fixture.log) 首代在 90,590 文件取消，重扫 120,080 文件、12,009 目录，0 拒绝。[scan_children_latency_probe](target/scan_children_latency_probe.log)、[audit_cold_unchanged_then_same_size_replace](target/audit_cold_unchanged_then_same_size_replace.log)、[cold_browse_cost](target/cold_browse_cost.log) 通过 |
+| 同上运行 [deep_change_latency](target/deep_change_latency.log)，合并标准输出和错误流并实时传给 `node scripts/live-headless.cjs` | [四视图各 24 次](target/live-headless.log)通过，P95 176–177 ms |
+| `pnpm check`、`pnpm build` | [0 错误、0 警告，8 语各 605 键](target/pnpm-check309.log)。[构建成功](target/pnpm-build309.log)，Vite 仍提示主 JS 557.75 kB 超过 500 kB |
+| `node scripts/<脚本名>.cjs` | [scan-regression](target/js-scan309.log)、[cleanup-review](target/cleanup-review.log)、[scan-feedback](target/scan-feedback.log)、[scan-restore](target/scan-restore.log) 均通过。浏览器测试首次与构建重叠，找不到 dist/index.html，构建结束后重跑通过。Playwright Core 1.66.1 离线装入 target/pw，NODE_PATH 指向其 node_modules |
+
+## 边界
+
+当前每个 ScanWrite 对应一个扫描根。外层合计会混用旧兄弟与直属文件，故只作部分结果，不能证明新的去重归属。未做多根、跨设备、真实整盘/TCC 授权、Windows/Linux 实机或原生 WebView 和真实删除验证。拒绝测试使用本机临时目录权限与引擎注入，表满用缩小的硬链接表测试，未实际耗尽 400 万节点。上述计时是本机样本。
+
+---
+
 # Sift #305 · 窗口与扫描体验整合回归
 
 在 `fancy2110/integrate-ui-perf-fixes` 上从 main `2ccb8185`（1.0.0）依次 cherry-pick 下列提交。仅两份交付记录冲突，按条目保留了原记录。以独立临时 Git 索引从同一基线重放五份补丁，核对 38 个实现、配置和脚本文件与整合结果完全一致。未引入其他工作树的工作文件、依赖、锁文件变更或构建产物。

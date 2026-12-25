@@ -482,7 +482,7 @@ impl FolderIndex {
                 self.apply_size_locked(
                     &p,
                     total,
-                    sizes.len() == dirs.len() && sizes.iter().all(|(_, r)| r.exact),
+                    sizes.len() == dirs.len() && sizes.iter().all(|(_, r)| r.exact && r.verified),
                 );
             }
             for p in rejected {
@@ -1969,8 +1969,23 @@ impl FolderIndex {
         }
     }
 
-    /// Make a live revision visible to a separate connection before notifying
-    /// readers. A failed commit must leave the view marked stale.
+    /// Memory-only fallback for a single-root scan. Preserve the engine's
+    /// measured totals and forget ancestors that were not remeasured.
+    pub fn finish_memory_scan(&self, root: &std::path::Path) -> Result<(), String> {
+        let _view = self.visibility.write().unwrap();
+        let _gate = self.spill.gate.lock().unwrap();
+        if self.db().is_some() {
+            return Err("scan index changed during memory scan".into());
+        }
+        let mut tree = self.tree.lock().unwrap();
+        for parent in root.ancestors().skip(1) {
+            let path = parent.to_str().ok_or("invalid scan path")?;
+            tree.sizes.remove(path);
+            tree.size_ticks.remove(path);
+        }
+        Ok(())
+    }
+
     pub fn finish_scan(&self) -> Result<(), String> {
         self.recompute_all_sizes();
         if self.commit_revision() {
@@ -2884,23 +2899,28 @@ mod tests {
             idx
         };
         let first = make();
+        let parent_listing = || {
+            vec![(
+                "/r".into(),
+                vec![FolderEntry {
+                    inode: 0,
+                    path: "/r/k".into(),
+                    name: "k".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_ms: None,
+                }],
+            )]
+        };
         let rev = first
-            .reconcile_live(
+            .reconcile_observed(
                 0,
-                vec![(
-                    "/r".into(),
-                    vec![FolderEntry {
-                        inode: 0,
-                        path: "/r/k".into(),
-                        name: "k".into(),
-                        is_dir: true,
-                        size: 0,
-                        modified_ms: None,
-                    }],
-                )],
+                parent_listing(),
                 &["/r/k".into()],
+                HashMap::from([("/r".into(), 42)]),
             )
             .unwrap();
+        assert_eq!(first.signature("/r"), None);
         drop(first);
         let idx = make();
         assert_eq!(idx.size("/r").quality, SizeQuality::Partial);
@@ -2910,7 +2930,18 @@ mod tests {
             .unwrap();
         assert_eq!(idx.size("/r/k").quality, SizeQuality::Exact);
         assert_eq!(idx.size("/r/k").size, Some(0));
+        assert_eq!(idx.size("/r").quality, SizeQuality::Partial);
+        assert!(!idx.size("/r").verified);
+        assert_eq!(idx.list("/r").entries.len(), 1);
+        idx.reconcile_observed(
+            idx.live_revision(),
+            parent_listing(),
+            &[],
+            HashMap::from([("/r".into(), 42)]),
+        )
+        .unwrap();
         assert_eq!(idx.size("/r").quality, SizeQuality::Exact);
+        assert_eq!(idx.signature("/r"), Some((42, 0)));
     }
 
     #[test]

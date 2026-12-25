@@ -95,14 +95,31 @@ Requirements:
 4. **Browse and preview**: use Explorer for directory sizes, deep paths and file previews; when files change, the UI indicates that a rescan is needed or that the view is read-only.
 5. **Handle permissions**: open permission details for unreadable directories and grant or skip as guided. After permission recovery, manually rescan the same scope once to refresh suggestions.
 6. **Routines and automatic cleanup**: add routines manually, by rule, or from an AI draft; enable daily scheduled cleanup and low-space auto cleanup in Settings → Automation. Scheduled and background cleanup require the app to stay running.
-7. **AI (optional)**: enable AI in Settings and configure a compatible endpoint, model and your own API key. Without configuration Sift uses local rules only and makes no AI network requests. Built-in presets cover Volcengine ARK (platform key / Agent Plan key), DeepSeek, OpenAI, Claude and custom OpenAI-compatible endpoints; model usage is billed by your provider.
+7. **AI (optional)**: configure a compatible endpoint, model and authentication method in Settings, then opt in. Without configuration Sift uses local rules only and makes no AI network requests. Built-in presets cover Volcengine ARK (platform key / Agent Plan key), DeepSeek, OpenAI, Claude and custom OpenAI-compatible endpoints; model usage is billed by your provider.
 
 ### AI and privacy boundaries
 
 - **AI is explicitly opt-in**: remote adjudication is gated by the compile-time `remote-ai` feature and also requires enabling and explicit consent in Settings; default local rule verdicts need no network.
 - **The model can only confirm or weaken verdicts**: it can downgrade a candidate to `Review` / `Keep`, or confirm `Safe` under controlled conditions. Missing, malformed or low-confidence answers are never treated as permission to delete, and the model can never authorize deletion on its own.
 - **What is sent**: remote adjudication sends only redacted paths (such as `~/Downloads/x.dmg`), type, size, age in days, candidate family and matching rule signals. Real absolute paths, file contents and structural families (caches, build outputs, Trash, etc.) are never uploaded.
-- **API key storage**: keys live in a `0600` file under the local app data directory (on macOS, `~/Library/Application Support/Sift/`) or come from an environment variable. They are never written into settings, the store or the repository; settings keep only profile configuration and source information.
+- **Credentials** — In API key mode, an environment variable (default `SIFT_AI_API_KEY`) takes priority over the saved key. Local keys and custom header values live in private files per profile in the app data directory (`~/Library/Application Support/Sift/` on macOS). These files are unencrypted, with Unix mode `0600` or Windows user directory permissions. Protect your account and backups. Values stay out of ordinary settings, databases, browser local storage and app logs. Keep credentials out of profile names, URLs, model IDs and prompts.
+
+### Connect a Responses gateway with custom headers
+
+1. In Settings → AI cleanup, add a **Custom** provider. Enter a name such as `Doubao-Ark` and your gateway's model ID. Choose **Responses** for `wire_api = "responses"`. Enter `https://<host>/responses` or a base URL. Sift appends `/responses` once. Include any required version prefix, such as `https://<host>/v1`.
+2. Choose **Custom headers** for `requires_openai_auth = false`. Add one row per `http_headers` entry and replace the placeholders below.
+
+   | Header | Value |
+   | --- | --- |
+   | `Byted-Authorization` | `Bearer <secret-token>` |
+   | `X-User-Api-Key` | `<secret-ark-key>` |
+   | `X-User-Platform` | `ark` |
+
+3. Saving leaves the AI switch unchanged. After reviewing the destination and privacy notice, enable AI. **Test active connection** sends a short prompt to the selected model and may incur charges. Existing API key profiles retain their original Chat Completions or Claude Messages protocol.
+
+Custom mode ignores API keys and environment variables. Only an explicit `Authorization` row sends that header. Use unique, case-insensitive HTTP names and nonempty single-line values. Reserved names such as `Host`, `Content-Length`, `Connection` and `Transfer-Encoding` are blocked. Use a final HTTPS URL or a local loopback address. Redirects are disabled. Editing shows names and masks only. Leave masked values blank to keep them. Re-enter values when changing the URL or header name. Saving a different authentication method removes the previous local credentials for that profile.
+
+Responses requests use non-streaming output with `store: false`. Verdicts, directory explanations and routine drafts require [JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses). Refusals, incomplete or invalid replies and unsupported protocols cause errors or the existing local fallback. The redaction described above applies to adjudication. The assistant sends your prompt, directory explanations include the directory path and sampled child names, and routine drafts include your instructions and home directory path. Use a trusted provider and check its retention policy.
 
 ## Safety notes and known limitations
 
@@ -114,7 +131,7 @@ Requirements:
 - **System limits**: on macOS, system-protected directories may never be grantable; they are marked as system-protected in permission details and do not block the scan, while denied directories only provide partial statistics. Unreadable directories on other platforms are also treated as denied.
 - **Live updates and verification**: filesystem watching can be coalesced or delayed by the OS, and changes while the app was closed receive only a bounded verification pass. Unconfirmed state is shown as pending verification and stays read-only.
 - **Automatic cleanup limits**: only `Safe`, individually approved, inside-home (`home_only` is on by default) and fingerprint-unchanged items are eligible. Batches above the single-run limit are not silently truncated but become confirmation requests; scheduled and background cleanup require the app to be running.
-- **AI limits**: AI is an optional assistant that needs your own endpoint and key and may incur provider charges. Stay on local rules if the network or endpoint is not trusted or verified.
+- **AI limits**: AI is an optional assistant that needs your own endpoint and credentials and may incur provider charges. Stay on local rules if the network or endpoint is not trusted or verified.
 - **Platform verification scope**: macOS is the primary development and verification platform. Windows and Linux take part in CI builds and unit tests, but some desktop interaction, permission differences and real-device validation remain limited, and their installers are currently unsigned.
 - **No auto-update**: no in-app updater is included; download new releases manually.
 

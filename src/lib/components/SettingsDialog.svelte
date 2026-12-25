@@ -4,7 +4,10 @@
   import { formatSize } from '../format';
   import { fade, fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
-  import { LOCALES, i18n, setLocale, t, type Locale } from '../i18n.svelte';
+  import { LOCALES, i18n, setLocale, t, tr, type Locale } from '../i18n.svelte';
+
+  import type { AiProfile, AiWireApi } from '../types';
+  import { aiPrompt } from '../ipc';
 
   function listIn(_el: Element, { index }: { index: number }) {
     return {
@@ -17,14 +20,57 @@
   }
 
   // ---- AI profiles ----
-  type AiProfileView = {
-    id: string;
-    name: string;
-    provider: string;
-    endpoint: string;
-    model: string;
-    hasToken: boolean;
-  };
+  type HeaderRow = { name: string; value: string; savedName?: string };
+  let headers = $state<HeaderRow[]>([]);
+  let keyMode = $state(true);
+  let wireApi = $state<AiWireApi>('chat');
+  let originalEndpoint = $state('');
+  let validation = $state('');
+  let testing = $state(false);
+
+  function retained(row: HeaderRow) {
+    return row.savedName?.toLowerCase() === row.name.toLowerCase()
+      && originalEndpoint === editor.endpoint.trim();
+  }
+
+  // Native single-line inputs would silently strip CR/LF on paste.
+  function checkHeaderPaste(event: ClipboardEvent) {
+    if (/[\p{Cc}\u2028\u2029]/u.test(event.clipboardData?.getData('text') ?? '')) {
+      event.preventDefault();
+      validation = t('err.aiHeadersInvalid');
+    }
+  }
+
+  function validHeaders() {
+    const names = new Set<string>();
+    const reserved = /^(?:proxy-.*|host|content-length|connection|transfer-encoding|te|trailer|upgrade|keep-alive|expect|content-type|content-encoding|accept-encoding|anthropic-version)$/;
+    return headers.length > 0 && headers.every(row => {
+      const name = row.name.toLowerCase();
+      if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name) || reserved.test(name) || names.has(name)) return false;
+      names.add(name);
+      return (row.value === '' && retained(row)) || (!!row.value.trim() && !/[\p{Cc}\u2028\u2029]/u.test(row.value));
+    });
+  }
+
+  function closeEditor() {
+    editorOpen = false;
+    editor.token = '';
+    headers = [];
+    validation = '';
+  }
+
+  async function testProfile() {
+    if (testing || !store.aiConfig?.enabled || !store.aiConfig.hasToken) return;
+    testing = true;
+    try {
+      const reply = await aiPrompt('Reply only with OK.');
+      store.toast(t(reply.trim() ? 'settings.aiTestOk' : 'err.aiRoutineParse'));
+    } catch (error) {
+      store.toastError(tr(String(error)));
+    } finally {
+      testing = false;
+    }
+  }
 
   let editorOpen = $state(false);
   let editor = $state({
@@ -54,7 +100,10 @@
       promptDraft = store.aiConfig?.analysisPrompt ?? '';
       promptSynced = true;
     }
-    if (!store.settingsOpen) promptSynced = false;
+    if (!store.settingsOpen) {
+      promptSynced = false;
+      closeEditor();
+    }
   });
 
   async function savePrompt() {
@@ -125,6 +174,11 @@
   ];
 
   function startProfile() {
+    keyMode = true;
+    wireApi = 'chat';
+    originalEndpoint = '';
+    headers = [];
+    validation = '';
     presetLabel = 'settings.aiPresetDeepseek';
     editor = {
       id: '',
@@ -139,7 +193,12 @@
     editorOpen = true;
   }
 
-  function editProfile(profile: AiProfileView) {
+  function editProfile(profile: AiProfile) {
+    validation = '';
+    keyMode = profile.requiresOpenaiAuth !== false;
+    wireApi = profile.wireApi ?? (profile.provider === 'anthropic' ? 'anthropic' : 'chat');
+    originalEndpoint = profile.endpoint;
+    headers = (profile.headerNames ?? []).map(name => ({ name, savedName: name, value: '' }));
     const match = presets.find(
       (item) => item.provider === profile.provider && item.endpoint === profile.endpoint
     );
@@ -151,7 +210,7 @@
       endpoint: profile.endpoint,
       model: profile.model,
       token: '',
-      hasToken: profile.hasToken
+      hasToken: keyMode && profile.hasToken
     };
     clearToken = false;
     editorOpen = true;
@@ -160,6 +219,7 @@
   function applyPreset(preset: (typeof presets)[number]) {
     presetLabel = preset.label;
     editor.provider = preset.provider;
+    wireApi = preset.provider === 'anthropic' ? 'anthropic' : 'chat';
     editor.endpoint = preset.endpoint;
     // Presets that do not name a model clear the field instead of leaving a
     // model from a different provider (ARK needs an ep-... or model ID).
@@ -169,20 +229,32 @@
 
   async function saveProfile() {
     if (saving) return;
+    validation = '';
+    if (!editor.model.trim() || !/^https?:\/\//i.test(editor.endpoint.trim())) {
+      validation = t('err.aiEndpointRequired');
+      return;
+    }
+    if (!keyMode && !validHeaders()) {
+      validation = t('err.aiHeadersInvalid');
+      return;
+    }
     saving = true;
-    const token = clearToken ? '' : editor.token !== '' ? editor.token : undefined;
+    const token = !keyMode ? undefined : clearToken ? '' : editor.token !== '' ? editor.token : undefined;
     const ok = await store.saveAiProfile(
       {
         id: editor.id || null,
         name: editor.name,
         provider: editor.provider,
         endpoint: editor.endpoint,
-        model: editor.model
+        model: editor.model,
+        wireApi,
+        requiresOpenaiAuth: keyMode,
+        headers: keyMode ? [] : headers.map(row => ({ name: row.name, value: row.value || null }))
       },
       token
     );
     saving = false;
-    if (ok) editorOpen = false;
+    if (ok) closeEditor();
   }
 
   function providerLabel(provider: string, endpoint: string) {
@@ -261,7 +333,7 @@
 
       <p class="set-section-label" style="margin-top: 22px">{t('settings.ai')}</p>
 
-      <div class="set-group" class:ai-group-off={!store.aiConfig?.enabled}>
+      <div class="set-group">
         <div class="set-card">
         <div class="set-card-info">
           <p class="set-card-title">{t('settings.aiEnableTitle')}</p>
@@ -304,12 +376,13 @@
                     <span class="ai-tag">{providerLabel(profile.provider, profile.endpoint)}</span>
                   </span>
                   <span class="ai-profile-meta">
-                    {endpointHost(profile.endpoint)} · {profile.model}
+                    {endpointHost(profile.endpoint)} · {profile.model}{profile.wireApi === 'responses' ? ' · Responses' : ''}
                   </span>
                 </span>
               </button>
               <span class="ai-key-chip" class:ai-key-ok={profile.hasToken}>
-                {profile.hasToken ? t('settings.aiKeySaved') : t('settings.aiKeyMissing')}
+                {profile.requiresOpenaiAuth === false && profile.hasToken
+                  ? t('settings.aiHeaders') : profile.hasToken ? t('settings.aiKeySaved') : t('settings.aiKeyMissing')}
               </span>
               <button
                 type="button"
@@ -336,8 +409,13 @@
           </button>
         </div>
 
+        {#if store.aiConfig?.hasToken && store.aiConfig.enabled && !editorOpen}
+          <button class="ai-add ai-test" type="button" disabled={testing} onclick={testProfile}>
+            {t('settings.aiTest')}{testing ? '…' : ''}
+          </button>
+        {/if}
         {#if editorOpen}
-          <div class="ai-editor">
+          <div class="ai-editor" oninput={() => (validation = '')}>
             <p class="ai-label">{t('settings.aiProvider')}</p>
             <select
               class="ai-input"
@@ -347,6 +425,11 @@
                 presetLabel = event.currentTarget.value;
                 const preset = presets.find((item) => item.label === presetLabel);
                 if (preset) applyPreset(preset);
+                else {
+                  editor.provider = 'custom';
+                  editor.endpoint = '';
+                  editor.model = '';
+                }
               }}
             >
               <option value="">{t('settings.aiPresetCustom')}</option>
@@ -364,11 +447,23 @@
               autocomplete="off"
             />
 
+            <p class="ai-label">{t('settings.aiWire')}</p>
+            <select class="ai-input ai-wire" aria-label={t('settings.aiWire')} value={wireApi}
+              onchange={(event) => {
+                wireApi = event.currentTarget.value as AiWireApi;
+                const suffix = { chat: 'chat/completions', responses: 'responses', anthropic: 'messages' }[wireApi];
+                editor.endpoint = editor.endpoint.replace(/\/(chat\/completions|responses|messages)\/?(?=[?#]|$)/i, '/' + suffix);
+              }}>
+              <option value="chat">Chat Completions</option>
+              <option value="responses">Responses</option>
+              <option value="anthropic">Anthropic Messages</option>
+            </select>
+
             <p class="ai-label">{t('settings.aiEndpoint')}</p>
             <input
               type="text"
               class="ai-input"
-              placeholder={t('settings.aiEndpointPh')}
+              placeholder={wireApi === 'responses' ? 'https://example.com/responses' : t('settings.aiEndpointPh')}
               bind:value={editor.endpoint}
               spellcheck="false"
               autocomplete="off"
@@ -384,31 +479,64 @@
               autocomplete="off"
             />
 
-            <p class="ai-label">
-              {t('settings.aiToken')}
-              <span class="ai-token-state" class:ai-token-ok={editor.hasToken && !clearToken}>
-                {editor.hasToken && !clearToken
-                  ? t('settings.aiTokenSaved')
-                  : t('settings.aiTokenNone')}
-              </span>
-            </p>
-            <input
-              type="password"
-              class="ai-input"
-              placeholder={t('settings.aiTokenPh')}
-              bind:value={editor.token}
-              spellcheck="false"
-              autocomplete="off"
-            />
-            {#if editor.hasToken}
-              <label class="ai-clear">
-                <input type="checkbox" bind:checked={clearToken} />
-                {t('settings.aiTokenClear')}
-              </label>
+            <p class="ai-label">{t('settings.aiAuth')}</p>
+            <select class="ai-input ai-auth" aria-label={t('settings.aiAuth')} value={keyMode ? 'key' : 'headers'}
+              onchange={(event) => {
+                keyMode = event.currentTarget.value === 'key';
+                validation = '';
+                if (!keyMode && !headers.length) headers = [{ name: '', value: '' }];
+              }}>
+              <option value="key">API Key</option>
+              <option value="headers">{t('settings.aiHeaders')}</option>
+            </select>
+            {#if store.aiConfig?.profiles.some(p => p.id === editor.id && (p.requiresOpenaiAuth !== false) !== keyMode)}
+              <p class="ai-consent">{t('settings.aiAuthSwitch')}</p>
             {/if}
+            {#if keyMode}
+              <p class="ai-label">
+                {t('settings.aiToken')}
+                <span class="ai-token-state" class:ai-token-ok={editor.hasToken && !clearToken}>
+                  {editor.hasToken && !clearToken
+                    ? t('settings.aiTokenSaved')
+                    : t('settings.aiTokenNone')}
+                </span>
+              </p>
+              <input
+                type="password"
+                class="ai-input"
+                placeholder={t('settings.aiTokenPh')}
+                bind:value={editor.token}
+                spellcheck="false"
+                autocomplete="off"
+              />
+              {#if editor.hasToken}
+                <label class="ai-clear">
+                  <input type="checkbox" bind:checked={clearToken} />
+                  {t('settings.aiTokenClear')}
+                </label>
+              {/if}
+            {:else}
+              <p class="ai-consent">{t('settings.aiHeaderHint')}</p>
+              {#each headers as row, index}
+                <div class="ai-header-row">
+                  <input class="ai-input" type="text" placeholder={t('settings.aiHeaderName')}
+                    aria-label={t('settings.aiHeaderName')} autocomplete="off" autocapitalize="none"
+                    spellcheck="false" onpaste={checkHeaderPaste} bind:value={row.name} />
+                  <input class="ai-input" type="password" aria-label={t('settings.aiHeaderValue')}
+                    placeholder={retained(row) ? '••••••••' : t('settings.aiHeaderValue')}
+                    autocomplete="new-password" spellcheck="false" onpaste={checkHeaderPaste} bind:value={row.value} />
+                  <button class="ai-mini ai-mini-danger" type="button" aria-label={t('settings.aiHeaderRemove')}
+                    onclick={() => headers.splice(index, 1)}><Icon name="trash" size={12} /></button>
+                </div>
+              {/each}
+              <button class="ai-add ai-header-add" type="button" onclick={() => headers.push({ name: '', value: '' })}>
+                + {t('settings.aiHeaderAdd')}
+              </button>
+            {/if}
+            {#if validation}<p role="alert" class="ai-validation">{validation}</p>{/if}
 
             <div class="ai-editor-actions">
-              <button type="button" class="btn btn-ghost btn-sm" onclick={() => (editorOpen = false)}>
+              <button type="button" class="btn btn-ghost btn-sm" onclick={closeEditor}>
                 {t('settings.ruleCancel')}
               </button>
               <button type="button" class="btn btn-sm" disabled={saving} onclick={saveProfile}>
@@ -772,9 +900,6 @@
     box-shadow: 0 0 0 3px color-mix(in oklch, var(--color-violet) 16%, transparent);
   }
 
-  .ai-group-off {
-    opacity: 0.45;
-  }
   .ai-config-cell {
     flex-direction: column;
     align-items: stretch;
@@ -804,6 +929,22 @@
   .ai-input:focus {
     border-color: var(--color-violet);
     box-shadow: 0 0 0 3px color-mix(in oklch, var(--color-violet) 16%, transparent);
+  }
+  .ai-header-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 24px;
+    gap: 6px;
+    align-items: center;
+  }
+  .ai-header-row .ai-input {
+    min-width: 0;
+    margin: 0;
+    padding: 0 7px;
+  }
+  .ai-validation {
+    margin: 0;
+    font-size: 12px;
+    color: var(--color-danger);
   }
   .ai-token-state {
     font-size: 10px;

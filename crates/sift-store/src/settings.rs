@@ -291,6 +291,19 @@ impl AnalysisSettings {
     }
 }
 
+/// Absent on older profiles, where Claude was detected by provider/host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiWireApi {
+    Chat,
+    Responses,
+    Anthropic,
+}
+
+fn default_key_auth() -> bool {
+    true
+}
+
 /// One selectable AI provider configuration.
 ///
 /// Every profile keeps its own endpoint, model and API key (the adapter stores
@@ -305,6 +318,11 @@ pub struct AiProfile {
     pub provider: String,
     pub endpoint: String,
     pub model: String,
+    #[serde(default, alias = "wire_api")]
+    pub wire_api: Option<AiWireApi>,
+    /// False selects only the private header file. Values never enter settings.
+    #[serde(default = "default_key_auth", alias = "requires_openai_auth")]
+    pub requires_openai_auth: bool,
     /// Optional per-profile key variable; falls back to the global one.
     #[serde(default)]
     pub api_key_env: String,
@@ -314,6 +332,20 @@ pub struct AiProfile {
 pub const MAX_AI_PROFILES: usize = 12;
 
 impl AiProfile {
+    pub fn protocol(&self) -> AiWireApi {
+        self.wire_api.unwrap_or_else(|| {
+            if matches!(
+                self.provider.to_ascii_lowercase().as_str(),
+                "anthropic" | "claude"
+            ) || self.endpoint.to_ascii_lowercase().contains("anthropic.com")
+            {
+                AiWireApi::Anthropic
+            } else {
+                AiWireApi::Chat
+            }
+        })
+    }
+
     fn normalized(self) -> Option<Self> {
         let id = self.id.trim().to_string();
         let endpoint = self.endpoint.trim().to_string();
@@ -332,6 +364,8 @@ impl AiProfile {
             provider: self.provider.trim().to_ascii_lowercase(),
             endpoint,
             model,
+            wire_api: self.wire_api,
+            requires_openai_auth: self.requires_openai_auth,
             api_key_env: self.api_key_env.trim().to_string(),
         })
     }
@@ -413,9 +447,15 @@ impl AiSettings {
                 .is_some_and(|profile| !profile.endpoint.is_empty() && !profile.model.is_empty())
     }
 
-    /// Read the API key from the environment, if configured.
+    /// Read the active profile's API key from the environment, if configured.
     pub fn api_key_from_env(&self) -> Option<String> {
-        let profile = self.active()?;
+        self.profile_key_from_env(self.active()?)
+    }
+
+    pub fn profile_key_from_env(&self, profile: &AiProfile) -> Option<String> {
+        if !profile.requires_openai_auth {
+            return None;
+        }
         let name = if profile.api_key_env.trim().is_empty() {
             self.api_key_env.trim()
         } else {
@@ -443,6 +483,8 @@ impl AiSettings {
                 provider: self.provider.trim().to_ascii_lowercase(),
                 endpoint: self.endpoint.trim().to_string(),
                 model: self.model.trim().to_string(),
+                wire_api: None,
+                requires_openai_auth: true,
                 api_key_env: self.api_key_env.trim().to_string(),
             });
         }
@@ -585,6 +627,29 @@ mod tests {
     }
 
     #[test]
+    fn old_profiles_preserve_key_auth_and_protocol_inference() {
+        for (provider, expected) in [("ark", AiWireApi::Chat), ("claude", AiWireApi::Anthropic)] {
+            let profile: AiProfile = serde_json::from_value(serde_json::json!({
+                "id":"old","name":"Old","provider":provider,
+                "endpoint":"https://example.invalid/v1","model":"m"
+            }))
+            .unwrap();
+            assert!(profile.requires_openai_auth);
+            assert_eq!(profile.protocol(), expected);
+        }
+        let migrated = AiSettings {
+            provider: "openai".into(),
+            endpoint: "https://example.invalid".into(),
+            model: "m".into(),
+            ..Default::default()
+        }
+        .normalized();
+        let profile = migrated.active().unwrap();
+        assert!(profile.requires_openai_auth);
+        assert_eq!(profile.protocol(), AiWireApi::Chat);
+    }
+
+    #[test]
     fn remote_use_requires_both_enablement_and_consent() {
         let mut ai = AiSettings {
             enabled: true,
@@ -595,6 +660,8 @@ mod tests {
                 provider: "openai".into(),
                 endpoint: "https://example.test/v1/chat".into(),
                 model: "m".into(),
+                wire_api: None,
+                requires_openai_auth: true,
                 api_key_env: String::new(),
             }],
             ..AiSettings::default()

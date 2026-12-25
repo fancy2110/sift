@@ -11,6 +11,9 @@
 //! engine is identical above this seam. The fast path is verified against the
 //! portable path by tests that run on a real directory tree.
 
+mod scoped;
+pub use scoped::PreviewRoot;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -653,6 +656,30 @@ pub fn read_chunked(
     want_physical: bool,
     buffer: &mut BulkBuffer,
     limit: usize,
+    emit: impl FnMut(Vec<RawEntry>) -> bool,
+) -> ReadOutcome {
+    read_pages(preopened, path, want_physical, buffer, limit, true, emit)
+}
+
+/// Size-only walks never queue child descriptors. Avoid opening every child
+/// just to drop its descriptor and reopen the path on the next iteration.
+pub fn read_chunked_untracked(
+    path: &Path,
+    want_physical: bool,
+    buffer: &mut BulkBuffer,
+    limit: usize,
+    emit: impl FnMut(Vec<RawEntry>) -> bool,
+) -> Result<Vec<RawEntry>, ReadErrorKind> {
+    read_pages(None, path, want_physical, buffer, limit, false, emit).entries
+}
+
+fn read_pages(
+    preopened: Option<i32>,
+    path: &Path,
+    want_physical: bool,
+    buffer: &mut BulkBuffer,
+    limit: usize,
+    preopen_children: bool,
     mut emit: impl FnMut(Vec<RawEntry>) -> bool,
 ) -> ReadOutcome {
     #[cfg(target_os = "macos")]
@@ -673,9 +700,11 @@ pub fn read_chunked(
         let entries =
             macos::read_chunks(dir_fd, want_physical, &mut buffer.inner, limit, &mut emit)
                 .map_err(|err| err.into_io());
-        // Preopen children even if the bulk read failed; the entries list is
-        // simply empty in that case.
-        let pairs = open_child_dirs(dir_fd, entries.as_ref().map(Vec::as_slice).unwrap_or(&[]));
+        let pairs = if preopen_children {
+            open_child_dirs(dir_fd, entries.as_deref().unwrap_or_default())
+        } else {
+            Vec::new()
+        };
         close_raw_fd(dir_fd);
         ReadOutcome {
             entries: entries.map_err(|err| classify_io_error_at(&err, path)),
@@ -685,7 +714,7 @@ pub fn read_chunked(
     #[cfg(not(target_os = "macos"))]
     {
         debug_assert!(preopened.is_none(), "fd support exists only on macOS");
-        let _ = buffer;
+        let _ = (buffer, preopen_children);
         let entries = DirReader::portable_chunks(path, want_physical, limit, &mut emit)
             .map(|reader| reader.into_parts().1)
             .map_err(|err| classify_io_error_at(&err, path));
@@ -1410,7 +1439,7 @@ mod macos {
                         let data_start = (ref_pos as i64 + offset as i64) as usize;
                         let end = data_start
                             .checked_add(len as usize)
-                            .filter(|&end| end <= buf.len())
+                            .filter(|&end| data_start >= cursor.pos && end <= group_end)
                             .ok_or(BulkError::Fallback("name out of bounds"))?;
                         let raw = &buf[data_start..end];
                         let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
@@ -1478,6 +1507,9 @@ mod macos {
 
         let next = group_end;
         let name = name.ok_or(BulkError::Fallback("entry without name"))?;
+        if name.is_empty() || name.contains(&0) || name.contains(&b'/') || obj_type == 0 {
+            return Err(BulkError::Fallback("invalid directory entry"));
+        }
 
         Ok((
             RawEntry {

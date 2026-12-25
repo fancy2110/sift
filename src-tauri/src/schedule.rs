@@ -124,6 +124,10 @@ fn run(app: AppHandle) {
             | SchedAction::SkipMissed { day_key } => day_key.clone(),
         };
 
+        let scans = app.state::<ScanManager>();
+        if scans.is_running() || scans.quick.active() {
+            continue; // Leave the slot unstamped for the next tick.
+        }
         // Stamp before running: a crash during a multi-minute scan must not
         // make the next wake-up start a second unattended cleanup.
         let stamped = day_key.clone();
@@ -163,6 +167,10 @@ fn run_enabled_cleanup_rules(
     (matches, removed)
 }
 
+pub(crate) fn daily_current(manager: &ScanManager, epoch: u64, mount: &Path) -> bool {
+    manager.formal_complete(epoch) && manager.last_root().as_deref() == Some(mount)
+}
+
 /// Perform one scheduled scan → analyse → cleanup pass.
 fn run_daily(app: &AppHandle) -> Result<(), String> {
     let manager = app.state::<ScanManager>();
@@ -174,9 +182,7 @@ fn run_daily(app: &AppHandle) -> Result<(), String> {
         .ok_or_else(|| "err.noDiskSelected".to_string())?;
 
     let mount = system_volume.mount_point.to_string_lossy().into_owned();
-    if !manager.is_running() {
-        crate::scanner::start_scan_with(app, &manager, mount.clone(), mount)?;
-    }
+    let epoch = crate::scanner::start_daily(app, &manager, mount.clone())?;
 
     let mut waited = 0;
     while manager.is_running() {
@@ -187,7 +193,14 @@ fn run_daily(app: &AppHandle) -> Result<(), String> {
         }
     }
 
+    let current = || daily_current(&manager, epoch, Path::new(&mount));
+    if !current() {
+        return Err("home.scan.outdated".into());
+    }
     crate::analyze::analyze_current_with(&services, &manager)?;
+    if !current() {
+        return Err("home.scan.outdated".into());
+    }
 
     // The switch decides the outcome: off means "analyse and wait", on means
     // "execute the approved cleanup and record it in history".
@@ -218,7 +231,10 @@ fn run_daily(app: &AppHandle) -> Result<(), String> {
     let rules = services.store.settings().monitor.cleanup_rules;
     let (rule_matches, _) = run_enabled_cleanup_rules(&services.store, &rules);
 
-    if auto_execute {
+    if !current() {
+        return Err("home.scan.outdated".into());
+    }
+    if auto_execute && manager.cleanup_ready(epoch) {
         let paths = select_approved_paths(
             services.store.cleanable().entries(),
             home.as_deref(),

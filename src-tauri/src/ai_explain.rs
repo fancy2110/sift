@@ -41,18 +41,6 @@ fn language_name(tag: &str) -> &'static str {
     }
 }
 
-fn map_error(error: &str, endpoint: &str) -> String {
-    if error.contains("[timeout]") || error.contains("timed out") {
-        "err.aiTimeout".to_string()
-    } else if error.contains("HTTP 404") {
-        format!("err.aiNotFound|{endpoint}")
-    } else if error.contains("HTTP 401") || error.contains("HTTP 403") {
-        format!("err.aiAuthKeychain|{endpoint}")
-    } else {
-        format!("err.aiRequest|{error}")
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DirVerdictDto {
@@ -82,7 +70,7 @@ pub async fn ai_explain_dir(
     let language = language.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || explain(&store, path, names, ages, &language))
         .await
-        .map_err(|error| format!("err.aiRequest|{error}"))?
+        .map_err(|_| "err.aiRequest|[worker]".to_string())?
 }
 
 fn explain(
@@ -96,37 +84,10 @@ fn explain(
     if !ai.is_usable() {
         return Err("err.aiNotConfigured".into());
     }
-    let profile = ai
-        .active()
-        .cloned()
-        .ok_or_else(|| "err.aiNotConfigured".to_string())?;
-    let endpoint = crate::analyze::normalize_endpoint_for(&profile.endpoint, &profile.provider);
-
     #[cfg(feature = "remote-ai")]
     {
-        let stored_key = match ai.api_key_from_env() {
-            Some(key) => Some(key),
-            None => {
-                let account = crate::credentials::account_for(&profile.id);
-                let mut result = crate::credentials::token_result(&account);
-                if matches!(result, Ok(None)) && profile.id == "default" {
-                    result =
-                        crate::credentials::token_result(crate::credentials::legacy_account());
-                }
-                result.map_err(|error| format!("err.aiKeychain|{error}"))?
-            }
-        };
-        let api_key = stored_key.ok_or_else(|| "err.aiTokenRequired".to_string())?;
-        let config = sift_analyze::LlmConfig::new(
-            profile.provider.clone(),
-            endpoint.clone(),
-            profile.model.clone(),
-            api_key,
-        )
-        .with_consent()
-        .with_language(ai.language.clone())
-        .with_timeout(std::time::Duration::from_secs(120))
-        .with_protocol(crate::analyze::protocol_for(&profile));
+        let config = crate::ai_provider::config(&ai)?
+            .with_timeout(std::time::Duration::from_secs(120));
         let client = sift_analyze::OpenAiCompatibleAdjudicator::new(config)
             .map_err(|error| format!("err.aiRequest|{error}"))?;
 
@@ -154,13 +115,12 @@ fn explain(
             )
         };
         let reply = client
-            .complete(&system, &user)
-            .map_err(|error| map_error(&error.to_string(), &endpoint))?;
+            .complete_json(&system, &user)
+            .map_err(|error| crate::ai_provider::request_error(&error, &ai))?;
         parse_verdicts(&reply)
     }
     #[cfg(not(feature = "remote-ai"))]
     {
-        let _ = (&profile, &endpoint);
         Err("err.aiNotConfigured".into())
     }
 }

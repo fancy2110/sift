@@ -384,14 +384,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
       language: 'zh' as 'zh' | 'en',
       analysisPrompt: '',
       activeProfile: '',
-      profiles: [] as Array<{
-        id: string;
-        name: string;
-        provider: string;
-        endpoint: string;
-        model: string;
-        hasToken: boolean;
-      }>
+      profiles: [] as import('../types').AiProfile[]
     },
     /** Absolute paths "moved to trash"; hidden from later scans. */
     deletedPaths: new Set<string>(),
@@ -535,6 +528,8 @@ export function createMockBackend(bus: EventBus): MockBackend {
     }
   };
 
+  let previewSequence = 2 ** 52;
+  let previewEpoch: number | null = null;
   const invoke = <T>(command: string, args: Record<string, unknown> = {}): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       switch (command) {
@@ -545,7 +540,26 @@ export function createMockBackend(bus: EventBus): MockBackend {
         case 'home_dir':
           resolve('/Users/demo' as unknown as T);
           break;
+        case 'quick_locations':
+          resolve(['/Users/demo/Downloads', '/Users/demo/Desktop', '/Users/demo/Library/Caches'] as T);
+          break;
+        case 'begin_quick_view':
+          previewEpoch = ++previewSequence;
+          resolve(previewEpoch as T);
+          break;
+        case 'close_quick_view':
+          if (previewEpoch === args.epoch) previewEpoch = null;
+          resolve(undefined as T);
+          break;
+        case 'measure_folder': {
+          const row = DIRS.find(([path]) => path === args.root);
+          if (previewEpoch !== args.epoch || !row) { reject('failed'); break; }
+          resolve({ ...args, purpose: 'preview', measuredAt: Date.now(), bytes: row[1], files: FILES[row[0]]?.length ?? 0,
+            matches: 0, denied: 0, awaiting: 0, skipped: 0 } as T);
+          break;
+        }
         case 'start_scan':
+          previewEpoch = null;
           resolve(startScan(String(args.root ?? '/')) as unknown as T);
           break;
         case 'cancel_scan': {
@@ -914,6 +928,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
         }
         case 'clean_paths': {
           const batch = args.batch as import('../review').Review & { permanent: boolean };
+          if (previewEpoch || batch.purpose !== 'formal' || batch.epoch >= 2 ** 52) { reject('err.deleteNotConfirmed'); break; }
           const paths = batch.items.map(item => item.path);
           const results = paths.map((path) => {
             // The mock cancel flag is only true for the batch that follows a
@@ -1229,14 +1244,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
           break;
         }
         case 'save_ai_profile': {
-          const draft = args.profile as {
-            id: string | null;
-            name: string;
-            provider: string;
-            endpoint: string;
-            model: string;
-            token: string | null;
-          };
+          const draft = args.profile as import('../ipc').AiProfileDraft & {token: string | null};
           const id = draft.id || `profile-${state.ai.profiles.length + 1}`;
           const existing = state.ai.profiles.find((profile) => profile.id === id);
           const profile = {
@@ -1245,9 +1253,13 @@ export function createMockBackend(bus: EventBus): MockBackend {
             provider: draft.provider,
             endpoint: draft.endpoint,
             model: draft.model,
-            hasToken:
-              draft.token === null
-                ? (existing?.hasToken ?? false)
+            wireApi: draft.wireApi,
+            requiresOpenaiAuth: draft.requiresOpenaiAuth,
+            headerNames: draft.headers.map(field => field.name),
+            hasToken: !draft.requiresOpenaiAuth
+              ? draft.headers.length > 0
+              : draft.token === null
+                ? (existing?.requiresOpenaiAuth !== false && !!existing?.hasToken)
                 : draft.token !== ''
           };
           const creating = !state.ai.profiles.some((item) => item.id === id);

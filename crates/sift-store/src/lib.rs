@@ -57,8 +57,8 @@ pub use routines::{
     suggestion_key, RoutineDoc, RoutineEntry, RoutineList, RoutineMode, DEFAULT_ROUTINE_CAP,
 };
 pub use settings::{
-    AiProfile, AiSettings, AnalysisSettings, AutoCleanMode, CleanupRule, MonitorSettings, Settings,
-    MAX_AI_PROFILES,
+    AiProfile, AiSettings, AiWireApi, AnalysisSettings, AutoCleanMode, CleanupRule, MonitorSettings,
+    Settings, MAX_AI_PROFILES,
 };
 pub use store::{Store, StoreChange};
 pub use verdicts::{VerdictRecord, VerdictTable, DEFAULT_VERDICT_CAP};

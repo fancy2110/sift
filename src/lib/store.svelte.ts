@@ -19,6 +19,7 @@ import {
   aiRoutine as apiAiRoutine,
   getAiConfig,
   saveAiProfile,
+  type AiProfileDraft,
   saveRoutineDraft as apiSaveRoutineDraft,
   selectAiProfile,
   deleteAiProfile,
@@ -81,7 +82,6 @@ import {
 import { findSurvivingAncestor, prunedSizeDeltas } from './tree-prune';
 import type {
   AiConfig,
-  AiProfile,
   AiRoutineDraft,
   Finding,
   HistoryEntry,
@@ -267,6 +267,9 @@ class AppStore {
     items: Record<string, { verdict: string; purpose: string }>;
   }>({ loading: false, error: '', summary: '', items: {} });
 
+  quickView = $state<'locations' | 'picker' | null>(null);
+  get formalEpoch() { return this.scanEpoch; }
+
   scanPhase = $state<'idle' | 'scanning' | 'cancelling' | 'stopped' | 'failed' | 'completed'>('idle');
   analysisPhase = $state<'pending' | 'analyzing' | 'ready' | 'error'>('pending');
   previousScan = $state<{ root: string; files: number; bytes: number; partial: boolean } | null>(null);
@@ -419,14 +422,14 @@ class AppStore {
   }
 
   get canClean() {
-    return this.scanPhase === 'completed' && !!this.scanEpoch && !!this.scopePath &&
+    return !this.quickView && this.scanPhase === 'completed' && this.scanEpoch > 0 && this.scanEpoch < 2 ** 52 && !!this.scopePath &&
       this.analysisPhase === 'ready' && !this.analysisStale && !this.partialScan &&
       this.uncertainEpoch !== this.scanEpoch && !this.cleaning;
   }
 
   eligible(path: string) {
     const root = this.scopePath;
-    if (!root || root === path || !pathIsWithin(path, root)) return false;
+    if (this.quickView || !root || root === path || !pathIsWithin(path, root)) return false;
     return !this.volumes.some(v => v.mountPoint !== root && pathIsWithin(v.mountPoint, root)
         && pathIsWithin(path, v.mountPoint)) &&
       !this.isProtected(path) && !this.protectedPaths.some(root => pathIsWithin(root, path));
@@ -440,7 +443,7 @@ class AppStore {
     const candidates = this.candidates;
     if (!this.canClean || !candidates.length || candidates.some(item => !this.eligible(item.path))) return null;
     const items = uniqueTargets(candidates);
-    return { epoch: this.scanEpoch, revision: this.revision, setting: this.cleanupMethod,
+    return { purpose: 'formal', epoch: this.scanEpoch, revision: this.revision, setting: this.cleanupMethod,
       root: this.scopePath!, items: $state.snapshot(items), merged: candidates.length - items.length };
   }
 
@@ -758,7 +761,7 @@ class AppStore {
   }
 
   private adoptSnapshot(s:ScanSubscription) {
-    if (this.early || !s.epoch || (s.epoch !== this.scanEpoch && s.epoch <= this.lastEpoch)) return;
+    if (this.early || !s.epoch || s.epoch >= 2 ** 52 || (s.epoch !== this.scanEpoch && s.epoch <= this.lastEpoch)) return;
     const switched = this.scanEpoch !== s.epoch;
     if (switched) {
       this.generation++;
@@ -828,6 +831,7 @@ class AppStore {
     if (this.browserMode) this.toast(t('toast.browserMode'), 'info');
 
     window.addEventListener('focus', () => {
+      if (this.quickView) return;
       const path = this.explorerPath || this.currentNodePath || this.scopePath;
       if (path && this.view === 'sub' && this.subTab === 'explorer') this.focusExplorer(path, true);
       else if (path && this.scanEpoch) void watchFs(path, true);
@@ -922,6 +926,7 @@ class AppStore {
   }
 
   private async requestScan(id: string | null, root: string) {
+    this.quickView = null;
     if (this.scanPrompt || this.switching || this.cleaning || this.scanPhase === 'cancelling' ||
         (this.scanning && this.scopePath === root)) return;
     if (this.scanning || this.selectedIds.size || (this.scopePath && this.scopePath !== root)) {
@@ -978,6 +983,7 @@ class AppStore {
     try {
       this.starting = startScan(root, root);
       epoch = await this.starting;
+      if (!(epoch > 0 && epoch < 2 ** 52)) throw 'home.scan.failed';
       if (generation !== this.generation) return;
     } catch (error) {
       if (generation !== this.generation) return;
@@ -1059,6 +1065,7 @@ class AppStore {
       const { files, bytes } = this.progress;
       this.previousScan = { root: this.scopePath, files, bytes, partial: this.partialScan };
     }
+    this.quickView = null;
     this.scanEndedAt = null;
     this.scanPhase = 'scanning';
     this.scanError = '';
@@ -2257,13 +2264,7 @@ class AppStore {
    * so the sheet can stay open for correction.
    */
   async saveAiProfile(
-    draft: {
-      id: string | null;
-      name: string;
-      provider: string;
-      endpoint: string;
-      model: string;
-    },
+    draft: AiProfileDraft,
     token?: string,
   ): Promise<boolean> {
     try {
@@ -2321,7 +2322,7 @@ class AppStore {
   // ---- deletion ----
 
   async clean(review: Review, permanent: boolean) {
-    if (!review || !this.matches(review) || (permanent && review.setting !== 'delete') ||
+    if (this.quickView || !review || review.purpose !== 'formal' || !this.matches(review) || (permanent && review.setting !== 'delete') ||
         (!permanent && review.items.some(item => !recyclable(item)))) return;
     const targets = review.items;
     const method = permanent ? 'delete' : 'trash';

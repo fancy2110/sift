@@ -4,6 +4,7 @@ import { isTauri } from './runtime';
 import type {
   SizeQuality,
   AiConfig,
+  AiWireApi,
   AiRoutineDraft,
   AnalysisSummary,
   MonitorStatus,
@@ -105,6 +106,35 @@ export function listVolumes(): Promise<VolumeInfo[]> {
 export function homeDir(): Promise<string | null> {
   return call<string | null>('home_dir');
 }
+
+/** Quick views have their own epoch space, no subscriptions and no Store writes.
+ * Missing coverage is always nullable. No per-path cleanup payload crosses IPC. */
+export interface Measurement {
+  purpose: 'preview';
+  epoch: number;
+  revision: number;
+  root: string;
+  measuredAt: number;
+  bytes: number | null;
+  files: number | null;
+  matches: number | null;
+  denied: number;
+  awaiting: number;
+  skipped: number;
+}
+
+export const quickLocations = () => call<string[]>('quick_locations');
+// Preserve activation order across a rapid close/reopen, even if the first
+// activation is still waiting on the native start gate.
+let activating: Promise<unknown> = Promise.resolve();
+export function beginQuickView(formalEpoch: number) {
+  const next = activating.then(() => call<number>('begin_quick_view', { formalEpoch }));
+  activating = next.catch(() => undefined);
+  return next;
+}
+export const closeQuickView = (epoch: number) => call<void>('close_quick_view', { epoch });
+export const measureFolder = (epoch: number, revision: number, root: string) =>
+  call<Measurement>('measure_folder', { epoch, revision, root });
 
 export function startScan(root: string, focus: string): Promise<number> {
   // Returns the scan epoch (P0-7); the mock transport reports the same shape.
@@ -452,10 +482,11 @@ export function onReviewRequested(cb: () => void) {
 
 export function cleanPaths(review: import('./review').Review, permanent: boolean):
     Promise<{ method: import('./review').Method; results: DeleteResultItem[] }> {
-  const { epoch, revision, root, setting } = review;
+  const { purpose, epoch, revision, root, setting } = review;
+  if (purpose !== 'formal' || !(epoch > 0 && epoch < 2 ** 52)) return Promise.reject('err.deleteNotConfirmed');
   const items = review.items.map(({ path, fingerprint, size, isDir, safety }) =>
     ({ path, fingerprint, size, isDir, safety }));
-  return call('clean_paths', { batch: { epoch, revision, root, setting, items, permanent } });
+  return call('clean_paths', { batch: { purpose, epoch, revision, root, setting, items, permanent } });
 }
 
 /** Ask a running interactive cleanup to stop after its current item. */
@@ -586,6 +617,9 @@ export interface AiProfileDraft {
   provider: string;
   endpoint: string;
   model: string;
+  wireApi: AiWireApi;
+  requiresOpenaiAuth: boolean;
+  headers: { name: string; value: string | null }[];
 }
 
 /**

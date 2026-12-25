@@ -218,6 +218,9 @@ pub(crate) fn analyze_current_with(
     manager: &ScanManager,
 ) -> Result<AnalysisSummaryDto, String> {
     let epoch = manager.epoch();
+    if manager.quick.active() || !crate::quick_view::ScanPurpose::Formal.formal(epoch) {
+        return Err("err.noScanYet".into());
+    }
     let tree = manager
         .last_tree()
         .ok_or_else(|| "err.noScanYet".to_string())?;
@@ -518,6 +521,8 @@ pub struct ReviewedItem {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewedBatch {
+    #[serde(default)]
+    purpose: crate::quick_view::ScanPurpose,
     revision: u64,
     epoch: u64,
     root: PathBuf,
@@ -533,13 +538,20 @@ pub struct CleanupReceipt {
 }
 
 impl ReviewedBatch {
+    fn admitted(&self, manager: &ScanManager) -> bool {
+        self.purpose.formal(self.epoch)
+            && manager.cleanup_ready(self.epoch)
+            && manager.last_root().as_ref() == Some(&self.root)
+    }
+
     fn validate(
         &self,
         report: &HashMap<PathBuf, ReportItem>,
         setting: &str,
         protected: &[String],
     ) -> Result<Vec<String>, String> {
-        if self.items.is_empty()
+        if !self.purpose.formal(self.epoch)
+            || self.items.is_empty()
             || setting != self.setting
             || (self.permanent && setting != "delete")
         {
@@ -589,6 +601,14 @@ impl Drop for CleanupGuard<'_> {
     }
 }
 
+fn cleanup_scope_verified(folders: &sift_store::FolderIndex, root: &std::path::Path) -> bool {
+    root.to_str().is_some_and(|path| {
+        let view = folders.size(path);
+        view.exact && view.verified
+    }) && folders.rejected_under(root).is_empty()
+        && !folders.analysis_blocked()
+}
+
 /// Admit a reviewed snapshot on the blocking worker. Never re-read the
 /// removal method or substitute a remembered verdict after admission.
 #[tauri::command]
@@ -601,16 +621,10 @@ pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<Cleanup
         let cancel = sift_platform::trash::TrashCancel::new();
         let (report, paths) = {
             let _gate = manager.start_gate.lock().unwrap();
-            if !manager.cleanup_ready(batch.epoch)
-                || manager.last_root().as_ref() != Some(&batch.root)
+            if !batch.admitted(&manager)
                 || watch.stale.load(Ordering::Acquire)
                 || watch.revision.load(Ordering::Acquire) != batch.revision
-                || !store
-                    .folders()
-                    .size(batch.root.to_str().ok_or("err.deleteNotConfirmed")?)
-                    .exact
-                || !store.folders().rejected_under(&batch.root).is_empty()
-                || store.folders().analysis_blocked()
+                || !cleanup_scope_verified(&store.folders(), &batch.root)
             {
                 return Err("home.scan.outdated".into());
             }
@@ -1079,6 +1093,9 @@ pub fn mark_path(
 ) -> Result<FindingDto, String> {
     use sift_core::deletable::classify_with_permissions;
 
+    if manager.quick.active() {
+        return Err("err.deleteNotConfirmed".into());
+    }
     let as_path = PathBuf::from(&path);
     let verdict = classify_with_permissions(&as_path);
     if !verdict.is_yes() {
@@ -1263,7 +1280,7 @@ pub async fn ai_prompt(
     let store = Arc::clone(&services.store);
     tauri::async_runtime::spawn_blocking(move || ai_prompt_blocking(&store, prompt))
         .await
-        .map_err(|error| format!("err.aiRequest|{error}"))?
+        .map_err(|_| "err.aiRequest|[worker]".to_string())?
 }
 
 fn ai_prompt_blocking(store: &sift_store::Store, prompt: String) -> Result<String, String> {
@@ -1278,43 +1295,18 @@ fn ai_prompt_blocking(store: &sift_store::Store, prompt: String) -> Result<Strin
     if !ai.is_usable() {
         return Err("err.aiNotConfigured".into());
     }
-    let profile = ai
-        .active()
-        .cloned()
-        .ok_or_else(|| "err.aiNotConfigured".to_string())?;
-
     #[cfg(feature = "remote-ai")]
     {
-        let env_key = ai.api_key_from_env();
-        let from_env = env_key.is_some();
-        let stored_key = match env_key {
-            Some(key) => Some(key),
-            None => {
-                let account = crate::credentials::account_for(&profile.id);
-                let mut result = crate::credentials::token_result(&account);
-                if matches!(result, Ok(None)) && profile.id == "default" {
-                    result =
-                        crate::credentials::token_result(crate::credentials::legacy_account());
-                }
-                result.map_err(|error| format!("err.aiKeychain|{error}"))?
-            }
-        };
-        let api_key = stored_key.ok_or_else(|| "err.aiTokenRequired".to_string())?;
-        let plan_key = api_key.trim_start().to_ascii_lowercase().starts_with("ark-");
-        let api_key_for_retry = api_key.clone();
-        let config_endpoint = normalize_endpoint_for(&profile.endpoint, &profile.provider);
-        let config = sift_analyze::LlmConfig::new(
-            profile.provider.clone(),
-            config_endpoint.clone(),
-            profile.model.clone(),
-            api_key,
-        )
-        .with_consent()
-        .with_language(ai.language.clone())
-        // A thinking model can exceed 45 s on a longer prompt; the UI has its
-        // own busy state, so waiting longer is better than failing.
-        .with_timeout(std::time::Duration::from_secs(120))
-        .with_protocol(protocol_for(&profile));
+        let profile = ai.active().ok_or("err.aiNotConfigured")?;
+        let config =
+            crate::ai_provider::config(&ai)?.with_timeout(std::time::Duration::from_secs(120));
+        let config_endpoint = config.endpoint.clone();
+        let plan_key = config.protocol == sift_analyze::Protocol::OpenAi
+            && config
+                .api_key
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("ark-");
         let client = sift_analyze::OpenAiCompatibleAdjudicator::new(config)
             .map_err(|error| format!("err.aiRequest|{error}"))?;
         let system = "You are the built-in assistant of Sift, a disk space manager. Answer concisely in the user's language with practical, safe advice. You cannot delete files yourself and must never claim to have done so; suggest which Sift features or steps the user can use instead.";
@@ -1324,24 +1316,19 @@ fn ai_prompt_blocking(store: &sift_store::Store, prompt: String) -> Result<Strin
             let plan_endpoint = agent_plan_endpoint(&config_endpoint);
             let platform_ark = config_endpoint.contains("ark.cn-beijing.volces.com/api/v3")
                 && !config_endpoint.contains("/api/plan/");
-            if plan_key
-                && platform_ark
-                && (text.contains("HTTP 401") || text.contains("HTTP 403"))
+            if plan_key && platform_ark && (text.contains("HTTP 401") || text.contains("HTTP 403"))
             {
                 if let Some(endpoint) = plan_endpoint {
                     // The user is holding an Agent Plan key but the profile
                     // still points at the platform gateway. Retry once on the
                     // plan route and, if it works, heal the stored profile so
                     // the next request goes straight there.
-                    let retry_config = sift_analyze::LlmConfig::new(
-                        profile.provider.clone(),
-                        endpoint.clone(),
-                        "ark-code-latest".to_string(),
-                        api_key_for_retry,
-                    )
-                    .with_consent()
-                    .with_language(ai.language.clone())
-                    .with_protocol(protocol_for(&profile));
+                    if store.settings().ai != ai {
+                        return Err("err.aiNotConfigured".into());
+                    }
+                    let mut retry_config = client.config().clone();
+                    retry_config.endpoint = endpoint.clone();
+                    retry_config.model = "ark-code-latest".into();
                     if let Ok(retry) = sift_analyze::OpenAiCompatibleAdjudicator::new(retry_config)
                     {
                         if let Ok(recovered) = retry.complete(system, &prompt) {
@@ -1365,30 +1352,13 @@ fn ai_prompt_blocking(store: &sift_store::Store, prompt: String) -> Result<Strin
         }
         answer.map_err(|error| {
             let text = error.to_string();
-            if text.contains("[timeout]") || text.contains("timed out") {
-                "err.aiTimeout".to_string()
-            } else if text.contains("HTTP 404") {
-                let endpoint = normalize_endpoint_for(&profile.endpoint, &profile.provider);
-                format!("err.aiNotFound|{endpoint}")
-            } else if text.contains("HTTP 401") || text.contains("HTTP 403") {
-                // Almost always a key from a different provider: an ARK
-                // endpoint rejects a DeepSeek key and vice versa. Say which
-                // source won so an exported env var is not overlooked.
-                let endpoint =
-                    normalize_endpoint_for(&profile.endpoint, &profile.provider);
-                let platform_ark = endpoint.contains("ark.cn-beijing.volces.com/api/v3")
-                    && !endpoint.contains("/api/plan/");
-                if platform_ark && plan_key {
-                    // `ark-` keys are Agent Plan keys: the platform gateway
-                    // always rejects them, whatever the model.
-                    "err.aiArkPlanKey".to_string()
-                } else if from_env {
-                    format!("err.aiAuthEnv|{endpoint}")
-                } else {
-                    format!("err.aiAuthKeychain|{endpoint}")
-                }
+            if plan_key
+                && config_endpoint.contains("ark.cn-beijing.volces.com/api/v3")
+                && (text.contains("HTTP 401") || text.contains("HTTP 403"))
+            {
+                "err.aiArkPlanKey".to_string()
             } else {
-                format!("err.aiRequest|{text}")
+                crate::ai_provider::request_error(&error, &ai)
             }
         })
     }
@@ -1459,6 +1429,9 @@ pub struct AiProfileDto {
     pub provider: String,
     pub endpoint: String,
     pub model: String,
+    pub wire_api: sift_store::AiWireApi,
+    pub requires_openai_auth: bool,
+    pub header_names: Vec<String>,
     pub has_token: bool,
 }
 
@@ -1472,24 +1445,8 @@ pub struct AiConfigDto {
     pub batch_size: usize,
     /// Extra instructions used when analysing directories.
     pub analysis_prompt: String,
-    /// Whether the active profile has a key (environment or stored).
+    /// Whether the active profile has validly configured credentials.
     pub has_token: bool,
-}
-
-/// Wire protocol for a provider: Anthropic speaks a different API.
-pub(crate) fn protocol_for(profile: &sift_store::AiProfile) -> sift_analyze::Protocol {
-    let provider = profile.provider.to_ascii_lowercase();
-    let anthropic = provider == "anthropic"
-        || provider == "claude"
-        || profile
-            .endpoint
-            .to_ascii_lowercase()
-            .contains("anthropic.com");
-    if anthropic {
-        sift_analyze::Protocol::Anthropic
-    } else {
-        sift_analyze::Protocol::OpenAi
-    }
 }
 
 /// Rewrite an ARK platform endpoint to its Agent Plan gateway.
@@ -1504,42 +1461,23 @@ fn agent_plan_endpoint(endpoint: &str) -> Option<String> {
     ))
 }
 
-fn env_key_for(profile: &sift_store::AiProfile) -> Option<String> {
-    let name = profile.api_key_env.trim();
-    let name = if name.is_empty() {
-        "SIFT_AI_API_KEY"
-    } else {
-        name
-    };
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-}
-
-fn profile_has_token(profile: &sift_store::AiProfile) -> bool {
-    if env_key_for(profile).is_some() {
-        return true;
-    }
-    let account = crate::credentials::account_for(&profile.id);
-    if crate::credentials::has_token(&account) {
-        return true;
-    }
-    // The migrated profile may still hold the pre-profiles key.
-    profile.id == "default"
-        && crate::credentials::has_token(crate::credentials::legacy_account())
-}
-
 fn ai_config_dto(ai: &sift_store::AiSettings) -> AiConfigDto {
     let profiles: Vec<AiProfileDto> = ai
         .profiles
         .iter()
-        .map(|profile| AiProfileDto {
-            id: profile.id.clone(),
-            name: profile.name.clone(),
-            provider: profile.provider.clone(),
-            endpoint: profile.endpoint.clone(),
-            model: profile.model.clone(),
-            has_token: profile_has_token(profile),
+        .map(|profile| {
+            let (has_token, header_names) = crate::ai_provider::status(ai, profile);
+            AiProfileDto {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+                provider: profile.provider.clone(),
+                endpoint: profile.endpoint.clone(),
+                model: profile.model.clone(),
+                wire_api: profile.protocol(),
+                requires_openai_auth: profile.requires_openai_auth,
+                header_names,
+                has_token,
+            }
         })
         .collect();
     let has_token = profiles
@@ -1571,7 +1509,7 @@ pub fn get_ai_config(services: State<'_, AppServices>) -> AiConfigDto {
     ai_config_dto(&services.store.settings().ai)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveAiProfileInput {
     #[serde(default)]
@@ -1582,6 +1520,12 @@ pub struct SaveAiProfileInput {
     pub model: String,
     /// `Some` replaces (empty clears), `None` keeps the stored key.
     pub token: Option<String>,
+    #[serde(alias = "wire_api")]
+    pub wire_api: Option<sift_store::AiWireApi>,
+    #[serde(alias = "requires_openai_auth")]
+    pub requires_openai_auth: Option<bool>,
+    #[serde(default)]
+    pub headers: Vec<crate::ai_provider::HeaderInput>,
 }
 
 /// Create or update one provider configuration and (optionally) its key.
@@ -1590,15 +1534,24 @@ pub fn save_ai_profile(
     services: State<'_, AppServices>,
     profile: SaveAiProfileInput,
 ) -> Result<AiConfigDto, String> {
+    save_profile(&services.store, profile)
+}
+
+fn save_profile(store: &Store, profile: SaveAiProfileInput) -> Result<AiConfigDto, String> {
     let provider = profile.provider.trim().to_ascii_lowercase();
-    let endpoint = normalize_endpoint_for(&profile.endpoint, &provider);
+    let endpoint = profile.endpoint.trim().to_string();
     let model = profile.model.trim().to_string();
     if endpoint.is_empty() || model.is_empty() {
         return Err("err.aiEndpointRequired".to_string());
     }
 
-    let ai = services.store.settings().ai;
-    let id = match profile.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+    let ai = store.settings().ai;
+    let id = match profile
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
         Some(id) => id.to_string(),
         None => {
             if ai.profiles.len() >= sift_store::MAX_AI_PROFILES {
@@ -1607,32 +1560,38 @@ pub fn save_ai_profile(
             next_profile_id(&ai)
         }
     };
-    let account = crate::credentials::account_for(&id);
-    match profile.token.as_deref() {
-        None => {}
-        Some(value) if value.trim().is_empty() => {
-            crate::credentials::delete_token(&account)?;
-        }
-        Some(value) => {
-            crate::credentials::set_token(&account, value.trim())?;
-        }
+    let previous = ai.profiles.iter().find(|p| p.id == id);
+    if profile.id.is_some() && previous.is_none() {
+        return Err("err.aiProfileMissing".into());
     }
-
-    let name = if profile.name.trim().is_empty() {
-        endpoint.clone()
-    } else {
-        profile.name.trim().to_string()
+    let mut updated = sift_store::AiProfile {
+        id: id.clone(),
+        name: profile.name.trim().to_string(),
+        provider,
+        endpoint,
+        model,
+        wire_api: profile
+            .wire_api
+            .or_else(|| previous.and_then(|p| p.wire_api)),
+        requires_openai_auth: profile
+            .requires_openai_auth
+            .unwrap_or_else(|| previous.is_none_or(|p| p.requires_openai_auth)),
+        api_key_env: previous.map(|p| p.api_key_env.clone()).unwrap_or_default(),
     };
-    services.store.update_settings(|settings| {
+    updated.endpoint =
+        crate::ai_provider::endpoint(&updated.endpoint, &updated.provider, updated.protocol());
+    crate::ai_provider::validate_endpoint(&updated.endpoint, updated.requires_openai_auth)?;
+    if updated.name.is_empty() {
+        updated.name = updated.endpoint.clone();
+    }
+    crate::ai_provider::save(
+        &updated,
+        previous,
+        profile.token.as_deref(),
+        profile.headers,
+    )?;
+    store.update_settings(|settings| {
         let ai = &mut settings.ai;
-        let updated = sift_store::AiProfile {
-            id: id.clone(),
-            name,
-            provider,
-            endpoint,
-            model,
-            api_key_env: String::new(),
-        };
         let creating = !ai.profiles.iter().any(|existing| existing.id == id);
         match ai.profiles.iter_mut().find(|existing| existing.id == id) {
             Some(existing) => *existing = updated,
@@ -1645,8 +1604,8 @@ pub fn save_ai_profile(
             ai.active_profile = id.clone();
         }
     });
-    let _ = services.store.flush_if_dirty();
-    Ok(ai_config_dto(&services.store.settings().ai))
+    store.flush_if_dirty().map_err(|_| "err.aiCredentials")?;
+    Ok(ai_config_dto(&store.settings().ai))
 }
 
 /// Switch which configuration requests use.
@@ -1679,7 +1638,9 @@ pub fn delete_ai_profile(
     id: String,
 ) -> Result<AiConfigDto, String> {
     let account = crate::credentials::account_for(&id);
-    let _ = crate::credentials::delete_token(&account);
+    crate::credentials::delete_token(&account).map_err(|_| "err.aiCredentials")?;
+    crate::credentials::delete_token(&crate::credentials::headers_account(&id))
+        .map_err(|_| "err.aiCredentials")?;
     if id == "default" {
         let _ = crate::credentials::delete_token(crate::credentials::legacy_account());
     }
@@ -1712,8 +1673,13 @@ pub fn set_ai_enabled(
         if profile.endpoint.is_empty() || profile.model.is_empty() {
             return Err("err.aiEndpointRequired".to_string());
         }
-        if !profile_has_token(profile) {
-            return Err("err.aiTokenRequired".to_string());
+        if !crate::ai_provider::status(&ai, profile).0 {
+            return Err(if profile.requires_openai_auth {
+                "err.aiTokenRequired"
+            } else {
+                "err.aiHeadersInvalid"
+            }
+            .into());
         }
     }
     services.store.update_settings(|settings| {
@@ -1851,42 +1817,23 @@ fn build_adjudicator(services: &AppServices) -> Box<dyn Adjudicator> {
 
     #[cfg(feature = "remote-ai")]
     {
-        if ai.is_usable() {
-            if let Some(profile) = ai.active() {
-                // Prefer the environment variable; otherwise the token kept
-                // for this profile by the settings sheet.
-                let account = crate::credentials::account_for(&profile.id);
-                let stored_key = ai.api_key_from_env().or_else(|| {
-                    let mut result = crate::credentials::token_result(&account);
-                    if matches!(result, Ok(None)) && profile.id == "default" {
-                        result =
-                            crate::credentials::token_result(crate::credentials::legacy_account());
-                    }
-                    result.ok().flatten()
+        if let Ok(config) = crate::ai_provider::config(&ai) {
+            if let Ok(remote) = sift_analyze::OpenAiCompatibleAdjudicator::new(config) {
+                let store = Arc::clone(&services.store);
+                let signals = sift_analyze::RetrySignals::default().with_consent_check(move || {
+                    let current = store.settings().ai;
+                    current.is_usable() && current.active() == ai.active()
                 });
-                if let Some(api_key) = stored_key {
-                    let config = sift_analyze::LlmConfig::new(
-                        profile.provider.clone(),
-                        normalize_endpoint_for(&profile.endpoint, &profile.provider),
-                        profile.model.clone(),
-                        api_key,
-                    )
-                    .with_consent()
-                    .with_language(ai.language.clone())
-                    .with_batch_size(ai.batch_size)
-                    .with_protocol(protocol_for(profile));
-                    if let Ok(remote) = sift_analyze::OpenAiCompatibleAdjudicator::new(config) {
-                        return Box::new(sift_analyze::HabitAdjudicator::new(
-                            sift_analyze::RoutingAdjudicator::with_remote(
-                                RuleAdjudicator::new(),
-                                remote,
-                                sift_analyze::Guardrails::default(),
-                            ),
-                            services.store.decisions(),
-                            sift_analyze::HabitPolicy::default(),
-                        ));
-                    }
-                }
+                let remote = remote.with_retry_signals(signals);
+                return Box::new(sift_analyze::HabitAdjudicator::new(
+                    sift_analyze::RoutingAdjudicator::with_remote(
+                        RuleAdjudicator::new(),
+                        remote,
+                        sift_analyze::Guardrails::default(),
+                    ),
+                    services.store.decisions(),
+                    sift_analyze::HabitPolicy::default(),
+                ));
             }
         }
     }
@@ -2395,6 +2342,21 @@ mod tests {
     }
 
     #[test]
+    fn scoped_rescan_blocks_cleanup_of_the_previous_root() {
+        let index = sift_store::FolderIndex::default();
+        let root = std::path::Path::new("/scope");
+        index.apply_measured_size("/scope", 8192, true);
+        assert!(cleanup_scope_verified(&index, root));
+        index.apply_measured_size("/scope/leaf", 4096, true);
+        index.finish_memory_scan(&root.join("leaf")).unwrap();
+        assert!(!cleanup_scope_verified(&index, root));
+        index.apply_measured_size("/scope", 4096, false);
+        assert!(!cleanup_scope_verified(&index, root));
+        index.apply_measured_size("/scope", 4096, true);
+        assert!(cleanup_scope_verified(&index, root));
+    }
+
+    #[test]
     fn services_load_without_warnings_on_a_clean_machine() {
         let services = AppServices::new();
         assert!(!services.monitor_running());
@@ -2416,6 +2378,87 @@ mod tests {
             agent_plan_endpoint("https://api.deepseek.com/chat/completions"),
             None
         );
+    }
+
+    #[test]
+    #[cfg(feature = "remote-ai")]
+    fn header_profile_roundtrip_keeps_secrets_out_of_settings_and_ipc() {
+        use crate::credentials::{headers_account, token_result, TEST_DIRECTORY};
+        use serde_json::json;
+        let root =
+            std::env::temp_dir().join(format!("sift-ai-profile-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        TEST_DIRECTORY.set(Some(root.clone()));
+        let data = root.join("store");
+        let (store, _) = Store::open(sift_store::StorePaths::at(&data));
+        store.update_settings(|settings| settings.ai.api_key_env.clear());
+        let assert_no_credentials = || {
+            for entry in std::fs::read_dir(&data).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    let bytes = std::fs::read(path).unwrap();
+                    assert!(!bytes.windows(6).any(|s| s == b"dummy-"));
+                }
+            }
+        };
+        let mut draft = json!({
+            "name":"Test", "provider":"custom", "model":"test", "endpoint":"https://example.invalid/v1/",
+            "requiresOpenaiAuth":false, "wireApi":"responses",
+            "headers":[{"name":"X-User-Api-Key","value":"dummy-secret"}, {"name":"Byted-Authorization","value":"Bearer dummy-token"}]
+        });
+        let save = |value: &serde_json::Value| {
+            save_profile(&store, serde_json::from_value(value.clone()).unwrap())
+        };
+        let dto = save(&draft).unwrap();
+        assert!(dto.has_token && !dto.enabled);
+        assert_eq!(
+            dto.profiles[0].endpoint,
+            "https://example.invalid/v1/responses"
+        );
+        let account = headers_account(&dto.active_profile);
+        let private = token_result(&account).unwrap().unwrap();
+        assert!(private.contains("dummy-secret"));
+        let public = serde_json::to_string(&dto).unwrap();
+        assert!(public.contains("Byted-Authorization"));
+        assert!(!public.contains("dummy"));
+        assert!(!format!("{dto:?}").contains("dummy"));
+        assert!(!serde_json::to_string(&store.settings())
+            .unwrap()
+            .contains("dummy"));
+        assert_no_credentials();
+        assert!(ai_prompt_blocking(&store, "ping".into()).is_err());
+        let mut ai = store.settings().ai;
+        ai.enabled = true;
+        assert!(crate::ai_provider::config(&ai).is_err());
+        ai.consent_granted = true;
+        let config = crate::ai_provider::config(&ai).unwrap();
+        assert!(config.api_key.is_empty());
+        assert_eq!(config.protocol, sift_analyze::Protocol::Responses);
+        assert!(!format!("{config:?}").contains("dummy"));
+
+        draft["id"] = json!(dto.active_profile);
+        draft["headers"] = json!([{"name":"x-user-api-key","value":null}]);
+        let saved = save(&draft).unwrap();
+        assert_eq!(saved.profiles[0].header_names, ["x-user-api-key"]);
+        let private = token_result(&account).unwrap().unwrap();
+        assert!(private.contains("dummy-secret") && !private.contains("dummy-token"));
+        draft["endpoint"] = json!("https://different.invalid");
+        assert_eq!(save(&draft).unwrap_err(), "err.aiHeadersInvalid");
+        draft["headers"] = json!([{"name":"Host","value":"dummy-secret"}]);
+        assert_eq!(save(&draft).unwrap_err(), "err.aiHeadersInvalid");
+        assert_eq!(token_result(&account).unwrap().unwrap(), private);
+
+        draft["headers"] = json!([]);
+        draft["requiresOpenaiAuth"] = json!(true);
+        draft["token"] = json!("dummy-replacement");
+        let saved = save(&draft).unwrap();
+        assert!(saved.has_token && saved.profiles[0].header_names.is_empty());
+        assert!(token_result(&account).unwrap().is_none());
+        assert!(!serde_json::to_string(&saved).unwrap().contains("dummy"));
+        assert_no_credentials();
+        drop(store);
+        TEST_DIRECTORY.set(None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2524,6 +2567,7 @@ mod tests {
             safety: Safety::Review,
         };
         let mut batch = ReviewedBatch {
+            purpose: crate::quick_view::ScanPurpose::Formal,
             revision: 0,
             epoch: 7,
             root: std::env::temp_dir(),
@@ -2539,6 +2583,10 @@ mod tests {
         };
         let report = HashMap::from([(path.clone(), item)]);
         assert!(batch.validate(&report, "trash", &[]).is_ok());
+        batch.purpose = crate::quick_view::ScanPurpose::Preview;
+        assert!(!batch.admitted(&ScanManager::new()));
+        assert!(batch.validate(&report, "trash", &[]).is_err());
+        batch.purpose = crate::quick_view::ScanPurpose::Formal;
         assert!(batch.validate(&report, "delete", &[]).is_err());
         batch.permanent = true;
         assert!(batch.validate(&report, "trash", &[]).is_err());

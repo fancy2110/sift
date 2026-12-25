@@ -65,17 +65,13 @@ impl Packed {
 #[derive(Default)]
 struct Warm {
     focus: String,
-    root: String,
     bytes: usize,
     listings: HashMap<String, Packed>,
 }
 impl Warm {
-    fn page(&mut self, dir: &DirectorySummary, continuation: bool) {
+    fn page(&mut self, dir: &DirectorySummary, continuation: bool, root: &str) {
         let p = &dir.path;
-        if self.root.is_empty() {
-            self.root = p.clone();
-        }
-        let priority = p == &self.root || p == &self.focus;
+        let priority = p == root || p == &self.focus;
         if continuation && !self.listings.contains_key(p) {
             return;
         }
@@ -117,6 +113,8 @@ impl Warm {
 }
 
 pub struct ScanWrite<'a> {
+    // One scan walks a single root. A rejected root never sends a listing.
+    root: Option<String>,
     warm: Warm,
     index: &'a FolderIndex,
     conn: Connection,
@@ -171,6 +169,7 @@ impl FolderIndex {
             ..Default::default()
         };
         Ok(Some(ScanWrite {
+            root: None,
             warm: Warm::default(),
             index: self,
             conn,
@@ -195,7 +194,8 @@ impl ScanWrite<'_> {
         let start = Instant::now();
         let path = &dir.path;
         let page = self.pending.entry(path.clone()).or_default();
-        self.warm.page(dir, page.more);
+        let root = self.root.get_or_insert_with(|| path.clone());
+        self.warm.page(dir, page.more, root);
         let streamed = page.more || dir.more;
         if !page.more {
             self.metrics.directories += 1;
@@ -237,6 +237,12 @@ impl ScanWrite<'_> {
                 if e.is_dir {
                     let child = Path::new(path).join(&e.name);
                     let child = child.to_str().ok_or(rusqlite::Error::InvalidQuery)?;
+                    // A size-only job has no per-path measurements. Drop any
+                    // older subtree (e.g. from a narrower scan) before keeping
+                    // just this edge. Its aggregate is in the measured parent.
+                    if e.untracked {
+                        crate::folder_db::delete_subtree(&self.conn, child)?;
+                    }
                     insert.execute(params![child, path])?;
                     self.metrics.writes += 1;
                     if streamed {
@@ -288,15 +294,16 @@ impl ScanWrite<'_> {
         }
         self.failed = true;
         let start = Instant::now();
+        self.root.get_or_insert_with(|| path.to_owned());
         if let Some(page) = self.pending.remove(path) {
             if page.more {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files,signature)
              VALUES(?1,?2,?3,?3,?4,?5,?6) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,direct_files=excluded.direct_files,signature=excluded.signature")?
-             .execute(params![path,size,exact,self.now,page.direct,page.signature as i64])?;
+             .execute(params![path,size,exact,self.now,page.direct,exact.then_some(page.signature as i64)])?;
         } else {
-            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms")?.execute(params![path,size,exact,self.now])?;
+            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,signature=NULL")?.execute(params![path,size,exact,self.now])?;
         }
         self.metrics.writes += 1;
         self.metrics.write_ns += start.elapsed().as_nanos() as u64;
@@ -308,6 +315,7 @@ impl ScanWrite<'_> {
             return Err(rusqlite::Error::InvalidQuery);
         }
         self.failed = true;
+        self.root.get_or_insert_with(|| path.to_owned());
         self.warm.listings.remove(path);
         if self.pending.remove(path).is_some_and(|p| p.more) {
             return Err(rusqlite::Error::InvalidQuery);
@@ -321,12 +329,28 @@ impl ScanWrite<'_> {
         self.failed = false;
         Ok(())
     }
+    /// Commit a completed engine scan against its requested root. An unreadable
+    /// root may produce no listing, so do not depend on a key-to-path mapping
+    /// from listing events to revoke the previous measurement.
+    pub fn finish_for_root(mut self, root: &str) -> Result<ScanMetrics> {
+        match self.root.as_deref() {
+            None => self.reject(root)?,
+            Some(observed) if observed != root => return Err(rusqlite::Error::InvalidQuery),
+            Some(_) => {}
+        }
+        self.finish()
+    }
+
     pub fn finish(mut self) -> Result<ScanMetrics> {
         if self.failed || !self.pending.is_empty() {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let t = Instant::now();
-        crate::folder_db::recompute_in_transaction(&self.conn)?;
+        // In-scope measurements already include direct files, deduplicated
+        // links and untracked branches. Child rows alone cannot rebuild them.
+        if let Some(root) = &self.root {
+            crate::folder_db::refresh_scan_ancestors(&self.conn, Path::new(root))?;
+        }
         self.metrics.recompute_ns = t.elapsed().as_nanos() as u64;
         let idx = self.index;
         let _view = idx.visibility.write().unwrap();
@@ -385,15 +409,15 @@ mod tests {
     fn bounded_priority_and_no_prefix_on_overflow() {
         let mut warm = Warm::default();
         for i in 0..600 {
-            warm.page(&listing(&format!("/d{i}")), false);
+            warm.page(&listing(&format!("/d{i}")), false, "/d0");
         }
         assert_eq!(warm.listings.len(), 512);
         warm.focus = "/focus".into();
-        warm.page(&listing("/focus"), false);
+        warm.page(&listing("/focus"), false, "/d0");
         assert!(warm.listings.contains_key("/focus"));
         assert!(warm.listings.contains_key("/d0"));
         warm.bytes = 5 << 20;
-        warm.page(&listing("/focus"), true);
+        warm.page(&listing("/focus"), true, "/d0");
         assert!(!warm.listings.contains_key("/focus"));
     }
 
@@ -513,6 +537,143 @@ mod tests {
         assert!(memory.snapshot_dirty());
         assert!(memory.snapshot_to(&t.path().join("good.gz")).unwrap());
     }
+    #[test]
+    #[cfg(unix)]
+    fn partial_scan_cannot_regain_proof_from_a_child_live_update() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        let mut root = listing("/");
+        root.dir_count = 1;
+        root.signature = 123;
+        root.entries.push(sift_core::DirectoryEntry::new(
+            NodeKey::from_path(Path::new("/a")),
+            "a",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        let scan = |exact| {
+            let mut w = index.begin_scan().unwrap().unwrap();
+            w.listed(&root).unwrap();
+            w.listed(&listing("/a")).unwrap();
+            w.sized("/a", 4096, true).unwrap();
+            w.sized("/", 4096, exact).unwrap();
+            w.finish().unwrap();
+        };
+        scan(true);
+        assert_eq!(index.signature("/"), Some((123, 0)));
+        scan(false);
+        assert_eq!(index.signature("/"), None);
+        let sql = Connection::open(&db).unwrap();
+        let signature_cleared = || {
+            sql.query_row(
+                "SELECT signature IS NULL FROM sizes WHERE path='/'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(signature_cleared());
+        let child_event = || {
+            index
+                .reconcile_live(index.live_revision(), vec![("/a".into(), vec![])], &[])
+                .unwrap();
+            assert!(index.size("/a").verified);
+            let after = index.size("/");
+            assert_eq!(after.size, Some(0));
+            assert!(!after.exact && !after.verified);
+            assert_eq!(after.quality, sift_core::SizeQuality::Partial);
+        };
+        assert!(!index.size("/").exact);
+        child_event();
+        assert_eq!(index.signature("/"), None);
+
+        // A pre-fix database can contain a stale signature even if the
+        // corresponding measurement was never verified.
+        for exact in [false, true] {
+            sql.execute(
+                "UPDATE sizes SET exact=?1,verified=0,signature=123 WHERE path='/'",
+                [exact],
+            )
+            .unwrap();
+            assert_eq!(index.signature("/"), None);
+            child_event();
+            assert!(signature_cleared());
+        }
+        scan(true);
+        assert!(index.size("/").verified);
+        // A measurement without a fresh listing cannot borrow its old signature.
+        let mut w = index.begin_scan().unwrap().unwrap();
+        w.sized("/", 0, false).unwrap();
+        w.finish_for_root("/").unwrap();
+        assert!(signature_cleared());
+        child_event();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scoped_proof_is_atomic_persistent_and_not_revived_by_a_leaf_event() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let i = open(&db);
+        let mut w = i.begin_scan().unwrap().unwrap();
+        for path in ["/", "/a", "/a/b"] {
+            let mut page = listing(path);
+            if path != "/a/b" {
+                page.dir_count = 1;
+                page.entries.push(sift_core::DirectoryEntry::new(
+                    page.key,
+                    if path == "/" { "a" } else { "b" },
+                    true,
+                    ByteSize::ZERO,
+                    0,
+                    true,
+                    false,
+                ));
+            }
+            w.listed(&page).unwrap();
+        }
+        for path in ["/a/b", "/a", "/"] {
+            w.sized(path, 42, true).unwrap();
+        }
+        w.finish().unwrap();
+        let sql = Connection::open(&db).unwrap();
+        sql.execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON sizes WHEN NEW.path='/' BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+        let leaf = |size| {
+            let mut w = i.begin_scan()?.unwrap();
+            w.listed(&listing("/a/b"))?;
+            w.sized("/a/b", size, true)?;
+            w.finish()
+        };
+        assert!(leaf(7).is_err());
+        assert_eq!(open(&db).size("/a/b").size, Some(42));
+        assert!(i.size("/a").verified);
+        sql.execute_batch("DROP TRIGGER fail").unwrap();
+        // Even equal bytes cannot prove that the rest of the tree is current.
+        leaf(42).unwrap();
+        i.reconcile_live(i.live_revision(), vec![("/a/b".into(), vec![])], &[])
+            .unwrap();
+        let reopened = open(&db);
+        for p in ["/a", "/"] {
+            let view = reopened.size(p);
+            assert!(!view.exact && !view.verified);
+            assert_eq!(view.size, Some(0));
+            assert_eq!(reopened.signature(p), None);
+        }
+        let mut w = i.begin_scan().unwrap().unwrap();
+        w.reject("/a/b").unwrap();
+        assert!(w.finish_for_root("/a").is_err());
+        assert!(open(&db).size("/a/b").verified);
+        let mut w = i.begin_scan().unwrap().unwrap();
+        w.reject("/a/b").unwrap();
+        w.finish_for_root("/a/b").unwrap();
+        assert_eq!(i.size("/a/b").quality, sift_core::SizeQuality::Rejected);
+        assert!(!i.size("/").exact);
+    }
+
     #[test]
     fn interrupted_page_preserves_children_and_scoped_refresh_keeps_sibling() {
         let t = tempfile::tempdir().unwrap();

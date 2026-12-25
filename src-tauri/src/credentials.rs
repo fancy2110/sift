@@ -3,7 +3,7 @@
 //! The shared `sift-store` crate is deliberately credential-free: its settings
 //! name an environment variable rather than holding a key, so a disk cleaner
 //! never writes a bearer token next to the file list it is analyzing. This
-//! adapter keeps one token per provider profile in a user-private (`0600`)
+//! adapter keeps keys and custom header sets in separate accounts per profile in a user-private (`0600`)
 //! file under the app data directory, e.g.
 //! `~/Library/Application Support/Sift/ai-token-ai-api-key-profile-1`.
 //!
@@ -18,6 +18,11 @@ use std::path::PathBuf;
 
 const LEGACY_ACCOUNT: &str = "ai-api-key";
 
+#[cfg(test)]
+thread_local! {
+    pub static TEST_DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// File name for one account. The legacy single-profile account keeps the
 /// unprefixed name so an existing key survives the upgrade.
 fn token_path(account: &str) -> Option<PathBuf> {
@@ -30,12 +35,20 @@ fn token_path(account: &str) -> Option<PathBuf> {
             .collect();
         format!("ai-token-{safe}")
     };
+    #[cfg(test)]
+    if let Some(dir) = TEST_DIRECTORY.with_borrow(Clone::clone) {
+        return Some(dir.join(name));
+    }
     dirs::data_local_dir().map(|dir| dir.join("Sift").join(name))
 }
 
 /// Storage account for one provider profile.
 pub fn account_for(profile_id: &str) -> String {
     format!("ai-api-key:{profile_id}")
+}
+
+pub fn headers_account(profile_id: &str) -> String {
+    format!("ai-headers:{profile_id}")
 }
 
 /// The account used by the single-profile builds, read for migration.
@@ -57,12 +70,12 @@ pub fn token_result(account: &str) -> Result<Option<String>, String> {
     }
 }
 
-pub fn has_token(account: &str) -> bool {
-    matches!(token_result(account), Ok(Some(_)))
-}
-
 pub fn set_token(account: &str, token: &str) -> Result<(), String> {
     let path = token_path(account).ok_or_else(|| "no data directory".to_string())?;
+    write_private(&path, token)
+}
+
+fn write_private(path: &std::path::Path, token: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -72,15 +85,21 @@ pub fn set_token(account: &str, token: &str) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         // Create with 0600 before writing so the secret is never briefly
         // world-readable.
+        // Replace atomically so an old file's mode or symlink is never reused.
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(&path)
+            .open(&temp)
             .map_err(|error| error.to_string())?;
-        file.write_all(token.as_bytes())
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = file
+            .write_all(token.as_bytes())
+            .and_then(|_| fs::rename(&temp, path))
+        {
+            let _ = fs::remove_file(temp);
+            return Err(error.to_string());
+        }
     }
     #[cfg(not(unix))]
     {
@@ -98,4 +117,21 @@ pub fn delete_token(account: &str) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("delete token failed: {error}")),
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn replacing_a_secret_enforces_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("sift-headers-{}-test", std::process::id()));
+    let file = fs::File::create_new(&path).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o644))
+        .unwrap();
+    write_private(&path, "dummy-key").unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "dummy-key");
+    fs::remove_file(path).unwrap();
 }

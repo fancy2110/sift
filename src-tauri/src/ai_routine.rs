@@ -183,19 +183,6 @@ fn parse_draft_in(
     })
 }
 
-/// Map a client error to the stable keys the UI already translates.
-fn map_client_error(error: &str, endpoint: &str) -> String {
-    if error.contains("[timeout]") || error.contains("timed out") {
-        "err.aiTimeout".to_string()
-    } else if error.contains("HTTP 404") {
-        format!("err.aiNotFound|{endpoint}")
-    } else if error.contains("HTTP 401") || error.contains("HTTP 403") {
-        format!("err.aiAuthKeychain|{endpoint}")
-    } else {
-        format!("err.aiRequest|{error}")
-    }
-}
-
 #[tauri::command]
 pub async fn ai_routine(
     services: State<'_, AppServices>,
@@ -204,7 +191,7 @@ pub async fn ai_routine(
     let store = Arc::clone(&services.store);
     tauri::async_runtime::spawn_blocking(move || ai_routine_blocking(&store, prompt))
         .await
-        .map_err(|error| format!("err.aiRequest|{error}"))?
+        .map_err(|_| "err.aiRequest|[worker]".to_string())?
 }
 
 fn ai_routine_blocking(
@@ -222,37 +209,10 @@ fn ai_routine_blocking(
     if !ai.is_usable() {
         return Err("err.aiNotConfigured".into());
     }
-    let profile = ai
-        .active()
-        .cloned()
-        .ok_or_else(|| "err.aiNotConfigured".to_string())?;
-    let endpoint = crate::analyze::normalize_endpoint_for(&profile.endpoint, &profile.provider);
-
     #[cfg(feature = "remote-ai")]
     {
-        let stored_key = match ai.api_key_from_env() {
-            Some(key) => Some(key),
-            None => {
-                let account = crate::credentials::account_for(&profile.id);
-                let mut result = crate::credentials::token_result(&account);
-                if matches!(result, Ok(None)) && profile.id == "default" {
-                    result =
-                        crate::credentials::token_result(crate::credentials::legacy_account());
-                }
-                result.map_err(|error| format!("err.aiKeychain|{error}"))?
-            }
-        };
-        let api_key = stored_key.ok_or_else(|| "err.aiTokenRequired".to_string())?;
-        let config = sift_analyze::LlmConfig::new(
-            profile.provider.clone(),
-            endpoint.clone(),
-            profile.model.clone(),
-            api_key,
-        )
-        .with_consent()
-        .with_language(ai.language.clone())
-        .with_timeout(std::time::Duration::from_secs(120))
-        .with_protocol(crate::analyze::protocol_for(&profile));
+        let config = crate::ai_provider::config(&ai)?
+            .with_timeout(std::time::Duration::from_secs(120));
         let client = sift_analyze::OpenAiCompatibleAdjudicator::new(config)
             .map_err(|error| format!("err.aiRequest|{error}"))?;
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("~"));
@@ -264,13 +224,12 @@ fn ai_routine_blocking(
             ));
         }
         let reply = client
-            .complete(&system, &prompt)
-            .map_err(|error| map_client_error(&error.to_string(), &endpoint))?;
+            .complete_json(&system, &prompt)
+            .map_err(|error| crate::ai_provider::request_error(&error, &ai))?;
         parse_draft(&reply, &prompt)
     }
     #[cfg(not(feature = "remote-ai"))]
     {
-        let _ = (&profile, &endpoint);
         Err("err.aiNotConfigured".into())
     }
 }
@@ -449,6 +408,8 @@ mod tests {
                 endpoint:
                     "https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions".to_string(),
                 model: "ark-code-latest".to_string(),
+                wire_api: None,
+                requires_openai_auth: true,
                 api_key_env: String::new(),
             }];
             settings.ai.active_profile = "live".to_string();

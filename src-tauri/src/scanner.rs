@@ -129,6 +129,9 @@ pub struct BatchUpdate {
 /// so analysis commands have something to work on after the scan ends.
 #[derive(Default)]
 pub struct ScanManager {
+    /// Separate cancellation slot only. Formal epoch, root, tree and watcher
+    /// are never installed by the preview path.
+    pub(crate) quick: crate::quick_view::QuickViews,
     running: AtomicBool,
     paused: AtomicBool,
     /// Latest file count reported by the running scan, for the tray tooltip.
@@ -324,14 +327,19 @@ impl ScanManager {
             self.last_tree.lock().unwrap().clone()
         }
     }
-    pub(crate) fn cleanup_ready(&self, epoch: u64) -> bool {
-        epoch != 0
+    pub(crate) fn formal_complete(&self, epoch: u64) -> bool {
+        crate::quick_view::ScanPurpose::Formal.formal(epoch)
+            && !self.quick.active()
             && self.is_current_epoch(epoch)
             && !self.is_running()
             && !self.analysis_stale()
             && !self.failed.load(Ordering::Acquire)
-            && self.pending_permissions() == 0
             && *self.completed.lock().unwrap() == Some((epoch, false))
+    }
+
+    pub(crate) fn cleanup_ready(&self, epoch: u64) -> bool {
+        self.formal_complete(epoch)
+            && self.pending_permissions() == 0
             && self
                 .final_progress
                 .lock()
@@ -476,13 +484,34 @@ pub fn start_scan_with(
     root: String,
     focus: String,
 ) -> Result<u64, String> {
+    start_formal(app, manager, root, focus, false)
+}
+
+/// Scheduled work may never displace a user selection or borrow a running scan.
+pub(crate) fn start_daily(
+    app: &AppHandle,
+    manager: &ScanManager,
+    mount: String,
+) -> Result<u64, String> {
+    start_formal(app, manager, mount.clone(), mount, true)
+}
+
+fn start_formal(
+    app: &AppHandle,
+    manager: &ScanManager,
+    root: String,
+    focus: String,
+    scheduled: bool,
+) -> Result<u64, String> {
     // Hold the gate only while installing the scan; it drops at function end,
     // before the pump thread runs.
     let _gate = manager.start_gate.lock().unwrap();
 
-    if manager.is_running() {
+    if manager.is_running() || (scheduled && manager.quick.active()) {
         return Err("err.scanAlreadyRunning".into());
     }
+
+    manager.quick.close(None);
 
     // A previous scan's coordinator may be lingering so its authorization
     // cards stay usable. Stop it and take its control before installing the
@@ -946,8 +975,12 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     if !entry.is_dir {
                         continue;
                     }
-                    dir_paths.insert(entry.key.to_string(), join_path(&dir.path, &entry.name));
                     let path = join_path(&dir.path, &entry.name);
+                    if !entry.untracked {
+                        dir_paths.insert(entry.key.to_string(), path.clone());
+                    } else if writer.is_none() && !stream_failed {
+                        index.remove_path(&path);
+                    }
                     discovered.push(NodeInfo {
                         quality: SizeQuality::observed(!entry.pending),
                         id: entry.key.to_string(),
@@ -1039,6 +1072,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 key,
                 size: new_size,
                 pending,
+                partial,
                 estimated,
                 ..
             } => {
@@ -1055,6 +1089,10 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     } else {
                         NodeStatus::Ok
                     });
+                let exact = !partial
+                    && !pending
+                    && status == NodeStatus::Ok
+                    && !retained.contains(&key_text);
                 if !pending {
                     if let Some(path) = path.as_deref() {
                         if let Some(services) = app.try_state::<AppServices>() {
@@ -1065,11 +1103,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                                 let result = if rejected {
                                     w.reject(path)
                                 } else {
-                                    w.sized(
-                                        path,
-                                        new_size.contribution(cfg!(unix)),
-                                        status == NodeStatus::Ok && !retained.contains(&key_text),
-                                    )
+                                    w.sized(path, new_size.contribution(cfg!(unix)), exact)
                                 };
                                 if let Err(e) = result {
                                     if !stream_failed {
@@ -1085,7 +1119,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                                 folders.apply_measured_size(
                                     path,
                                     new_size.contribution(cfg!(unix)),
-                                    status == NodeStatus::Ok && !retained.contains(&key_text),
+                                    exact,
                                 );
                             }
                         }
@@ -1101,9 +1135,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     quality: match status {
                         NodeStatus::Denied | NodeStatus::Awaiting => SizeQuality::Rejected,
                         NodeStatus::Estimated => SizeQuality::Estimated,
-                        NodeStatus::Ok => {
-                            SizeQuality::observed(!pending && !retained.contains(&key_text))
-                        }
+                        NodeStatus::Ok => SizeQuality::observed(exact),
                     },
                     id: key_text,
                     path,
@@ -1302,9 +1334,11 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                     let services = app.state::<AppServices>();
                     let committed = app.state::<crate::fetch_queue::FetchQueue>().advance(|| {
                         if let Some(w) = writer.take() {
-                            w.finish().map(|_| ()).map_err(|e| e.to_string())
+                            w.finish_for_root(&root_text)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
                         } else {
-                            index.finish_scan()
+                            index.finish_memory_scan(&root)
                         }
                     });
                     if let Err(e) = committed {
@@ -1769,6 +1803,29 @@ mod tests {
     }
 
     #[test]
+    fn preview_cannot_replace_tray_root_or_satisfy_a_daily_pass() {
+        let m = ScanManager::new();
+        m.simulate_scan(7, false);
+        let root = PathBuf::from("/formal");
+        let tree = sample_tree();
+        *m.completed.lock().unwrap() = Some((7, false));
+        *m.last_root.lock().unwrap() = Some(root.clone());
+        *m.last_tree.lock().unwrap() = Some(tree.clone());
+        let services = AppServices::with_store_for_test(Arc::new(sift_store::Store::in_memory()));
+        assert!(crate::schedule::daily_current(&m, 7, &root));
+        assert!(!crate::schedule::daily_current(&m, 7, Path::new("/other")));
+        let epoch = m.quick.begin();
+        assert!(!crate::schedule::daily_current(&m, 7, &root));
+        assert!(!crate::schedule::daily_current(&m, epoch, &root));
+        assert!(crate::analyze::analyze_current_with(&services, &m).is_err());
+        assert_eq!(m.last_root().as_ref(), Some(&root));
+        m.quick.close(Some(epoch));
+        assert!(Arc::ptr_eq(&tree, &m.last_tree().unwrap()));
+        assert!(crate::schedule::daily_current(&m, 7, &root));
+        assert!(!crate::schedule::daily_current(&m, epoch, &root));
+    }
+
+    #[test]
     fn cleanup_requires_complete_current_readable_scan() {
         let m = ScanManager::new();
         m.simulate_scan(7, false);
@@ -1787,6 +1844,12 @@ mod tests {
         });
         assert!(m.cleanup_ready(7));
         assert!(!m.cleanup_ready(6));
+        let preview = m.quick.begin();
+        assert!(!m.cleanup_ready(7));
+        assert!(!m.cleanup_ready(preview));
+        m.quick.close(Some(preview));
+        assert!(m.cleanup_ready(7));
+        assert!(!m.cleanup_ready(preview));
         m.final_progress.lock().unwrap().as_mut().unwrap().denied = 1;
         assert!(!m.cleanup_ready(7));
         m.final_progress.lock().unwrap().as_mut().unwrap().denied = 0;
@@ -1902,6 +1965,43 @@ mod tests {
     #[cfg(unix)]
     fn running_as_root() -> bool {
         unsafe { geteuid() == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deep_denial_blocks_cleanup_without_a_permission_card() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("sift-deep-denied-{}", std::process::id()));
+        let mut locked = root.clone();
+        for _ in 0..100 {
+            locked.push("d");
+        }
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        let scan = ScanEngine::new()
+            .scan(ScanRequest::new(ScanId(7), &root))
+            .unwrap();
+        let progress = loop {
+            if let ScanEvent::Finished {
+                outcome, progress, ..
+            } = scan.events.recv().unwrap()
+            {
+                assert_eq!(outcome, ScanOutcome::Completed);
+                break build_progress(&scan, progress, 0);
+            }
+        };
+        scan.control().shutdown();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!((progress.denied, progress.awaiting), (1, 0));
+        let manager = ScanManager::new();
+        manager.simulate_scan(7, false);
+        *manager.completed.lock().unwrap() = Some((7, false));
+        *manager.final_progress.lock().unwrap() = Some(progress);
+        assert!(!manager.cleanup_ready(7));
     }
 
     #[cfg(unix)]

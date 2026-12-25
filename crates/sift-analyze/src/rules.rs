@@ -256,6 +256,31 @@ fn is_xdg_volume_trash(name: &str) -> bool {
     }
 }
 
+impl DirRule {
+    fn matches_directory(
+        &self,
+        name: &str,
+        path: &Path,
+        known_trash: impl Fn(&str, &Path) -> bool,
+    ) -> bool {
+        self.names.contains(&name)
+            && match self.outcome {
+                DirOutcome::Cache(_) | DirOutcome::Log(_) => path
+                    .components()
+                    .any(|component| component.as_os_str() == "Library"),
+                DirOutcome::Trash => known_trash(name, path),
+                _ => true,
+            }
+    }
+}
+
+/// Pure name classification. No nomination, verdict, or home/mount probes.
+pub fn preview_directory(name: &str, path: &Path) -> bool {
+    DIR_RULES
+        .iter()
+        .any(|rule| rule.matches_directory(name, path, |_, _| false))
+}
+
 /// Ask the directory rules about `name`.
 ///
 /// `path` is used only for the rules whose meaning depends on where they
@@ -263,20 +288,7 @@ fn is_xdg_volume_trash(name: &str) -> bool {
 /// location).
 pub fn for_dir(name: &str, path: &Path) -> Option<RuleHit> {
     for rule in DIR_RULES {
-        if !rule.names.contains(&name) {
-            continue;
-        }
-        // `Caches`/`Logs`/`Trash` are only those things inside a library or
-        // home directory; a project folder called "Logs" is the user's.
-        if matches!(rule.outcome, DirOutcome::Cache(_) | DirOutcome::Log(_)) {
-            let in_library = path
-                .components()
-                .any(|component| component.as_os_str() == "Library");
-            if !in_library {
-                continue;
-            }
-        }
-        if matches!(rule.outcome, DirOutcome::Trash) && !is_known_trash_dir(name, path) {
+        if !rule.matches_directory(name, path, is_known_trash_dir) {
             continue;
         }
 
