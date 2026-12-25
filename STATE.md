@@ -1,3 +1,11 @@
+# #309 和 #310 · 统一 PR
+
+- [PR #201](https://github.com/fancy2110/sift/pull/201) 已从 `fancy2110/scan-correctness-fix` 推送至 GitHub，目标 `main`，基线 `f0cafeaf`。保留 `f9e4237`、`d8da458`、`ca6e58b` 三次实现提交。未合并或发布。
+- 独立验收结论为通过可接受。Rust 工作区 502 通过、0 失败、12 默认忽略，P0 三项和八组 JS 回归通过。VERIFY.md 保持本地未跟踪。
+- 见[独立验收与风险](REPORT.md)及[当前版本的 release-readiness 和 Windows build](https://github.com/fancy2110/sift/pull/201/checks)。Windows CI 仅编译测试程序，原生权限和实际清理仍需实机验证。下文为各阶段记录。
+
+---
+
 # #310 快速查看 · 本地交付
 
 - 工作树 `fancy2110/scan-correctness-fix`，在 #309 的 `d8da458` 上追加 P1。完整保留 P0，不推送、不开 PR、不发布。未跟踪的 VERIFY.md 不随提交交付。
