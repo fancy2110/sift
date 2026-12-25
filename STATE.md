@@ -1,3 +1,11 @@
+# #316 扫描与 AI 认证统一交付
+
+- [PR #201](https://github.com/fancy2110/sift/pull/201) 在 `fancy2110/scan-correctness-fix` 的 `195dd68` 上追加 `e3db6a1`，整合 #309、#310 和 #315。仅两份交付记录冲突。快速查看保持只读，完整性和清理校验保留，远程 AI 默认关闭，自定义请求头与 Key 隔离。
+- 本地前端检查、构建、10 组 JS、两种 Cargo 检查和发布检查通过。Rust 工作区 514 通过、0 失败、12 默认忽略，另跑其中 5 项扫描及监听测试均通过。Vite 主分块体积和关闭默认特性时的未使用代码警告仍在。
+- [整合报告](REPORT.md)记录复验结果与限制。[PR 检查页](https://github.com/fancy2110/sift/pull/201/checks)跟踪 release-readiness 和 Windows build。未合并、打标签或发布。下方为各阶段的历史记录。
+
+---
+
 # #315 自定义请求头认证与 Responses API
 
 - 基于 `main f0cafeaf` 在本地 `fancy2110/ai-auth-mode` 实现。设置支持 API Key 和自定义请求头、Chat Completions、Responses 和 Claude Messages。旧配置继续工作。默认离线、启用和同意检查、本地回退及清理护栏保留。

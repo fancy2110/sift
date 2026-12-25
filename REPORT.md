@@ -1,3 +1,28 @@
+# Sift #316 · 扫描修复、快速查看与 AI 认证整合
+
+[PR #201](https://github.com/fancy2110/sift/pull/201) 继续使用 `fancy2110/scan-correctness-fix`。在 `195dd68` 上将 #315 的 `166ea4f` 拣选为 `e3db6a1`，保留 #309 的 `f9e4237`、`d8da458` 和 #310 的 `ca6e58b`。仅 REPORT.md 和 STATE.md 的开头冲突，按阶段保留原文。下方各阶段的分支、推送状态和测试数字均为当时记录。
+
+## 整合核对
+
+- 以共同基线 `f0cafeaf` 生成两侧补丁，在临时 Git 索引中分别向另一侧重放。除上述两份记录外，结果均与整合树逐字节一致。相对基线共 49 个文件，未改版本、依赖、锁文件或发布工作流。VERIFY.md 仍在本地未跟踪，回归日志保存在忽略目录 `target/verify316/`。
+- 核对了 [分析与清理入口](src-tauri/src/analyze.rs) 和 [只读测量](src-tauri/src/quick_view.rs)。预览仍使用独立代号和本地规则，不能作为正式分析或清理依据。清理仍要求正式范围、最新订阅修订、完整且已核实的根、无拒绝项，并校验已复核的对象和删除方式。
+- [AI 配置](src-tauri/src/ai_provider.rs)仍须启用并同意才可用于远程调用。自定义请求头不读取旧 Key 或环境 Key，值与公开设置隔离。[请求层](crates/sift-analyze/src/remote.rs)保留脱敏裁决、禁止重定向和错误信息过滤。测试使用合成 IPC、环回 HTTP 和虚构凭据，未连接真实网关。扫描本次变更与测试日志未发现真实凭据。
+
+## 整合后回归
+
+| 验证 | macOS 本地结果 |
+| --- | --- |
+| `pnpm check`、`pnpm build` | 检查 0 错误、0 警告，八语各 639 键。构建通过，Vite 仍提示主分块 581.55 kB 超过 500 kB。 |
+| `node scripts/<名称>.cjs` | 构建后使用 `NODE_PATH="$PWD/target/pw/node_modules"` 的 playwright-core 1.66.1。ai-settings、quick-view、window-interaction、smart-scan-status、scan-switch、scan-feedback、scan-restore、cleanup-review、scan-regression、scan-perf 共 10 组全部通过。前两组各覆盖八语、两种尺寸与浅深色共 32 组布局。性能脚本 7 组样本均无长任务，帧间隔 P95 为 17 ms。 |
+| `cargo check -p sift --locked` | 默认及追加 `--no-default-features` 均通过，后者有 14 条未使用变量和代码警告。 |
+| `cargo test --workspace --locked` | 514 通过、0 失败、12 默认忽略。包含 scan_integrity 3 项、quick_view 6 项和 #315 新增的 12 项测试，逐项核对通过。 |
+| 单独运行 5 项 ignored | 停止后重扫、子目录读取、冷启动审计与同大小替换、冷浏览及深层变动监听均通过。首次在 106,460 个文件取消，重扫完成 120,080 文件、12,009 目录，拒绝和等待均为 0。deep_change_latency 实时接入 live-headless，四个视图各 24 次，P95 为 173–174 ms。 |
+| 发布检查 | `python3 scripts/check-release.py readiness` 通过，脚本自测 28 项通过。 |
+
+[PR 检查页](https://github.com/fancy2110/sift/pull/201/checks)按最新提交显示 release-readiness 与 Windows build。后者构建前端、检查 Rust 工作区并编译测试程序。未实测 Windows 运行时、原生 WebView、系统权限、真实清理或在线服务。各阶段的限制详见下文。
+
+---
+
 # Sift #315 · 自定义请求头认证与 Responses API
 
 基线 `main f0cafeaf`，本地分支 `fancy2110/ai-auth-mode`。未改依赖、版本、发布流程、规则引擎或清理授权。
