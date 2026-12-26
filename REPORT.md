@@ -1,6 +1,8 @@
 # Sift #332 × #333 · 内存修复与智能/变更安全整合
 
-基线 `main 8c37f030`（PR #202 合并后，已包含 smart-empty-ui `28defac` 与 live-change-safety `79e41f4`），整合分支 `fancy2110/memory-fix-integrate`。仅本地提交，未 push、创建 PR、合并或发布；未改依赖、版本、锁文件或构建配置。
+基线 `main 8c37f030`（PR #202 合并后，已包含 smart-empty-ui `28defac` 与 live-change-safety `79e41f4`），整合分支 `fancy2110/memory-fix-integrate`。已推送并创建 [PR #203](https://github.com/fancy2110/sift/pull/203)（目标 `main`），未合并、打标签或发布；未改依赖、版本、锁文件或构建配置。
+
+- 代码 head `2df8481` 的 PR checks 均通过：`release-readiness`（7s）与 `build`（2m36s）；PR 保持打开，所有权移交协调方验收合并。
 
 ## 提交映射与范围
 
