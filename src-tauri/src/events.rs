@@ -15,7 +15,14 @@
 //! `"1"`; a terminated page returns an empty result (or the call errors), and
 //! the page is considered gone after two consecutive misses. While it is gone,
 //! application events are dropped instead of leaking shared-memory objects.
-//! Command responses cannot occur without a live page, so they need no guard.
+//!
+//! Known boundary: Tauri sends asynchronous command responses through
+//! `webview.eval` inside the IPC protocol, outside this module. A response
+//! larger than ~16 KiB that is already in flight when WebContent dies can
+//! still leak one shared-memory object. The page cannot issue new commands
+//! after dying, so this is a bounded one-shot residual path, not the
+//! sustained leak this guard addresses; intercepting it would require a
+//! Tauri/wry IPC hook we cannot safely patch here.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -77,10 +84,17 @@ pub(crate) fn emit<S: Serialize + Clone>(
 /// Start the WebView liveness probe. Tiny scripts stay below WebKit's
 /// shared-memory transfer threshold, so probing a dead page is free.
 pub(crate) fn start_probe(app: AppHandle) {
+    // Start probing early and keep the interval short so a dead WebContent is
+    // noticed within a few seconds instead of ~10s. Probes are tiny (`"1"`,
+    // far below the shared-memory threshold) and a timeout still counts as
+    // alive, so a busy page is never misclassified.
+    const INITIAL_DELAY: Duration = Duration::from_secs(1);
+    const INTERVAL: Duration = Duration::from_secs(1);
+    const TIMEOUT: Duration = Duration::from_secs(2);
     let _ = std::thread::Builder::new()
         .name("sift-webview-probe".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(INITIAL_DELAY);
             loop {
                 if let Some(window) = app.get_webview_window("main") {
                     let (tx, rx) = mpsc::channel();
@@ -90,13 +104,13 @@ pub(crate) fn start_probe(app: AppHandle) {
                     if sent.is_err() {
                         WEBVIEW.observe(Some(""));
                     } else {
-                        match rx.recv_timeout(Duration::from_secs(3)) {
+                        match rx.recv_timeout(TIMEOUT) {
                             Ok(value) => WEBVIEW.observe(Some(value.as_str())),
                             Err(_) => WEBVIEW.observe(None),
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(INTERVAL);
             }
         });
 }
@@ -125,5 +139,35 @@ mod tests {
         state.observe(Some("1"));
         assert!(state.is_alive());
         assert_eq!(state.misses.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn liveness_timeout_keeps_alive_and_single_miss_recovers() {
+        let state = Liveness::new();
+        // A timeout means the page is busy, not dead: keep the current verdict.
+        state.observe(None);
+        state.observe(None);
+        assert!(state.is_alive());
+        assert_eq!(state.misses.load(Ordering::Acquire), 0);
+
+        // One miss followed by a healthy response must reset the miss count.
+        state.observe(Some(""));
+        assert_eq!(state.misses.load(Ordering::Acquire), 1);
+        state.observe(Some("1"));
+        assert_eq!(state.misses.load(Ordering::Acquire), 0);
+        state.observe(Some(""));
+        assert!(state.is_alive(), "two non-consecutive misses must not kill");
+        state.observe(Some("1"));
+        assert!(state.is_alive());
+
+        // A dead page (two consecutive empty responses) stays dead across
+        // timeouts, then recovers immediately on a non-empty answer.
+        state.observe(Some(""));
+        state.observe(Some(""));
+        assert!(!state.is_alive());
+        state.observe(None);
+        assert!(!state.is_alive());
+        state.observe(Some("1"));
+        assert!(state.is_alive());
     }
 }

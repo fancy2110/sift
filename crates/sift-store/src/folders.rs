@@ -451,12 +451,17 @@ impl FolderIndex {
     /// on a long-running watcher and becomes an amplified JS/IPC payload.
     pub fn rejected_summary_under(&self, root: &std::path::Path) -> RejectedSummary {
         const SAMPLE_ENTRIES: usize = 64;
-        const SAMPLE_BYTES: usize = 4096;
+        // Budget the *JSON-encoded* sample, not raw path bytes: control
+        // characters, quotes and backslashes expand up to 6x when serialized
+        // and would otherwise let the payload cross WebKit's 16 KiB
+        // shared-memory threshold. The ScopeStatus envelope has plenty of
+        // headroom for the root path and counters below 16 KiB.
+        const SAMPLE_JSON_BYTES: usize = 4096;
         let _view = self.visibility.read().unwrap();
         let rejected = self.rejected.lock().unwrap();
         let mut count = 0usize;
         let mut sample = Vec::new();
-        let mut sample_bytes = 0usize;
+        let mut sample_json_bytes = 0usize;
         let mut truncated = false;
         let mut xor = 0u64;
         let mut sum = 0u64;
@@ -472,10 +477,19 @@ impl FolderIndex {
             }
             xor ^= hash;
             sum = sum.wrapping_add(hash);
-            if sample.len() < SAMPLE_ENTRIES && sample_bytes + path.len() <= SAMPLE_BYTES {
-                sample_bytes += path.len();
-                sample.push(path.clone());
-            } else {
+            let mut included = false;
+            if sample.len() < SAMPLE_ENTRIES && sample_json_bytes < SAMPLE_JSON_BYTES {
+                // Actual serialized length (includes JSON quotes and escapes).
+                let encoded = serde_json::to_string(path)
+                    .map(|encoded| encoded.len())
+                    .unwrap_or(usize::MAX);
+                if sample_json_bytes.saturating_add(encoded) <= SAMPLE_JSON_BYTES {
+                    sample_json_bytes += encoded;
+                    sample.push(path.clone());
+                    included = true;
+                }
+            }
+            if !included {
                 truncated = true;
             }
         }
@@ -4154,7 +4168,12 @@ mod tests {
         assert_eq!(sa.digest, sb.digest, "digest must not depend on hash iteration order");
         assert!(sa.truncated, "300 paths exceed the bounded sample");
         assert!(sa.sample.len() <= 64);
-        assert!(sa.sample.iter().map(|p| p.len()).sum::<usize>() <= 4096);
+        assert!(sa
+            .sample
+            .iter()
+            .map(|p| serde_json::to_string(p).unwrap().len())
+            .sum::<usize>()
+            <= 4096);
         assert!(a.has_rejected_under(root));
         assert!(!a.has_rejected_under(std::path::Path::new("/Synthetic/Other")));
 
@@ -4164,6 +4183,68 @@ mod tests {
         assert_eq!(changed.count, 301);
         assert_ne!(changed.digest, before);
         assert!(!a.rejected_under(root).is_empty());
+    }
+
+    #[test]
+    fn rejected_summary_bounds_json_after_escapes_for_many_control_paths() {
+        let root = std::path::Path::new("/Synthetic/Summary");
+        for (label, suffix) in [
+            ("control", format!("{}{}", "\u{1}".repeat(60), "tail")),
+            ("quotes", format!("{}{}", "\"\\".repeat(60), "tail")),
+            ("unicode", "控制\u{1}\"\\-路径".repeat(12)),
+        ] {
+            let idx = FolderIndex::default();
+            for i in 0..5000 {
+                idx.reject(&root.join(format!("{suffix}-{i:05}")).to_string_lossy());
+            }
+            let summary = idx.rejected_summary_under(root);
+            assert_eq!(summary.count, 5000, "{label}");
+            assert!(summary.truncated, "{label}");
+            assert!(summary.sample.len() <= 64, "{label}");
+            let encoded: usize = summary
+                .sample
+                .iter()
+                .map(|p| serde_json::to_string(p).unwrap().len())
+                .sum();
+            assert!(
+                encoded <= 4096,
+                "{label}: serialized sample must stay within budget, got {encoded}"
+            );
+            let scope = serde_json::json!({
+                "epoch": 7,
+                "root": root,
+                "bytes": 123u64,
+                "exact": false,
+                "rejected": summary.sample,
+                "rejectedCount": summary.count,
+                "rejectedTruncated": summary.truncated,
+                "rejectedDigest": format!("{:016x}", summary.digest),
+            });
+            let json = serde_json::to_vec(&scope).unwrap();
+            assert!(
+                json.len() < 16_384,
+                "{label}: scope JSON must stay below 16 KiB, got {}",
+                json.len()
+            );
+
+            // Digest stays order-independent and change-sensitive for these
+            // escaped paths as well.
+            let other = FolderIndex::default();
+            for i in (0..5000).rev() {
+                other.reject(&root.join(format!("{suffix}-{i:05}")).to_string_lossy());
+            }
+            assert_eq!(
+                summary.digest,
+                other.rejected_summary_under(root).digest,
+                "{label}: digest must be order-independent"
+            );
+            idx.reject(&root.join(format!("{suffix}-extra")).to_string_lossy());
+            assert_ne!(
+                idx.rejected_summary_under(root).digest,
+                summary.digest,
+                "{label}: digest must change when the set changes"
+            );
+        }
     }
 }
 

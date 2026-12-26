@@ -22,6 +22,132 @@ const WATCHDOG_SLICE: usize = 16;
 const WATCHDOG_PACE: Duration = Duration::from_millis(500);
 const WATCHDOG_QUEUE_CAP: usize = 65_536;
 
+/// Strictly bounded, resumable depth-first traversal for the periodic
+/// watchdog. Unlike a plain BFS frontier, it never drops children when the
+/// queue is full: a directory's remaining children stay attached to its frame
+/// as a cursor (`next`) and are fetched in later slices. The total number of
+/// buffered child entries across all frames is capped at `cap`; a single
+/// fetch/extend never exceeds `cap` either. Because every frame remembers its
+/// cursor, no subtree is skipped or starved when the frontier is wider than
+/// the cap, and a full pass eventually visits every directory.
+struct WatchdogTraversal {
+    cap: usize,
+    stack: Vec<WatchdogFrame>,
+    buffered: usize,
+    /// Root armed for the next pass; set when the traversal was empty at a
+    /// periodic tick, consumed by the first `next` call of that pass.
+    armed: Option<PathBuf>,
+}
+
+struct WatchdogFrame {
+    dir: PathBuf,
+    /// Next child index in the deterministic `children()` ordering.
+    next: usize,
+    /// Already fetched children waiting to be visited.
+    chunk: VecDeque<PathBuf>,
+    /// All children of `dir` have been fetched (or it has none).
+    exhausted: bool,
+}
+
+impl WatchdogFrame {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            next: 0,
+            chunk: VecDeque::new(),
+            exhausted: false,
+        }
+    }
+}
+
+impl WatchdogTraversal {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            stack: Vec::new(),
+            buffered: 0,
+            armed: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.stack.is_empty() && self.armed.is_none()
+    }
+
+    fn arm(&mut self, root: PathBuf) {
+        if self.is_empty() {
+            self.armed = Some(root);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.stack.clear();
+        self.buffered = 0;
+        self.armed = None;
+    }
+
+    fn buffered_len(&self) -> usize {
+        self.buffered
+    }
+
+    /// Advance the traversal one directory. Returns `None` when the current
+    /// pass has visited the whole tree (a new pass must be armed).
+    fn next<F>(&mut self, children_of: &mut F) -> Option<PathBuf>
+    where
+        F: FnMut(&Path) -> Vec<PathBuf>,
+    {
+        loop {
+            if self.stack.is_empty() {
+                let root = self.armed.take()?;
+                self.stack.push(WatchdogFrame::new(root.clone()));
+                return Some(root);
+            }
+            let idx = self.stack.len() - 1;
+            if !self.stack[idx].chunk.is_empty() {
+                let child = self.stack[idx].chunk.pop_front().unwrap();
+                self.buffered -= 1;
+                self.stack.push(WatchdogFrame::new(child.clone()));
+                return Some(child);
+            }
+            if self.stack[idx].exhausted {
+                self.stack.pop();
+                continue;
+            }
+            let dir = self.stack[idx].dir.clone();
+            let kids = children_of(&dir);
+            if self.stack[idx].next >= kids.len() {
+                self.stack[idx].exhausted = true;
+                self.stack.pop();
+                continue;
+            }
+            let remaining_budget = self.cap.saturating_sub(self.buffered);
+            let child = if remaining_budget > 0 && self.cap > 0 {
+                // Reserve at most the global cap budget; one expansion is
+                // therefore always <= cap and the queue never exceeds it.
+                let take = (kids.len() - self.stack[idx].next)
+                    .min(remaining_budget)
+                    .min(self.cap);
+                let start = self.stack[idx].next;
+                self.stack[idx].chunk.extend(kids.into_iter().skip(start).take(take));
+                self.stack[idx].next += take;
+                self.buffered += take;
+                let child = self.stack[idx].chunk.pop_front().unwrap();
+                self.buffered -= 1;
+                child
+            } else {
+                // Budget is fully used by ancestor sibling chunks. Fetch one
+                // child directly without buffering so this deep branch still
+                // makes progress; it may re-list its parent next time.
+                let child = kids.into_iter().nth(self.stack[idx].next).unwrap();
+                self.stack[idx].next += 1;
+                child
+            };
+            self.stack.push(WatchdogFrame::new(child.clone()));
+            return Some(child);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct FsWatcherState {
     active: Mutex<Option<Arc<AtomicBool>>>,
@@ -234,7 +360,7 @@ fn watch_job(
         let mut secondary = None;
         let mut last_focus = None;
         let mut checked = None;
-        let mut watchdog: VecDeque<PathBuf> = VecDeque::new();
+        let mut watchdog = WatchdogTraversal::new(WATCHDOG_QUEUE_CAP);
         let mut explicit_pass = false;
         let mut last_watchdog_work = Instant::now();
 
@@ -429,9 +555,7 @@ fn watch_job(
                 && !again
             {
                 last = Instant::now();
-                if watchdog.is_empty() {
-                    watchdog.push_back(root.clone());
-                }
+                watchdog.arm(root.clone());
             }
             if let Some((path, _)) = &cold {
                 pending.insert(path.clone());
@@ -473,22 +597,20 @@ fn watch_job(
             {
                 let mut popped = 0usize;
                 while popped < WATCHDOG_SLICE {
-                    let Some(p) = watchdog.pop_front() else {
+                    let Some(p) = watchdog.next(&mut |dir| {
+                        folders
+                            .children(&dir.to_string_lossy())
+                            .into_iter()
+                            .map(|n| PathBuf::from(n.path))
+                            .filter(|d| {
+                                d.parent() == Some(dir)
+                                    && !internal.is_some_and(|base| d.starts_with(base))
+                            })
+                            .collect()
+                    }) else {
                         break;
                     };
-                    work.push(p.clone());
-                    if watchdog.len() < WATCHDOG_QUEUE_CAP {
-                        watchdog.extend(
-                            folders
-                                .children(&p.to_string_lossy())
-                                .into_iter()
-                                .map(|n| PathBuf::from(n.path))
-                                .filter(|d| {
-                                    d.parent() == Some(p.as_path())
-                                        && !internal.is_some_and(|base| d.starts_with(base))
-                                }),
-                        );
-                    }
+                    work.push(p);
                     popped += 1;
                 }
                 if popped > 0 {
@@ -1931,6 +2053,131 @@ mod tests {
     }
 
     #[test]
+    fn watchdog_traversal_is_bounded_fair_and_covers_deep_tree() {
+        use std::collections::{HashMap, HashSet};
+        let root = PathBuf::from("/watchdog-small");
+        let mut tree: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        let mut all = HashSet::new();
+        all.insert(root.clone());
+        let mut top = Vec::new();
+        for i in 0..100 {
+            let child = root.join(format!("c{i:03}"));
+            all.insert(child.clone());
+            top.push(child.clone());
+            let kids = (0..3)
+                .map(|j| {
+                    let grandchild = child.join(format!("g{j}"));
+                    all.insert(grandchild.clone());
+                    tree.insert(grandchild.clone(), Vec::new());
+                    grandchild
+                })
+                .collect();
+            tree.insert(child.clone(), kids);
+        }
+        // A deep branch on top of the wide frontier.
+        let mut deep = top[0].join("g0");
+        for i in 0..30 {
+            let next = deep.join(format!("d{i}"));
+            all.insert(next.clone());
+            tree.insert(deep.clone(), vec![next.clone()]);
+            deep = next;
+        }
+        tree.insert(deep.clone(), Vec::new());
+        tree.insert(root.clone(), top);
+
+        let cap = 7usize;
+        let mut watchdog = WatchdogTraversal::new(cap);
+        let mut children_of = |p: &Path| tree.get(p).cloned().unwrap_or_default();
+        let mut seen = HashSet::new();
+        for cycle in 0..2 {
+            let mut visited = HashSet::new();
+            let mut max_buffered = 0usize;
+            let mut steps = 0usize;
+            watchdog.arm(root.clone());
+            while let Some(dir) = watchdog.next(&mut children_of) {
+                steps += 1;
+                assert!(steps <= all.len() + 1, "cycle {cycle} did not terminate");
+                assert!(all.contains(&dir), "unexpected directory {dir:?}");
+                assert!(
+                    watchdog.buffered_len() <= cap,
+                    "queue exceeded cap: {} > {cap}",
+                    watchdog.buffered_len()
+                );
+                max_buffered = max_buffered.max(watchdog.buffered_len());
+                visited.insert(dir);
+            }
+            assert_eq!(
+                visited.len(),
+                all.len(),
+                "cycle {cycle} skipped directories"
+            );
+            assert_eq!(visited, all, "cycle {cycle} must cover every directory");
+            assert!(max_buffered <= cap);
+            seen.extend(visited);
+        }
+        assert_eq!(seen, all);
+        assert!(watchdog.is_empty(), "a completed cycle leaves no backlog");
+    }
+
+    #[test]
+    fn watchdog_traversal_covers_70000_child_frontier_without_skipping_grandchildren() {
+        use std::collections::HashSet;
+        let root = PathBuf::from("/watchdog-wide");
+        let cap = WATCHDOG_QUEUE_CAP;
+        let children = 70_000usize;
+        let mut root_calls = 0usize;
+        let mut list = |p: &Path| -> Vec<PathBuf> {
+            let s = p.to_str().unwrap();
+            if s == root.to_str().unwrap() {
+                root_calls += 1;
+                (0..children)
+                    .map(|i| root.join(format!("c{i:05}")))
+                    .collect()
+            } else if !s.ends_with("/g") {
+                vec![PathBuf::from(format!("{s}/g"))]
+            } else {
+                Vec::new()
+            }
+        };
+        let mut watchdog = WatchdogTraversal::new(cap);
+        watchdog.arm(root.clone());
+        let mut visited = HashSet::new();
+        let mut max_buffered = 0usize;
+        let mut grandchild_visits = 0usize;
+        let mut steps = 0usize;
+        while let Some(dir) = watchdog.next(&mut list) {
+            steps += 1;
+            assert!(
+                steps <= 1 + children * 2 + 1,
+                "traversal did not terminate after {steps} steps"
+            );
+            assert!(
+                watchdog.buffered_len() <= cap,
+                "queue exceeded cap: {} > {cap}",
+                watchdog.buffered_len()
+            );
+            max_buffered = max_buffered.max(watchdog.buffered_len());
+            if dir.to_string_lossy().ends_with("/g") {
+                grandchild_visits += 1;
+            }
+            visited.insert(dir);
+        }
+        assert!(
+            root_calls >= 2,
+            "wide directory must be resumed from its cursor, not dropped"
+        );
+        assert!(max_buffered <= cap);
+        assert_eq!(
+            visited.len(),
+            1 + children * 2,
+            "all directories and grandchildren must be visited"
+        );
+        assert_eq!(grandchild_visits, children, "no grandchild may be skipped");
+        assert!(visited.contains(&root.join(format!("c{:05}/g", children - 1))));
+        assert!(watchdog.is_empty());
+    }
+
+    #[test]
     fn scope_payload_stays_bounded_with_many_rejected_paths() {
         let root = PathBuf::from("/Synthetic/Memory332");
         let idx = FolderIndex::default();
@@ -1972,6 +2219,38 @@ mod tests {
         assert!(idx.has_rejected_under(&root));
         assert_eq!(idx.rejected_summary_under(&root).count, 5001);
         assert_eq!(idx.rejected_under(&root).len(), 5001);
+    }
+
+    #[test]
+    fn scope_payload_stays_bounded_with_escaped_control_paths() {
+        let root = PathBuf::from("/Synthetic/Memory332");
+        let idx = FolderIndex::default();
+        for i in 0..5000 {
+            idx.reject(
+                &root
+                    .join(format!("{}\"\\-{i:05}", "\u{1}".repeat(60)))
+                    .to_string_lossy(),
+            );
+        }
+        let state = FsWatcherState::default();
+        let scope = state.observe_scope(&idx, &root, 7).unwrap();
+        let payload = serde_json::json!({
+            "epoch": 7,
+            "scope": scope,
+            "listingChanged": [],
+            "sizes": [],
+            "rejected": [],
+            "stale": false,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap().len();
+        assert!(
+            bytes < 16_384,
+            "escaped scope payload must stay below WebKit's threshold, got {bytes}"
+        );
+        let scope = payload["scope"].clone();
+        assert_eq!(scope["rejectedCount"], 5000);
+        assert_eq!(scope["rejectedTruncated"], true);
+        assert!(scope["rejected"].as_array().unwrap().len() <= 64);
     }
 
 
