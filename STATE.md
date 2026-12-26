@@ -1,3 +1,12 @@
+# #332 内存修复 × #333 整合状态
+
+- 分支 `fancy2110/memory-fix-integrate`，基线 `main 8c37f030`（PR #202 合并后）。本地提交：`315411a`（#332 `3998ffd`）、`64eded2`（#332 `59e0ac3`）、`601d0fa`（合并适配与共存测试）。未 push/PR/合并/发布，未改依赖/版本/锁文件。
+- 冲突仅 `analyze.rs` 与 REPORT/STATE 文档：`cleanup_scope_verified` 合并为 `has_rejected_under` + `review_blocked`；watcher/folders/store 保留 #333 live-change-safety 与 #332 有界 DFS watchdog/rejected 摘要/events 存活探测，新增断言确认 watchdog 变化进入 `overlaps_change` 且 rejected/guard 门禁同时生效。
+- 回归：`pnpm check`（0 错 0 警、八语 640 键）、`pnpm build`（主分块 582.79 kB 提示）、11 组 JS（含 rejected-summary）全部通过、`cargo check -p sift --locked` 0 警告、`cargo test --workspace --locked` 527 通过/0 失败/12 忽略、ignored `audit_cold_unchanged_then_same_size_replace`/`cold_browse_cost`/`deep_change_latency` 通过、`git diff --check` 通过；无密钥/构建产物/VERIFY.md 提交。
+- 限制：未做原生 WebView/liveness 实机端到端、真实清理或跨平台验收；详见 [REPORT.md](REPORT.md) 顶部与本地 `target/verify332/` 日志。
+
+---
+
 # #333 核对工作树并整合未入主干代码
 
 - 基线 `main 9a4ada30`，分支 `fancy2110/integrate-worktree-code`，最新代码提交 `79e41f4`。已推送并创建 [PR #202](https://github.com/fancy2110/sift/pull/202)，目标 `main`，`release-readiness` 与 `build` 在 `2d3cfef` 均通过；未合并或发布。

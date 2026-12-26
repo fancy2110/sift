@@ -1,3 +1,39 @@
+# Sift #332 × #333 · 内存修复与智能/变更安全整合
+
+基线 `main 8c37f030`（PR #202 合并后，已包含 smart-empty-ui `28defac` 与 live-change-safety `79e41f4`），整合分支 `fancy2110/memory-fix-integrate`。仅本地提交，未 push、创建 PR、合并或发布；未改依赖、版本、锁文件或构建配置。
+
+## 提交映射与范围
+
+- `315411a`：`fancy2110/memory-investigate` 的 `3998ffd`（有界监看、rejected 摘要、events 存活探测替换全部 `app.emit`）。
+- `64eded2`：`59e0ac3`（F1 严格有界可恢复 DFS 游标、F2 按 JSON 序列化字节截断 rejected 样本、liveness 探针时序、`scripts/rejected-summary.cjs`）。
+- `601d0fa`：合并适配与共存回归：`WatchdogTraversal::buffered_len` 仅测试使用的 `#[cfg(test)]`、#332  watchdog 命中后仍写入 #333 `changed_dirs`/`overlaps_change` 的断言，以及 rejected 门禁与 live-change-safety 门禁同时生效的测试。
+- 保留 #332 的 `MEMORY-INVESTIGATION.md`、`src-tauri/src/events.rs`、`scripts/rejected-summary.cjs`；两份 `REPORT.md`/`STATE.md` 冲突取 main 版本并在顶部重写整合记录。未包含任何未跟踪 `VERIFY.md`。
+
+## 冲突处理与行为核对
+
+- `src-tauri/src/analyze.rs`：唯一代码冲突为 `cleanup_scope_verified`，合并为 `!folders.has_rejected_under(root) && !folders.review_blocked()`。保留 #333 的语义：已复核批次在全局范围校验时只受 `review_blocked` 约束，具体目标仍由 `overlaps_change`、批次修订/身份和指纹门禁阻止；清理范围同时保守拒绝任何 rejected 目录。`monitor://event` 改为 `events::emit`，其余 #333 分析/清理路径未改。
+- `src-tauri/src/watcher.rs`：自动合并后逐段核对并保留双方行为。live-change-safety 的根身份变化失效、`changed_dirs`/`access_changed` 分类、`note_changed_dirs`（溢出转全局失效）、`changedDirs` 事件字段及 reconcile 事务检查全部保留；#332 的周期 watchdog 仅在显式审计之外运行，使用 ≤65536 全局缓冲/单次扩展的可恢复 DFS 游标，不设置 `again` 或重插根焦点，不再周期性 `mark_audit_unknown`/刷 `fs://stale`，显式审计仍为全量。#332 watchdog 检测到的直接列表变化仍走 #333 的 `note_changed_dirs` 与 `overlaps_change`，新增断言验证二者同时生效。`ScopeStatus` 携带 `rejectedCount/rejectedTruncated/rejectedDigest` 并保持 camelCase。
+- `crates/sift-store/src/folders.rs`：保留 #333 的 `changed_dirs`/`review_blocked`/`reset_analysis_scope`/`note_changed_dirs`/`overlaps_change` 及 4096 溢出测试；同时加入 #332 的 `RejectedSummary`、`rejected_summary_under`（≤64 条、序列化 JSON ≤4096 B、顺序无关 digest、truncated）与 `has_rejected_under`，两套测试并存通过。
+- `src-tauri/src/{events,scanner,schedule,fetch_queue,tray,lib}.rs`：保留 #333 的异步扫描/订阅/清理门禁逻辑，将所有应用事件发射统一替换为 `events::emit`；新增 `events` 模块的存活状态机、极小 `"1"` 探针（首探 1s、间隔 1s、超时 2s、连续 2 次空响应判死）并在 setup 启动；未发现遗漏的 `app.emit`。
+- `src/lib/{store.svelte.ts,ipc.ts}`：保留 #333 的 `changeGap`/`changeAffects`/`changedDirs`、仅排除受影响项、复核/清理/预览安全门禁与 Smart/浏览/环境面板逻辑；同时保留 #332 的 `rejectedCount/rejectedTruncated/rejectedDigest` 保守处理（截断保留权限卡、`onlySkippedUnread=false`、digest 失效、旧 mock 回退）。#332 未改 `types.ts`/`SubPageView.svelte`，无需额外冲突迁移，现有 #333 选择器继续满足全部脚本断言。
+
+## 合并后回归
+
+| 验证 | 结果 |
+| --- | --- |
+| `pnpm check` | 0 errors、0 warnings；八语各 640 键 |
+| `pnpm build` | 通过；Vite 主分块 582.79 kB，仍有超过 500 kB 提示 |
+| 11 组 JS 脚本 | 使用隔离 `NODE_PATH=/Users/xiaocy/orca/workspaces/sift/scan-correctness-fix/target/pw/node_modules`（playwright-core 1.66.1 + 本机无头 Chrome）依次运行 quick-view、ai-settings、window-interaction、smart-scan-status、scan-switch、scan-feedback、scan-restore、cleanup-review、scan-regression、scan-perf、rejected-summary，全部退出码 0；未削弱任何断言；状态与日志在 `target/verify332/js-status.txt`、`target/verify332/js-*.log` |
+| `cargo check -p sift --locked` | 通过，调整 `buffered_len` 为 `#[cfg(test)]` 后 0 警告 |
+| `cargo test --workspace --locked` | 527 通过、0 失败、12 默认忽略（main 517 + #332 新增 9 + 本次合并共存测试 1）；日志 `target/verify332/cargo-test-final.log` |
+| ignored watcher 夹具 | `audit_cold_unchanged_then_same_size_replace`、`cold_browse_cost`、`deep_change_latency` 单独通过；`deep_change_latency` 24 次变更为 161.6–171.1 ms（4.01 s） |
+| F1/F2 与共存确认 | `watchdog_traversal_covers_70000_child_frontier_without_skipping_grandchildren`（70000 子目录/140001 节点、无跳过、队列峰值 ≤ cap）、`watchdog_traversal_is_bounded_fair_and_covers_deep_tree`、`scope_payload_stays_bounded_with_many_rejected_paths`、`scope_payload_stays_bounded_with_escaped_control_paths`、`rejected_summary_bounds_json_after_escapes_for_many_control_paths`、events 状态机测试均通过；`watchdog_period_makes_progress_without_restarting_or_pinning_audit` 额外断言 watchdog 变化写入 #333 `overlaps_change`，`cleanup_scope_combines_rejected_summary_gate_and_live_change_safety` 断言 rejected 门禁与 `review_blocked`/`analysis_blocked`/`overlaps_change` 同时正确 |
+| 卫生检查 | `git diff --check` 通过；无真实密钥、构建产物或 `VERIFY.md` 被跟踪/提交 |
+
+限制与 #332/#333 原文一致：未在真实 Tauri/原生 WebView 上端到端验证 liveness 探针与 watchdog 实机行为，未执行真实清理，未验证跨平台实机；R1 异步命令响应在 WebContent 死亡时单次残留仍是已记录边界。原始日志保留在本地忽略目录 `target/verify332/`。
+
+---
+
 # Sift #333 · 核对并整合未入主干的工作树代码
 
 基线 `main 9a4ada30`，分支 `fancy2110/integrate-worktree-code` 已推送并创建 [PR #202](https://github.com/fancy2110/sift/pull/202)（目标 `main`）。冻结产品 head `2d3cfef` 的 `release-readiness` 与 `build` CI 均通过；未合并、未打标签或发布。检查了全部 15 个 Orca 工作树：未入主干的待整合产品代码是 A（`smart-empty-ui` 的 `28defac`）与 B（`ui-redesign-impl` 的 27 个 tracked 未提交修改）。其余工作树分支的提交均已由 main 中的对应提交包含或等价：`ai-auth-mode 166ea4f` → #315 `e3db6a1`，`scan-idle-motion bee4953/3b68f92` → #300 `4ccbd57/e045c42`，`scan-perf-2 c025e48` → #301 `c3d0e92`，`window-drag-size-fix 98e5fc1` 与 main `a52609e` 等价，`smart-empty-ui` 与 `ui-redesign-impl` 即本次整合对象。其他工作树中未提交的 REPORT/STATE 或研究文档是本地记录，保持原样；`memory-investigate` 的 `watcher.rs` 中有一个未提交的 ignored 诊断测试 `probe_mem332_audit_payload_and_restart`，按“不要动其他工作区”的约束未提交、未合入。
