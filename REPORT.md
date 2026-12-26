@@ -1,6 +1,6 @@
 # Sift #333 · 核对并整合未入主干的工作树代码
 
-基线 `main 9a4ada30`，本地分支 `fancy2110/integrate-worktree-code`。仅本地提交，未 push、创建 PR、合并或发布。检查了全部 15 个 Orca 工作树：未入主干的待整合产品代码是 A（`smart-empty-ui` 的 `28defac`）与 B（`ui-redesign-impl` 的 27 个 tracked 未提交修改）。其余工作树分支的提交均已由 main 中的对应提交包含或等价：`ai-auth-mode 166ea4f` → #315 `e3db6a1`，`scan-idle-motion bee4953/3b68f92` → #300 `4ccbd57/e045c42`，`scan-perf-2 c025e48` → #301 `c3d0e92`，`window-drag-size-fix 98e5fc1` 与 main `a52609e` 等价，`smart-empty-ui` 与 `ui-redesign-impl` 即本次整合对象。其他工作树中未提交的 REPORT/STATE 或研究文档是本地记录，保持原样；`memory-investigate` 的 `watcher.rs` 中有一个未提交的 ignored 诊断测试 `probe_mem332_audit_payload_and_restart`，按“不要动其他工作区”的约束未提交、未合入。
+基线 `main 9a4ada30`，分支 `fancy2110/integrate-worktree-code` 已推送并创建 [PR #202](https://github.com/fancy2110/sift/pull/202)（目标 `main`）。冻结产品 head `2d3cfef` 的 `release-readiness` 与 `build` CI 均通过；未合并、未打标签或发布。检查了全部 15 个 Orca 工作树：未入主干的待整合产品代码是 A（`smart-empty-ui` 的 `28defac`）与 B（`ui-redesign-impl` 的 27 个 tracked 未提交修改）。其余工作树分支的提交均已由 main 中的对应提交包含或等价：`ai-auth-mode 166ea4f` → #315 `e3db6a1`，`scan-idle-motion bee4953/3b68f92` → #300 `4ccbd57/e045c42`，`scan-perf-2 c025e48` → #301 `c3d0e92`，`window-drag-size-fix 98e5fc1` 与 main `a52609e` 等价，`smart-empty-ui` 与 `ui-redesign-impl` 即本次整合对象。其他工作树中未提交的 REPORT/STATE 或研究文档是本地记录，保持原样；`memory-investigate` 的 `watcher.rs` 中有一个未提交的 ignored 诊断测试 `probe_mem332_audit_payload_and_restart`，按“不要动其他工作区”的约束未提交、未合入。
 
 ## B 的安全保存与整合
 
