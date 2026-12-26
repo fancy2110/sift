@@ -1,3 +1,12 @@
+# #333 核对工作树并整合未入主干代码
+
+- 基线 `main 9a4ada30`，本地分支 `fancy2110/integrate-worktree-code`，最新代码提交 `79e41f4`。未 push、开 PR、合并或发布。
+- 核对全部 15 个 Orca 工作树：`smart-empty-ui` 的 `28defac` 已拣选为 `2b0191e`，保留 #309/#310/#315 与窗口/性能修复及 28defac 的四页签、智能建议、EnvironmentPanel 与浏览目录占比；删除了 DashboardView/DiskOverview 并清理引用。`ui-redesign-impl` 的 tracked 修改先在本地新分支 `fancy2110/live-change-safety` 保存为 `34ca465`（27 文件 +561/-162，排除 VERIFY*.md），再整合为 `79e41f4`（26 文件 +491/-161），保留 main 安全门禁与 B 的变更跟踪。其余工作树分支的提交已在 main 中或等价，未提交的本地文档/诊断探针保持原样。
+- `pnpm check`（0 错 0 警、八语 640 键）、`pnpm build`（主分块 582.51 kB 提示）、10 组 JS 回归、`cargo check -p sift --locked`、`cargo test --workspace --locked`（517 通过、0 失败、12 忽略）、5 项相关 ignored 夹具、`git diff --check` 和密钥/构建产物检查均通过。
+- 详细记录、提交映射、冲突处理和限制见 [REPORT.md](REPORT.md)；原始日志在本地 `target/verify333/`。B 已整合完成，无未决事项；未验证原生 WebView、读屏或真实清理。
+
+---
+
 # #316 扫描与 AI 认证统一交付
 
 - [PR #201](https://github.com/fancy2110/sift/pull/201) 在 `fancy2110/scan-correctness-fix` 的 `195dd68` 上追加 `e3db6a1`，整合 #309、#310 和 #315。仅两份交付记录冲突。快速查看保持只读，完整性和清理校验保留，远程 AI 默认关闭，自定义请求头与 Key 隔离。
