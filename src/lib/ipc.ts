@@ -757,6 +757,7 @@ export interface ScopeStatus {
 }
 
 export interface FsRevision {
+  changedDirs?: string[];
   verification?: { path: string; ticket: number; complete: boolean } | null;
   scope?: ScopeStatus | null;
   listingChanged?: string[];
@@ -793,15 +794,16 @@ export function onMonitorEvent(cb: (e: unknown) => void): Promise<UnlistenFn> {
 }
 
 export interface ScanSubscription {
+  changedDirs?: string[] | null;
   scope?: ScopeStatus | null;
   progress?: ProgressInfo | null;
   epoch:number; root:string|null; running:boolean; revision:number; storeRevision:number;
   stale:boolean; analysisStale:boolean; cancelled:boolean; failed?:boolean; snapshotError?:string|null;
 }
-export async function scanSubscription():Promise<ScanSubscription> {
+export async function scanSubscription(knownEpoch?: number, knownRevision?: number):Promise<ScanSubscription> {
   // A failed IPC is retried by the store. The older two-field completion
   // response cannot distinguish a storage failure from a user stop.
-  if (isTauri()) return call<ScanSubscription>('scan_subscription');
+  if (isTauri()) return call<ScanSubscription>('scan_subscription', { knownEpoch, knownRevision });
   const running=await scanRunning();
   const completion=await scanCompletion().catch(()=>null);
   return {epoch: running ?? completion?.[0] ?? 0,root:null,running:running!=null,

@@ -199,7 +199,7 @@ function restoreFixture(kind) {
           await click('.browse-entry');
           await click('.fx-file[title$="/'+(i?'second':'restricted')+'"]');
           await page.getByText(/无权读取此目录/).waitFor();
-          await click('.fx-ai');
+          await click('.fx-retry');
           await meta(i?/12/:/8/);
           await click('.fx-seg-first');
           await meta(i?/24/:/12/);

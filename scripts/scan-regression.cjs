@@ -7,8 +7,12 @@ const file = ts.createSourceFile('store.ts', read('store.svelte.ts'), ts.ScriptT
 const klass = file.statements.find(n => n.name?.text === 'AppStore');
 const methods = ['currentNode', 'parentNodeOf', 'MAX_CACHED_TREE_NODES', 'cacheNode', 'touch',
   'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries', 'sortedDirectories', 'listEntries',
+  'changeAffects', 'noteChanges',
   'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'isProtected'];
-const src = `class Store {
+const src = `${['changeIndex','changeKey','stripTrailingSlash','parentPathOf'].map(
+  m=>file.statements.find(n=>n.name?.text===m).getText(file)).join('\n')}
+class Store {
+  changes=changeIndex([]);findings=[];selectedIds=new Set();
   progress={}; skippedPaths=[]; permissionRequests=[]; protectedPaths=[]; scopePath='/Synthetic/Large';
   nodeByPath=new Map();childIds=new Map();settledChildren=new Set();
   scanEpoch=1;currentFiles=[];scanStopWaiters=new Map();generation=1;childSeq=0;
@@ -92,6 +96,16 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
   assert.equal(stale.scanEpoch,1);
   await stale.clean({...plan,purpose:'preview'},true);
   assert(!stale.cleaning && !stale.receipt);
+  const scopedReview = new Store();
+  Object.assign(scopedReview, {scanPhase:'completed',analysisPhase:'ready',cleanupMethod:'delete',
+    candidates:stale.candidates});
+  scopedReview.noteChanges(['/Synthetic/Large/sample.tmp2/logs']);
+  assert(scopedReview.review());
+  scopedReview.noteChanges(['/Synthetic/Large/sample.tmp']);
+  assert(!scopedReview.review());
+  assert(scopedReview.changeAffects('/Synthetic/Large/sample.tmp/a'));
+  assert(scopedReview.changeAffects('/Synthetic/Large'));
+  assert(!scopedReview.changeAffects('/Synthetic/Large/sample.tmp2/cache'));
   for (const change of [{analysisStale:true},{stale:true},{explorerUnverified:true},
     {progress:{denied:1}},{liveScope:{rejected:[],exact:false}},{permissionRequests:[{}]},
     {quickView:'locations'},{scanEpoch:2 ** 52 + 1},{scanEpoch:2},{revision:1},{cleanupMethod:'trash'},{analysisPhase:'error'},

@@ -66,10 +66,12 @@ function fixture(language, setting) {
         await click('.browse-entry');
         await click('[aria-haspopup=menu]');
         await click('[role=menuitemradio]:last-of-type[aria-checked=false]');
-        await click('.scan-volume');
+        await click('.fx-bar [aria-haspopup=menu]');
+        await click('[role=menu] .scan-volume');
         await page.keyboard.press('Escape');
         assert.deepEqual(await act(()=>[test.starts.length,test.cancels.length]),[1,0]);
-        await click('.scan-volume');
+        await click('.fx-bar [aria-haspopup=menu]');
+        await click('[role=menu] .scan-volume');
         await click('dialog[open] .btn-primary');
         await page.waitForFunction(()=>test.cancels.length === 1);
         assert.equal(await act(()=>test.starts.length),1);

@@ -1,8 +1,8 @@
 <script lang="ts">
   /**
    * Single-list browser: always shows the current directory. The top bar
-   * carries the volume picker, an up button and a breadcrumb path; the header
-   * above the list explains the directory with the model. Works without a scan.
+   * carries navigation and AI actions. Directory totals stay below the
+   * scrollable list, including when only the first page has been loaded.
    */
   import Icon from './Icon.svelte';
   import LocationPicker from './LocationPicker.svelte';
@@ -117,9 +117,6 @@
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   });
 
-  const currentName = $derived(
-    store.explorerPath.split('/').filter(Boolean).pop() ?? '/'
-  );
   const volume = $derived(
     [...store.volumes]
       .filter((item) => store.explorerPath === item.mountPoint ||
@@ -255,75 +252,32 @@
         <span class="fx-selected-size">{formatSize(store.explorerSelected.size)}</span>
       </span>
     {/if}
-    {#if volume}
-      <button class="btn btn-quiet btn-sm scan-volume" disabled={store.switching || store.scanPhase === 'cancelling' ||
-        (store.scanning && volume.mountPoint === store.scopePath)}
-        onclick={() => volume && store.selectDisk(volume.id)}>{t('batch.scan')}</button>
+    {#if !denied && !store.explorerReadError}
+      <button
+        type="button"
+        class="fx-ai"
+        disabled={!store.explorerPath || store.explorerReading || store.explorerAi.loading || store.explorerRightLoading}
+        onclick={async () => {
+          const path = store.explorerPath;
+          await store.refreshExplorer(true);
+          if (path === store.explorerPath) await store.askExplorerAi();
+        }}
+      >
+        <span class="fx-spin-wrap" class:fx-spin={store.explorerAi.loading}>
+          <Icon name={store.explorerAi.loading ? 'refresh' : 'spark'} size={12} />
+        </span>
+        {store.explorerAi.loading ? t('explorer.aiReading') : t('explorer.aiButton')}
+      </button>
     {/if}
   </div>
   {#if store.previewNotice}<p class="notice" role="status">{store.previewNotice}</p>{/if}
-  {#if store.analysisStale || store.partialScan || denied}
-    <div class="notice">
-      <span>{store.awaitingVerification ? t('batch.unknown') : store.analysisStale ? t('disk.readonly') : store.stale || store.explorerUnverified ?
-        t('explorer.unverified') : t('batch.readonly')}</span>
-      {#if denied || store.restricted}
-        <button class="btn btn-quiet btn-sm" onclick={() => store.showPermissions(denied ? store.explorerPath : '')}>{t('permission.drawerTab')}</button>
-      {/if}
-      {#if store.explorerUnverified}
-        <button class="btn btn-quiet btn-sm" onclick={() => store.refreshExplorer(true)}>{t('env.refresh')}</button>
-      {:else if store.analysisStale}
-        <button class="btn btn-quiet btn-sm" title={store.scopePath ?? ''} disabled={store.cleaning}
-          onclick={() => store.rescan()}>{t('home.scan.rescan')} · {store.scanVolume?.name ?? store.scopePath}</button>
-      {/if}
-    </div>
-  {/if}
 
   <div class="fx-main">
-    <div class="fx-main-head" inert={previewOpen && narrow.current}>
-      <div class="fx-main-title">
-        <p class="fx-folder-name">{currentName}</p>
-        <p class="fx-folder-meta">
-          {#if store.explorerReading}
-            {t('explorer.loading')}
-          {:else if denied || store.explorerReadError}
-            {denied ? t('ctx.noPermission') : store.explorerReadError}
-          {:else}
-            {#if store.explorerUnverified}{t('explorer.unverified')} · {/if}
-            {t('explorer.itemsSummary', [
-              String(store.explorerCount),
-              quantity(store.explorerTotal, store.explorerQuality)
-            ])}
-          {/if}
-        </p>
-        {#if !denied && store.explorerAi.summary}
-          <p class="fx-purpose" title={store.explorerAi.summary}>{store.explorerAi.summary}</p>
-        {/if}
-      </div>
-      {#if denied || store.explorerReadError}
-        <button type="button" class="fx-ai" disabled={store.explorerRightLoading}
-          onclick={() => void store.refreshExplorer(true)}>{t('env.refresh')}</button>
-      {:else if !store.explorerReading}
-        <button
-          type="button"
-          class="fx-ai"
-          disabled={store.explorerAi.loading || store.explorerRightLoading}
-          onclick={async () => {
-            await store.refreshExplorer(true);
-            await store.askExplorerAi();
-          }}
-        >
-          <span class="fx-spin-wrap" class:fx-spin={store.explorerAi.loading}>
-            <Icon name={store.explorerAi.loading ? 'refresh' : 'spark'} size={12} />
-          </span>
-          {store.explorerAi.loading ? t('explorer.aiReading') : t('explorer.aiButton')}
-        </button>
-      {/if}
-    </div>
-
-    {#if !denied && store.explorerAi.error}
-      <div class="fx-ai-card fx-ai-error">
-        <p class="fx-ai-text">{store.explorerAi.error}</p>
-      </div>
+    {#if !denied && !store.explorerReadError && (store.explorerAi.error || store.explorerAi.summary)}
+      <p class="fx-purpose" class:fx-ai-error={!!store.explorerAi.error} role="status"
+        inert={previewOpen && narrow.current}>
+        {store.explorerAi.error || store.explorerAi.summary}
+      </p>
     {/if}
 
     <svg width="0" height="0" class="absolute" aria-hidden="true">
@@ -334,7 +288,18 @@
     </svg>
     <div class="fx-files" bind:this={files} inert={previewOpen && narrow.current}>
       {#if denied || store.explorerReadError}
-        <p class="fx-hint" role="status">{denied ? t('explorer.deniedHint') : store.explorerReadError}</p>
+        <div class="fx-unavailable">
+          <p class="fx-hint" role="status">{denied ? t('explorer.deniedHint') : store.explorerReadError}</p>
+          {#if denied}
+            <button type="button" class="btn btn-quiet btn-sm" onclick={() => store.showPermissions(store.explorerPath)}>
+              {t('permission.drawerTab')}
+            </button>
+          {/if}
+          <button type="button" class="btn btn-quiet btn-sm fx-retry" disabled={store.explorerRightLoading}
+            onclick={() => void store.refreshExplorer(true)}>
+            <Icon name="refresh" size={12} />{t('env.refresh')}
+          </button>
+        </div>
       {:else}
         {#each visibleEntries as entry (entry.path)}
           {@const finding = store.findingForPath(entry.path)}
@@ -434,6 +399,26 @@
         {/if}
       {/if}
     </div>
+
+    {#if !denied && !store.explorerReadError}
+      <footer class="fx-folder-meta" inert={previewOpen && narrow.current}>
+        {#if store.explorerReading}
+          {t('explorer.loading')}
+        {:else}
+          {#if store.explorerUnverified}{t('explorer.unverified')} · {/if}
+          {t('explorer.itemsSummary', [
+            String(store.explorerCount),
+            quantity(store.explorerTotal, store.explorerQuality)
+          ])}
+          {#if store.explorerUnverified}
+            <button type="button" aria-label={t('env.refresh')} title={t('env.refresh')}
+              disabled={store.explorerRightLoading} onclick={() => void store.refreshExplorer(true)}>
+              <Icon name="refresh" size={12} />
+            </button>
+          {/if}
+        {/if}
+      </footer>
+    {/if}
 
     {#if store.explorerPreview}
       {@const preview = store.explorerPreview}
@@ -608,7 +593,7 @@
     z-index: 5;
   }
   @media (min-width: 1081px) {
-    .fx-main:has(.fx-preview) > :is(.fx-main-head, .fx-files) { width: 50%; }
+    .fx-main:has(.fx-preview) > :is(.fx-purpose, .fx-files, .fx-folder-meta) { width: 50%; }
   }
   @media (max-width: 1080px) {
     .fx-preview { width: 100%; background: var(--color-surface); }
@@ -689,41 +674,48 @@
     font-family: var(--font-mono, monospace);
     font-size: 11px;
   }
-  .fx-main-head {
+  .fx-folder-meta {
     flex: none;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--color-border);
+    justify-content: center;
+    min-height: 32px;
+    padding: 4px 16px;
+    border-top: 1px solid var(--color-border);
+    color: var(--color-muted);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
   }
-  .fx-main-title {
-    min-width: 0;
+  .fx-folder-meta button {
+    display: inline-grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    margin-left: 4px;
+    border-radius: 6px;
+    cursor: pointer;
   }
-  .fx-folder-name {
-    margin: 0;
-    font-size: 14px;
-    font-weight: 650;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .fx-folder-meta {
-    margin: 1px 0 0;
-    font-size: 11px;
-    color: var(--color-faint);
+  .fx-folder-meta button:hover { background: var(--color-segment-hover); }
+  .fx-unavailable {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
   }
   .fx-purpose {
-    margin: 3px 0 0;
-    font-size: 11px;
-    line-height: 1.45;
+    flex: none;
+    margin: 0;
+    padding: 10px 16px;
+    max-height: 30%;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    border-bottom: 1px solid var(--color-border);
+    font-size: 12px;
+    line-height: 1.6;
     color: var(--color-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 560px;
   }
+  .fx-ai-error { color: var(--color-warn); }
   .fx-ai {
     flex: none;
     display: inline-flex;
@@ -874,19 +866,5 @@
     margin: 12px 10px;
     font-size: 12px;
     color: var(--color-faint);
-  }
-  .fx-ai-card {
-    flex: none;
-    margin: 10px 14px 0;
-    padding: 10px 12px;
-    border-radius: 10px;
-    border: 1px solid color-mix(in oklch, var(--color-warn) 45%, transparent);
-    background: color-mix(in oklch, var(--color-warn) 8%, transparent);
-  }
-  .fx-ai-text {
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.6;
-    white-space: pre-wrap;
   }
 </style>

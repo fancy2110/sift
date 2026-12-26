@@ -60,6 +60,7 @@
     ['failed', 'stopped', 'error', 'pending'].includes(store.scanStatus));
   const inSuggestions = $derived(store.subTab === 'smart');
   const emptyStatus = $derived(inSuggestions && !store.smartItems.length);
+  const changedItems = $derived(store.smartItems.some(item => store.changeAffects(item.path)));
 
   // Family-driven icon: never infer from a (possibly localized) path string.
   function kindIcon(item: { kind: string; isDir: boolean; safety: string }): string {
@@ -288,6 +289,13 @@
             {:else if store.scanError}
               <p class="sched-banner-text" role="alert">{store.scanError}</p>
             {/if}
+            {#if changedItems && !inlineStatus}
+              <div class="sched-banner">
+                <div class="sched-banner-text" role="status">{t('disk.changedSuggestions')}</div>
+                <button type="button" class="sched-banner-btn" disabled={store.scanning}
+                  onclick={() => store.rescan()}>{t('home.scan.rescan')}</button>
+              </div>
+            {/if}
             {#if store.scheduledPending}
               <div class="sched-banner">
                 <span class="sched-banner-text">
@@ -300,13 +308,14 @@
             {/if}
             {#each smartRows as item, i (item.id)}
               {@const checked = store.isSelected(item.id)}
+              {@const changed = store.changeAffects(item.path)}
               <article class="smart-card" in:listIn={{ index: i }}>
                 <button
                   type="button"
                   role="checkbox"
                   aria-checked={checked}
                   disabled={!store.canClean || !store.eligible(item.path)}
-                  aria-label={item.path + ' · ' + (item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge'))}
+                  aria-label={item.path + ' · ' + (changed ? t('disk.changed') : item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge'))}
                   class="check-box"
                   class:check-on={checked}
                   onclick={() => store.toggleSelected(item.id)}
@@ -359,8 +368,8 @@
                   <Icon name="clock" size={14} />
                 </button>
 
-                <span class="ai-badge" class:caution={item.safety !== 'safe' || !recyclable(item)}>
-                  {item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge')}
+                <span class="ai-badge" class:caution={changed || item.safety !== 'safe' || !recyclable(item)}>
+                  {changed ? t('disk.changed') : item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge')}
                 </span>
               </article>
             {:else}

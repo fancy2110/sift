@@ -505,7 +505,11 @@ impl DirectoryEntry {
 }
 
 /// XOR per entry, after deduplication. None denotes a non-owner, distinct
-/// from a charged sparse or empty file. Versioned by the folder DB schema.
+/// from a charged sparse or empty file. A child directory's mtime changes
+/// when its own listing changes. Including it here would attribute a write
+/// to the parent as well, needlessly invalidating all sibling subtrees.
+/// Keep it where there is no inode to distinguish a same-name replacement.
+/// Older nonzero directory mtimes cause a conservative miss on first read.
 pub fn entry_signature(
     name: &[u8],
     dir: bool,
@@ -521,7 +525,7 @@ pub fn entry_signature(
         name,
         dir,
         ino,
-        mtime,
+        if dir && ino != 0 { 0 } else { mtime },
         if dir { 0 } else { len },
         charge,
         linked,
@@ -576,6 +580,16 @@ impl DirectorySummary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_listing_signature_distinguishes_replacement_from_child_activity() {
+        let sig =
+            |dir, ino, time| super::entry_signature(b"child", dir, ino, time, 0, Some(0), false);
+        assert_eq!(sig(true, 1, 10), sig(true, 1, 20));
+        assert_ne!(sig(true, 1, 10), sig(true, 2, 10));
+        assert_ne!(sig(true, 0, 10), sig(true, 0, 20));
+        assert_ne!(sig(false, 1, 10), sig(false, 1, 20));
+    }
+
     use super::*;
 
     /// The platform's system mount point: `/` or `C:\`.

@@ -232,6 +232,15 @@ fn watch_job(
             }
             let current = identity(&root);
             if current != watched {
+                let _gate = manager.start_gate.lock().unwrap();
+                if !manager.is_current_epoch(epoch) || !live.load(Ordering::Acquire) {
+                    break;
+                }
+                if epoch != 0 {
+                    folders.mark_analysis_invalid(true);
+                    manager.invalidate_analysis();
+                }
+                drop(_gate);
                 watched = current;
                 checked = None;
                 stale = true;
@@ -419,8 +428,8 @@ fn watch_job(
             work.dedup();
             let mut invalid = false;
             let mut signatures = std::collections::HashMap::new();
-            let mut semantic = false;
-            let mut unknown = false;
+            let mut changed_dirs = Vec::new();
+            let mut access_changed = false;
             let mut renew = Vec::new();
             let mut unverified = Vec::new();
             let mut bytes = 0usize;
@@ -545,20 +554,24 @@ fn watch_job(
                             }
                             continue;
                         }
-                        if old.is_some() || current.quality == sift_core::SizeQuality::Rejected {
-                            semantic = true;
+                        if current.quality == sift_core::SizeQuality::Rejected {
+                            access_changed = true;
+                        } else if old.is_some() {
+                            changed_dirs.push(path.clone());
                         } else {
                             let prior = folders.list(&path);
                             if prior.state == ListingState::Missing {
-                                // Legacy DB without a signature. Rebuild its baseline
-                                // and quarantine risky operations until a new analysis.
-                                unknown = true;
+                                // A new subtree or a legacy row without a baseline
+                                // cannot authorize cleanup of this branch.
+                                changed_dirs.push(path.clone());
                             } else {
                                 let mut previous = prior.entries;
                                 previous.sort_by(|a, b| a.path.cmp(&b.path));
                                 let mut sorted = rows.clone();
                                 sorted.sort_by(|a, b| a.path.cmp(&b.path));
-                                semantic |= previous != sorted;
+                                if previous != sorted {
+                                    changed_dirs.push(path.clone());
+                                }
                             }
                         }
                         if epoch != 0 && dir != root && !current.verified {
@@ -569,7 +582,7 @@ fn watch_job(
                     }
                     Err(_) => {
                         if folders.size(&path).quality != sift_core::SizeQuality::Rejected {
-                            semantic = true;
+                            access_changed = true;
                             rejected.push(path);
                         }
                     }
@@ -654,10 +667,11 @@ fn watch_job(
                         folders.mark_audit_unknown(true);
                         return false;
                     }
-                    if semantic || unknown {
+                    // Draining edits queued during a scan must not discard the
+                    // analysis tree before the UI even gets to analyze it.
+                    // Only direct listings belong here, never ancestor sums.
+                    if access_changed || !folders.note_changed_dirs(&changed_dirs) {
                         folders.mark_analysis_invalid(true);
-                    }
-                    if semantic {
                         manager.invalidate_analysis();
                     }
                     true
@@ -728,6 +742,7 @@ fn watch_job(
                     "revision":sequence,
                     "storeRevision":folders.revision(),
                     "analysisStale":manager.analysis_stale(),
+                    "changedDirs":changed_dirs,
                     "listingChanged":listing_changed,
                     "sizes":sizes,
                     "rejected":rejected,
@@ -1137,7 +1152,10 @@ mod tests {
                 state.request_audit();
                 rx.recv_timeout(Duration::from_secs(25)).ok()?;
                 assert!(state.passes.load(Ordering::Acquire) >= before + 2);
-                assert!(manager.analysis_stale() && idx.analysis_blocked());
+                assert!(!manager.analysis_stale());
+                assert!(idx.analysis_blocked() && idx.overlaps_change(&file));
+                assert!(idx.overlaps_change(&root));
+                assert!(!idx.overlaps_change(&neighbors[1]));
                 Some(())
             })();
             active.store(false, Ordering::Release);

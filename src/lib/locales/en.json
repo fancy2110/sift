@@ -20,6 +20,7 @@
   "quick.start": "Measure selected ({0})",
   "quick.edit": "Choose again",
   "quick.review": "Scan this volume in full for review ({0})",
+  "disk.changedSuggestions": "Suggestions marked as changed are read-only. Rescan to update them.",
   "disk.confirm": "Scan {0} and update cleanup suggestions?",
   "disk.start": "Click to scan",
   "disk.elapsed": "Scan duration",

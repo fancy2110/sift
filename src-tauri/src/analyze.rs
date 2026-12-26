@@ -163,6 +163,7 @@ pub struct FindingDto {
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisSummaryDto {
     pub findings: Vec<FindingDto>,
+    pub changed_dirs: Vec<PathBuf>,
     pub reclaimable_bytes: u64,
     pub safe_bytes: u64,
     pub known_cleanable_bytes: u64,
@@ -314,8 +315,21 @@ pub(crate) fn analyze_current_with(
     }
 
     // Requirement 2: persist what is definitively cleanable plus the verdicts.
+    let folders = services.store.folders();
+    // A change may have arrived during analysis. Keep the scan snapshot
+    // available for inspection but never persist affected verdicts.
+    let mut changed = Vec::new();
+    if folders.has_changed_dirs() {
+        for item in std::mem::take(&mut report.items) {
+            if folders.overlaps_change(&item.candidate.path) {
+                changed.push(item);
+            } else {
+                report.items.push(item);
+            }
+        }
+    }
     services.store.record_analysis(&report, now_ms());
-    services.store.folders().mark_analysis_invalid(false);
+    folders.mark_analysis_invalid(false);
 
     // Merge model-proposed maintenance into the catalog hints. The model can
     // refine the explanation of an existing action, but cannot invent a new
@@ -333,7 +347,7 @@ pub(crate) fn analyze_current_with(
     let _ = services.store.flush_if_dirty();
 
     let cleanable = services.store.cleanable();
-    let findings = {
+    let mut findings: Vec<_> = {
         // Merge the fresh report into the remembered path map instead of
         // replacing it. Clearing first made every item that disappeared from
         // one analysis (a different focus subtree, a transient enumeration
@@ -374,8 +388,18 @@ pub(crate) fn analyze_current_with(
             .collect()
     };
 
+    // Snapshot-only rows never enter the executable report or totals.
+    // Send the change boundaries with them, even if the watcher event is
+    // still queued behind the command response.
+    for item in changed {
+        let mut finding = finding_dto(&item, &cleanable, String::new());
+        finding.known_cleanable = false;
+        finding.approved_for_auto = false;
+        findings.push(finding);
+    }
     Ok(AnalysisSummaryDto {
         findings,
+        changed_dirs: folders.changed_dirs(),
         reclaimable_bytes: report.reclaimable(),
         safe_bytes: report.safe_bytes(),
         known_cleanable_bytes: cleanable.total_bytes(),
@@ -606,7 +630,7 @@ fn cleanup_scope_verified(folders: &sift_store::FolderIndex, root: &std::path::P
         let view = folders.size(path);
         view.exact && view.verified
     }) && folders.rejected_under(root).is_empty()
-        && !folders.analysis_blocked()
+        && !folders.review_blocked()
 }
 
 /// Admit a reviewed snapshot on the blocking worker. Never re-read the
@@ -621,10 +645,11 @@ pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<Cleanup
         let cancel = sift_platform::trash::TrashCancel::new();
         let (report, paths) = {
             let _gate = manager.start_gate.lock().unwrap();
+            let folders = store.folders();
             if !batch.admitted(&manager)
                 || watch.stale.load(Ordering::Acquire)
                 || watch.revision.load(Ordering::Acquire) != batch.revision
-                || !cleanup_scope_verified(&store.folders(), &batch.root)
+                || !cleanup_scope_verified(&folders, &batch.root)
             {
                 return Err("home.scan.outdated".into());
             }
@@ -632,6 +657,9 @@ pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<Cleanup
             let report = services.last_report.lock().unwrap();
             let paths =
                 batch.validate(&report, &settings.cleanup_method, &settings.protected_paths)?;
+            if paths.iter().any(|p| folders.overlaps_change(p.as_ref())) {
+                return Err("home.scan.outdated".into());
+            }
             let mut active = services.cleanup_cancel.lock().unwrap();
             if active.is_some() {
                 return Err("err.deleteNotConfirmed".into());
@@ -754,7 +782,15 @@ fn perform_cleanup_with(
     cancel: Option<&sift_platform::trash::TrashCancel>,
     reviewed_method: Option<bool>,
 ) -> Vec<crate::cleanup::DeleteResultItem> {
-    if store.folders().analysis_blocked() {
+    let folders = store.folders();
+    // Only an explicitly reviewed batch has epoch/revision and identity
+    // checks. Automatic and remembered actions still fail on any change.
+    let blocked = if reviewed_method.is_some() && !automatic {
+        folders.review_blocked() || paths.iter().any(|p| folders.overlaps_change(p.as_ref()))
+    } else {
+        folders.analysis_blocked()
+    };
+    if blocked {
         return paths.iter().map(|path|crate::cleanup::DeleteResultItem{path:path.clone(),ok:false,error:Some("err.scanNotReady".into()),cancelled:false}).collect();
     }
     let cleanable = store.cleanable();
@@ -2603,6 +2639,35 @@ mod tests {
     }
 
     #[test]
+    fn live_changes_block_related_targets_and_all_unattended_cleanup() {
+        let store = Arc::new(Store::in_memory());
+        let folders = store.folders();
+        let changed = "/scan/cache/active";
+        assert!(folders.note_changed_dirs(&[changed.to_owned()]));
+        assert!(folders.analysis_blocked());
+        assert!(!folders.review_blocked());
+        assert!(folders.overlaps_change("/scan/cache".as_ref()));
+        assert!(folders.overlaps_change("/scan/cache/active/entry".as_ref()));
+        assert!(!folders.overlaps_change("/scan/cache/active-old".as_ref()));
+        let paths = vec!["/scan/other".to_owned(), changed.to_owned()];
+        let report = HashMap::new();
+        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(false));
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .all(|r| r.error.as_deref() == Some("err.scanNotReady")));
+        let automatic = perform_cleanup_with(&store, &report, &paths[..1], true, None, None);
+        assert_eq!(automatic[0].error.as_deref(), Some("err.scanNotReady"));
+        folders.mark_audit_unknown(true);
+        assert!(folders.review_blocked());
+        folders.reset_analysis_scope();
+        folders.mark_audit_unknown(false);
+        assert!(folders.review_blocked());
+        folders.mark_analysis_invalid(false);
+        assert!(!folders.analysis_blocked() && !folders.overlaps_change(changed.as_ref()));
+    }
+
+    #[test]
     fn reviewed_permanent_batch_preflights_all_objects_and_uses_bound_method() {
         let store = Arc::new(Store::in_memory());
         let root =
@@ -2633,6 +2698,9 @@ mod tests {
             );
         }
         std::fs::write(root.join("b"), b"different").unwrap();
+        assert!(store
+            .folders()
+            .note_changed_dirs(&[root.join("other").to_string_lossy().into_owned()]));
         let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(true));
         assert!(results.iter().all(|r| !r.ok));
         assert!(root.join("a").exists() && root.join("b").exists());
