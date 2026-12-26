@@ -86,6 +86,7 @@ impl WatchdogTraversal {
         self.armed = None;
     }
 
+    #[cfg(test)]
     fn buffered_len(&self) -> usize {
         self.buffered
     }
@@ -2042,7 +2043,14 @@ mod tests {
                         .entries
                         .iter()
                         .any(|entry| entry.name == "new.bin")
+                    && idx.overlaps_change(&leaf)
                 {
+                    // A periodic watchdog hit must still feed live-change
+                    // safety (#333): the changed listing blocks overlapping
+                    // cleanup and unattended work without failing a reviewed
+                    // batch for unrelated paths.
+                    assert!(idx.analysis_blocked());
+                    assert!(!idx.review_blocked());
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));

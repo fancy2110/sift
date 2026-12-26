@@ -2393,6 +2393,36 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_scope_combines_rejected_summary_gate_and_live_change_safety() {
+        let index = sift_store::FolderIndex::default();
+        let root = std::path::Path::new("/scope");
+        index.apply_measured_size("/scope", 8192, true);
+        assert!(cleanup_scope_verified(&index, root));
+        index.reject("/scope/locked");
+        assert!(index.has_rejected_under(root));
+        assert!(!cleanup_scope_verified(&index, root));
+
+        // Live changes keep their #333 semantics: direct listing changes
+        // block unattended cleanup and overlapping reviewed paths, while a
+        // reviewed batch for unrelated paths can still pass the global scope
+        // gate (never weakened to analysis_blocked).
+        let changed = sift_store::FolderIndex::default();
+        changed.apply_measured_size("/scope", 8192, true);
+        assert!(changed.note_changed_dirs(&["/scope/active".to_owned()]));
+        assert!(!changed.review_blocked());
+        assert!(changed.analysis_blocked());
+        assert!(changed.overlaps_change(std::path::Path::new("/scope/active/file")));
+        assert!(!changed.overlaps_change(std::path::Path::new("/scope/other")));
+        assert!(cleanup_scope_verified(&changed, root));
+
+        let gated = sift_store::FolderIndex::default();
+        gated.apply_measured_size("/scope", 8192, true);
+        gated.mark_audit_unknown(true);
+        assert!(gated.review_blocked());
+        assert!(!cleanup_scope_verified(&gated, root));
+    }
+
+    #[test]
     fn services_load_without_warnings_on_a_clean_machine() {
         let services = AppServices::new();
         assert!(!services.monitor_running());
