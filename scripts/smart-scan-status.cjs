@@ -22,15 +22,20 @@ async function check(page, language, out) {
   await page.goto('https://sift.invalid/');
   const root = '/Synthetic/Small';
   await page.locator('.hub-scope[title="' + root + '"]').waitFor();
+  assert.equal(await page.locator('.hub-card').count(), 3);
+  assert.equal(await page.getByText(strings['home.card.dashboard'], { exact: false }).count(), 0);
   await page.locator('.orbit').click();
   await page.evaluate(() => {
     test.batch({ permissions: [{ id: 'p', name: 'locked', path: '/Synthetic/Small/locked', tcc: true }] });
     test.finish({ progress: { ...test.progress, awaiting: 1 } });
   });
   await page.waitForFunction(() => test.analyses === 1);
-  await page.locator('.hub-card:nth-child(2)').click();
+  await page.locator('.smart-entry').click();
 
-  const sheet = page.locator('.sheet');
+  await page.locator('#tab-smart[aria-selected=true]').waitFor();
+  assert.deepEqual(await page.getByRole('tab').evaluateAll(tabs => tabs.map(tab => tab.id)),
+    ['tab-smart', 'tab-explorer', 'tab-history', 'tab-routines']);
+  const sheet = page.locator('.smart-sheet');
   const state = sheet.getByRole('status');
   const retry = page.getByRole('button', { name: strings['home.scan.rescan'], exact: true });
   const permissions = sheet.locator('[aria-haspopup=dialog]');
@@ -43,7 +48,7 @@ async function check(page, language, out) {
         a.effect?.getTiming().iterations === Infinity || a.playState !== 'running');
     });
     const overflow = await page.evaluate(() => {
-      const selectors = '.sheet, .choices, .scan-state, .scan-state *, .sp-status, .sp-confirm';
+      const selectors = '.smart-sheet, .segmented, .seg-tab, .scan-state, .scan-state *, .sp-status, .sp-confirm';
       return [...document.querySelectorAll(selectors)].filter(el => {
         if (!(el instanceof HTMLElement)) return false;
         const rect = el.getBoundingClientRect();
@@ -55,6 +60,7 @@ async function check(page, language, out) {
     if (out) await page.screenshot({ path: path.join(out, label + '.png') });
   };
   await state.filter({ hasText: strings['sub.partialHint'] }).waitFor();
+  assert.equal(await page.locator('.overview, .choices, .gauge, .folder').count(), 0);
   assert.equal(await retry.count(), 1);
   if (language === 'zh') await shot('partial-empty');
   // Reproduce concurrent stale scan data, invalidated suggestions and missing access.
@@ -66,7 +72,7 @@ async function check(page, language, out) {
   await state.filter({ hasText: title }).waitFor();
   assert.equal((await page.locator('.subpage').innerText()).split(title).length - 1, 1);
   assert((await state.innerText()).includes(strings['sub.refreshHint']));
-  assert.equal(await page.locator('.change-notice, .sheet .sched-banner, .sheet .panel-empty').count(), 0);
+  assert.equal(await page.locator('.change-notice, .smart-sheet .sched-banner, .smart-sheet .panel-empty').count(), 0);
   assert.equal(await retry.count(), 1);
   assert(await retry.evaluate(el => el.matches('.btn-primary:enabled')));
   assert(await page.locator('.sp-confirm').isDisabled());

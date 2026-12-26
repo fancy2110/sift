@@ -21,6 +21,7 @@
   const name = $derived(volume?.name || target?.split(/[/\\]/).filter(Boolean).pop() || target || '—');
   const status = $derived(t('home.scan.' + store.scanStatus));
   const suggestions = $derived(store.analysisPhase === 'ready' && !store.analysisStale && store.hasFindings);
+  const suggestedBytes = $derived(store.smartItems.reduce((sum, item) => sum + item.size, 0));
   const used = $derived(store.usedPercent);
   const live = $derived(store.scanPhase === 'completed' ? store.liveScope : null);
 
@@ -50,15 +51,11 @@
 
   <div class="hub-center"><ScanSwitch /></div>
   <div class="hub-stats" id="scan-state">
-    <span class="hub-eyebrow" role="status" class:sr-only={suggestions}
+    <span class="hub-eyebrow" role="status"
       class:problem={store.scanPhase === 'failed' || store.scanStatus === 'error'}>
       {store.scanPhase === 'idle' ? t('disk.start') + ' · ' + t('quick.full') : store.awaitingVerification ? t('batch.unknown') : status}
     </span>
-    {#if suggestions}
-      <button class="btn btn-primary suggestions" onclick={() => store.goSub('smart')}>
-        {t('batch.view', [store.smartItems.length])}<Icon name="chevronRight" size={15} />
-      </button>
-    {:else if store.scanning || (store.hasProgress && !store.analysisStale && !store.partialScan)}
+    {#if store.scanning || (store.hasProgress && !store.analysisStale && !store.partialScan)}
       <span>{t('home.scan.files', [store.progress.files.toLocaleString()])}</span>
     {/if}
     {#if store.analysisStale}
@@ -83,29 +80,23 @@
   {#if store.quickView}<QuickView picker={store.quickView === 'picker'} />{/if}
 
   <div class="hub-cards">
-    <button class="hub-card" onclick={() => store.goFolders()}>
-      <span class="glyph"><Icon name="pie" size={19} /></span>
-      <span class="card-title">{t('home.card.dashboard')} · {name}</span>
+    <button class="hub-card smart-entry" class:suggestions onclick={() => store.goSub('smart')}>
+      <span class="glyph violet"><Icon name="spark" size={19} /></span>
+      <span class="card-title">{t('home.card.smart')}</span>
+      <strong>{suggestions ? formatSize(suggestedBytes) : '—'}</strong>
+      <span>{suggestions ? t('batch.view', [store.smartItems.length]) + (store.partialScan ? ' · ' + t('disk.readonly') : '')
+        : store.analysisStale ? t('disk.readonly') : store.scanning || store.scanPhase === 'idle' ? t('disk.wait') : status}</span>
+    </button>
+    <button class="hub-card browse-entry" onclick={browse}>
+      <span class="glyph"><Icon name="layers" size={19} /></span>
+      <span class="card-title">{t('home.card.explorer')} · {name}</span>
       <strong aria-label={used == null ? undefined : t('location.used', [Math.round(used), name])}>
         {used == null ? '—' : Math.round(used) + '%'}
       </strong>
-      <span>{volume && used != null ? t('home.healthFree', [formatSize(volume.availableBytes)]) : t('home.card.dashboardSub')}</span>
+      <span>{volume && used != null ? t('home.healthFree', [formatSize(volume.availableBytes)]) : t('home.browse')}</span>
       {#if used != null}
         <span class="bar" aria-hidden="true"><span class:low={used > 80} class:critical={used > 92} style:width={used + '%'}></span></span>
       {/if}
-    </button>
-    <button class="hub-card" onclick={() => store.goSub('smart')}>
-      <span class="glyph violet"><Icon name="spark" size={19} /></span>
-      <span class="card-title">{t('home.card.smart')}</span>
-      <strong>{suggestions ? formatSize(store.totalReclaimable) : '—'}</strong>
-      <span>{suggestions ? t('dash.itemCount', [store.smartItems.length]) + (store.partialScan ? ' · ' + t('disk.readonly') : '')
-        : store.analysisStale ? t('disk.readonly') : store.scanning || store.scanPhase === 'idle' ? t('disk.wait') : status}</span>
-    </button>
-    <button class="hub-card" onclick={browse}>
-      <span class="glyph"><Icon name="layers" size={19} /></span>
-      <span class="card-title">{t('home.card.explorer')}</span>
-      <strong>{t('home.browse')}</strong>
-      <span title={target}>{name}</span>
     </button>
     <button class="hub-card" onclick={() => store.goSub('history')}>
       <span class="glyph green"><Icon name="clock" size={19} /></span>
@@ -156,10 +147,10 @@
   .quick-actions { display: flex; gap: 10px; margin-bottom: 15px; }
   .quick-actions :global(svg) { color: var(--color-pri); }
   .quick-actions button:disabled { opacity: .5; }
-  .suggestions { height: 36px; padding: 0 18px; border-radius: 12px; }
+  .suggestions > span:last-child { color: var(--color-pri); font-weight: 600; }
   .problem { color: var(--color-danger); }
   .warning { color: var(--color-warn); }
-  .hub-cards { width: 91%; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 20px; }
+  .hub-cards { width: 91%; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 20px; }
   .hub-card {
     display: flex;
     flex-direction: column;

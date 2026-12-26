@@ -91,6 +91,26 @@
           </li>
         {/each}
       </ul>
+      {#if volume}
+        <div class="mt-1 border-t pt-1" style="border-color: var(--color-border)">
+          <button
+            type="button"
+            role="menuitem"
+            class="scan-volume loc-item flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] disabled:opacity-50"
+            disabled={store.switching || store.cleaning || store.scanPhase === 'cancelling' ||
+              (store.scanning && volume.mountPoint === store.scopePath)}
+            onclick={() => {
+              open = false;
+              trigger.focus();
+              if (volume) void store.selectDisk(volume.id);
+            }}
+          >
+            <Icon name="refresh" size={14} />
+            <span class="shrink-0">{t('batch.scan')}</span>
+            <span class="truncate text-[var(--color-faint)]">{volume.name}</span>
+          </button>
+        </div>
+      {/if}
     </div>
   {/if}
 </div>

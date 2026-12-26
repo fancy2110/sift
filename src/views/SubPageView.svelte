@@ -1,5 +1,5 @@
 <script lang="ts">
-  import DiskOverview from '../lib/components/DiskOverview.svelte';
+  import EnvironmentPanel from '../lib/components/EnvironmentPanel.svelte';
   import SmartScanStatus from '../lib/components/SmartScanStatus.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import CleanupReview from '../lib/components/CleanupReview.svelte';
@@ -7,11 +7,10 @@
   import RoutineComposer from '../lib/components/RoutineComposer.svelte';
   import TaskMoreMenu from '../lib/components/TaskMoreMenu.svelte';
   import ExplorerColumns from '../lib/components/ExplorerColumns.svelte';
-  import { store } from '../lib/store.svelte';
+  import { store, type SubTab } from '../lib/store.svelte';
   import { formatSize } from '../lib/format';
   import type { Node, Routine } from '../lib/types';
   import type { CleanupRule } from '../lib/ipc';
-  type SubTab = 'smart' | 'explorer' | 'history' | 'routines';
   import { onMount, tick } from 'svelte';
   import { fade, scale } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
@@ -59,8 +58,9 @@
   );
   const inlineStatus = $derived(store.partialScan || store.analysisStale ||
     ['failed', 'stopped', 'error', 'pending'].includes(store.scanStatus));
-  const inSuggestions = $derived(store.subTab === 'smart' && !store.showFolders);
-  const emptyStatus = $derived(inSuggestions && inlineStatus && !store.smartItems.length);
+  const inSuggestions = $derived(store.subTab === 'smart');
+  const emptyStatus = $derived(inSuggestions && !store.smartItems.length);
+  const changedItems = $derived(store.smartItems.some(item => store.changeAffects(item.path)));
 
   // Family-driven icon: never infer from a (possibly localized) path string.
   function kindIcon(item: { kind: string; isDir: boolean; safety: string }): string {
@@ -85,13 +85,13 @@
   }
 
   let expanded = $state('');
-  let origin = $state.raw<{ trigger: HTMLElement; folder: boolean } | null>(null);
+  let origin = $state.raw<HTMLElement | null>(null);
   const receipt = $derived(store.receipt);
   const succeeded = $derived(receipt?.results.filter(r => r.ok).length ?? 0);
   const skipped = $derived(receipt?.results.filter(r => r.cancelled).length ?? 0);
 
   function drill(path: string, trigger: HTMLElement) {
-    origin = { trigger, folder: store.showFolders };
+    origin = trigger;
     void store.openExplorer(path);
     store.setSubTab('explorer');
     void tick().then(() => document.querySelector<HTMLElement>('.return-source')?.focus());
@@ -100,18 +100,13 @@
   async function changeTab(tab: SubTab, restore = true) {
     const previous = origin;
     if (tab === 'smart') origin = null;
-    if (tab === 'smart' && store.showFolders) await store.goFolders();
-    else store.setSubTab(tab);
-    if (!restore || tab !== 'smart' || !previous) return;
+    store.setSubTab(tab);
+    if (!restore || !previous || tab !== 'smart') return;
     await tick();
-    if (store.subTab !== 'smart') return;
-    const row = previous.folder
-      ? Array.from(document.querySelectorAll<HTMLElement>('.folder')).find(el =>
-          el.dataset.path === previous.trigger.dataset.path)
-      : previous.trigger;
-    if (row?.isConnected) {
-      row.focus({ preventScroll: true });
-      row.scrollIntoView({ block: 'nearest' });
+    if (store.subTab !== tab) return;
+    if (previous.isConnected) {
+      previous.focus({ preventScroll: true });
+      previous.scrollIntoView({ block: 'nearest' });
     } else document.getElementById('tab-smart')?.focus();
   }
 
@@ -229,7 +224,7 @@
 
       {#if origin && store.subTab === 'explorer'}
         <button class="btn btn-quiet return-source" onclick={() => changeTab('smart')}>
-          <Icon name="chevronLeft" size={14} />{origin.folder ? t('disk.folders') : t('disk.return')}
+          <Icon name="chevronLeft" size={14} />{t('disk.return')}
         </button>
       {/if}
       {#if store.subTab !== 'explorer'}
@@ -285,11 +280,21 @@
       <!-- SMART -->
       <div class="pager-panel" role="tabpanel" aria-labelledby="tab-smart" inert={store.subTab !== 'smart'} style="width:{panelWidth}%">
         <div class="smart-scroll">
-          <DiskOverview {drill} {inlineStatus}>
+          <section class="smart-sheet" aria-label={t('home.card.smart')}>
+            {#if store.smartItems.length}
+              <h2>{t('home.scan.count', [store.smartItems.length])}</h2>
+            {/if}
             {#if inlineStatus}
               <SmartScanStatus />
             {:else if store.scanError}
               <p class="sched-banner-text" role="alert">{store.scanError}</p>
+            {/if}
+            {#if changedItems && !inlineStatus}
+              <div class="sched-banner">
+                <div class="sched-banner-text" role="status">{t('disk.changedSuggestions')}</div>
+                <button type="button" class="sched-banner-btn" disabled={store.scanning}
+                  onclick={() => store.rescan()}>{t('home.scan.rescan')}</button>
+              </div>
             {/if}
             {#if store.scheduledPending}
               <div class="sched-banner">
@@ -303,13 +308,14 @@
             {/if}
             {#each smartRows as item, i (item.id)}
               {@const checked = store.isSelected(item.id)}
+              {@const changed = store.changeAffects(item.path)}
               <article class="smart-card" in:listIn={{ index: i }}>
                 <button
                   type="button"
                   role="checkbox"
                   aria-checked={checked}
                   disabled={!store.canClean || !store.eligible(item.path)}
-                  aria-label={item.path + ' · ' + (item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge'))}
+                  aria-label={item.path + ' · ' + (changed ? t('disk.changed') : item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge'))}
                   class="check-box"
                   class:check-on={checked}
                   onclick={() => store.toggleSelected(item.id)}
@@ -332,13 +338,15 @@
                     onclick={() => expanded = expanded === item.id ? '' : item.id}>
                     {item.name || kindTitle(item)} {expanded === item.id ? '⌄' : '›'}
                   </button>
+                  {#if item.reason}
+                    <p class="smart-reason" class:summary={expanded !== item.id}>{reasonText(item)}</p>
+                  {/if}
                   {#if expanded === item.id}
                     <button class="smart-meta" dir="auto"
                       onclick={e => drill(item.isDir ? item.path : item.path.slice(0, item.path.lastIndexOf('/')) || '/', e.currentTarget)}>
                       {item.path} →
                     </button>
-                    <p class="smart-reason">{item.source === 'user' ? t('batch.manual') : t('disk.' + (item.source || 'catalog'))}
-                      · {kindTitle(item)} · {reasonText(item)}</p>
+                    <p class="smart-source">{t('disk.' + (item.source || 'catalog'))} · {kindTitle(item)}</p>
                     {#if cleanupCommandText(item)}
                       <details class="smart-clean">
                         <summary class="clean-method">{t('batch.suggestion')}</summary>
@@ -360,8 +368,8 @@
                   <Icon name="clock" size={14} />
                 </button>
 
-                <span class="ai-badge" class:caution={item.safety !== 'safe' || !recyclable(item)}>
-                  {item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge')}
+                <span class="ai-badge" class:caution={changed || item.safety !== 'safe' || !recyclable(item)}>
+                  {changed ? t('disk.changed') : item.safety === 'safe' && recyclable(item) ? t('dash.comp.safe') : t('sub.reviewBadge')}
                 </span>
               </article>
             {:else}
@@ -372,7 +380,7 @@
                 </div>
               {/if}
             {/each}
-          </DiskOverview>
+          </section>
         </div>
       </div>
 
@@ -538,6 +546,9 @@
             {/if}
           </div>
 
+          {#if store.subTab === 'routines'}
+            <EnvironmentPanel />
+          {/if}
         </div>
       </div>
 
@@ -553,9 +564,9 @@
       {/if}
       {#if store.scanPhase === 'scanning'}
         <span class="status-progress">· {t('sub.statusScanning', [Math.min(99, Math.round(store.progress.percent))])}</span>
-      {:else if !inSuggestions || !inlineStatus}
+      {:else if !inSuggestions}
         <span class="status-progress">· {store.scanStatus === 'suggestions'
-          ? t('sub.statusAnalysed', [String(store.findings.length)]) : t('home.scan.' + store.scanStatus)}</span>
+          ? t('sub.statusAnalysed', [String(store.smartItems.length)]) : t('home.scan.' + store.scanStatus)}</span>
       {/if}
     </span>
     {#if inSuggestions && !emptyStatus}
@@ -693,14 +704,12 @@
   .pager {
     display: flex;
     height: 100%;
-    width: 400%;
     transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
   }
   @media (prefers-reduced-motion: reduce) {
     .pager, .segmented-thumb { transition: none; }
   }
   .pager-panel {
-    width: calc(100% / 4);
     min-width: 0;
     height: 100%;
     overflow: hidden;
@@ -814,6 +823,17 @@
     transform: scale(1);
   }
   .smart-scroll { height: 100%; overflow-y: auto; padding: 0 14px 14px; }
+  .smart-sheet {
+    max-width: 990px;
+    margin: 8px auto;
+    padding: 0 22px;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: 19px;
+    box-shadow: 0 7px 20px -14px var(--color-shadow);
+  }
+  .smart-sheet h2 { padding: 16px 6px; font-size: 15px; font-weight: 630; }
+  .smart-sheet .panel-empty { min-height: 146px; }
   .smart-card {
     display: flex;
     align-items: center;
@@ -855,11 +875,13 @@
     overflow-wrap: anywhere;
   }
   .smart-meta:hover { text-decoration: underline; }
-  .smart-reason {
+  .smart-reason, .smart-source {
     margin: 0;
     font-size: 12px;
     color: var(--color-muted);
+    overflow-wrap: anywhere;
   }
+  .summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .smart-clean {
     display: flex;
     align-items: center;

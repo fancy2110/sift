@@ -26,6 +26,12 @@ function installBridge() {
       snap = { ...snap, running: false, progress, cancelled: false, ...data };
       if (send) emit('scan://done', snap);
     },
+    change(dir, send = true) {
+      const revision = snap.revision + 1;
+      snap = { ...snap, revision, storeRevision: revision, changedDirs: [...(snap.changedDirs || []), dir] };
+      if (send) emit('fs://revision', { ...snap, changedDirs: [dir], listingChanged: [dir],
+        stale: false, analysisStale: false, sizes: [{path: snap.root, size: 4096, exact: true}], rejected: [] });
+    },
     invalidate() {
       snap = { ...snap, analysisStale: true, revision: 1, storeRevision: 1 };
       emit('fs://revision', { ...snap, sizes: [], rejected: [], listingChanged: [] });
@@ -62,6 +68,7 @@ function installBridge() {
           if (test.mode === 'error') throw 'test analysis error';
           return { findings: test.mode === 'findings'
             ? [{ ...finding, path: snap.root + '/sample.tmp' }] : [] };
+        case 'environment_summary': return { apps: [], packageManagers: [], projects: [], hints: [] };
         case 'list_dir_files': return [];
         case 'scan_children': return { children: [], pending: false };
         case 'file_preview':
@@ -98,7 +105,13 @@ function installBridge() {
           return { path: p, entries: [row('Wide601', true), row('restricted', true),
             row('Folder', true), row('a'), row('b'), row('c')] };
         }
-        case 'ai_explain_dir': case 'clean_paths': case 'run_cleanup_rule': case 'run_routine':
+        case 'ai_explain_dir':
+          if (test.allowExplain) {
+            test.explained = args.path;
+            return { summary: '测试目录解读', items: [] };
+          }
+          test.forbidden.push(name); return [];
+        case 'clean_paths': case 'run_cleanup_rule': case 'run_routine':
         case 'set_auto_clean_mode': case 'set_scheduled_cleanup':
           test.forbidden.push(name); return [];
         default: return [];
@@ -157,7 +170,7 @@ if (require.main === module) (async () => {
     }
     async function checkStaleRescan(root, label, mode) {
       await page.bringToFront();
-      await click('.hub-card:nth-child(2)');
+      await click('.smart-entry');
       const confirm = page.locator('.sp-confirm');
       await page.locator('.sp-confirm:enabled').waitFor();
       const before = await act(() => {
@@ -202,8 +215,8 @@ if (require.main === module) (async () => {
 
     async function checkFailure(title, label) {
       await page.locator('[aria-live=assertive]').last().waitFor({ state: 'hidden', timeout: 7000 });
-      await click('.hub-card:nth-child(2)');
-      const sheet = page.locator('.sheet');
+      await click('.smart-entry');
+      const sheet = page.locator('.smart-sheet');
       await sheet.getByRole('status').filter({ hasText: title }).waitFor();
       assert.equal((await sheet.innerText()).split(title).length - 1, 1);
       assert.equal(await sheet.getByRole('button', { name: '重新扫描' }).count(), 1);
@@ -237,7 +250,7 @@ if (require.main === module) (async () => {
     assert.match(await page.locator('.hub-stats').innerText(), /49,688/);
     await act(() => test.finish());
     await status('正在分析', 'analyzing');
-    assert.equal(await page.locator('.hub-card:nth-child(3) strong').innerText(), '浏览');
+    assert.match(await page.locator('.browse-entry .card-title').innerText(), /磁盘浏览/);
     const scanDuration = await page.locator('time').innerText();
     await page.waitForTimeout(1150);
     assert.equal(await page.locator('time').innerText(), scanDuration);
@@ -274,7 +287,7 @@ if (require.main === module) (async () => {
     await click('.drawer-tab');
     await page.locator('.drawer .ro-foot').first().waitFor();
     await page.keyboard.press('Escape');
-    await click('.hub-card:nth-child(2)');
+    await click('.smart-entry');
     await click('.smart-scroll .scan-state .btn-primary');
     await click('.sp-back');
     await act(() => {
@@ -283,15 +296,24 @@ if (require.main === module) (async () => {
     });
     await page.locator('.drawer-tab').waitFor();
     await status('部分结果', 'denied-home');
-    await click('.hub-card:nth-child(3)');
+    await click('.browse-entry');
     const meta = page.locator('.fx-folder-meta');
     await meta.filter({ hasText: '6 项' }).waitFor();
+    assert.equal(await page.locator('.fx > .notice, .fx-main-head, .fx-bar .scan-volume').count(), 0);
+    assert.equal(await page.locator('.fx-bar > .fx-ai').innerText(), 'AI 解读');
+    assert.equal(await page.locator('.fx-files + .fx-folder-meta').count(), 1);
     await shot('mixed');
+    await act(() => test.allowExplain = true);
+    await click('.fx-bar > .fx-ai');
+    await page.locator('.fx-purpose').filter({ hasText: '测试目录解读' }).waitFor();
+    assert.equal(await act(() => test.explained), '/Synthetic/Small');
+    await act(() => test.allowExplain = false);
     await click('.fx-file[title$="/restricted"]');
     await page.getByText(/无权读取此目录/).waitFor();
     assert.doesNotMatch(await page.locator('.fx').innerText(), /0 项|AI 解读|没有可整理/);
     await shot('denied');
-    await click('.fx-ai');
+    assert.equal(await page.locator('.fx-unavailable button').count(), 2);
+    await click('.fx-retry');
     await meta.filter({ hasText: '1 项' }).waitFor();
     await click('.fx-seg-first');
     await click('.fx-file[title$="/Wide601"]');
@@ -300,6 +322,9 @@ if (require.main === module) (async () => {
     await click('.fx-more');
     assert.equal(await page.locator('.fx-file').count(), 601);
     assert.match(await meta.innerText(), /601 项/);
+    const footerY = await meta.evaluate(el => el.getBoundingClientRect().top);
+    await page.locator('.fx-files').evaluate(el => el.scrollTop = el.scrollHeight);
+    assert.equal(await meta.evaluate(el => el.getBoundingClientRect().top), footerY);
     await shot('paged');
     await act(() => test.mode = 'large');
     await click('.fx-bar [aria-haspopup=menu]');
@@ -307,7 +332,8 @@ if (require.main === module) (async () => {
     await page.getByRole('menuitemradio', { name: /Large/ }).click();
     await meta.filter({ hasText: '80 项' }).waitFor();
     assert.equal(await act(() => test.starts.length), beforeSwitch);
-    await click('.scan-volume');
+    await click('.fx-bar [aria-haspopup=menu]');
+    await click('[role=menu] .scan-volume');
     await page.locator('#scan-question').filter({hasText:'/Synthetic/Large'}).waitFor();
     assert.equal(await act(() => test.starts.length), beforeSwitch);
     await click('dialog[open] .btn-primary');
@@ -376,6 +402,47 @@ if (require.main === module) (async () => {
     await checkStaleRescan('/Synthetic/Large', 'stale-large', '');
     await act(() => test.finish());
     await page.locator('.smart-scroll .panel-empty').filter({ hasText: '暂无整理建议' }).waitFor();
+    // Edits from the walk may land while the analysis request is still in
+    // flight. Neither a sibling edit nor a root size update retires a result.
+    await click('.sp-back');
+    await start('hold');
+    await act(() => test.finish());
+    await status('正在分析');
+    await act(() => {
+      test.change('/Synthetic/Large/unrelated');
+      test.change('/Synthetic/Large/log', false);
+      test.resolve({changedDirs:['/Synthetic/Large/log'], findings: ['log','logs','other'].map(name => ({
+        ...test.finding, name, id:name, path:'/Synthetic/Large/'+name, isDir:true
+      }))});
+    });
+    await status('有整理建议');
+    await click('.smart-entry');
+    await page.locator('.sp-confirm:enabled').waitFor();
+    const checks = page.locator('.check-box');
+    assert.equal(await checks.count(), 3);
+    assert(await checks.nth(0).isDisabled());
+    assert.equal(await checks.nth(1).getAttribute('aria-checked'), 'true');
+    assert.equal(await checks.nth(2).getAttribute('aria-checked'), 'true');
+    await act(() => test.change('/Synthetic/Large/logs/deep'));
+    await page.locator('.sp-confirm:enabled').waitFor();
+    assert(await checks.nth(1).isDisabled());
+    assert.equal(await checks.nth(1).getAttribute('aria-checked'), 'false');
+    assert(await page.locator('.sp-confirm').isEnabled());
+    assert.equal(await page.locator('.change-notice').count(), 0);
+    await shot('scoped-changes');
+    // Recover a missed edit through the periodic subscription.
+    await act(() => test.change('/Synthetic/Large/other/sub', false));
+    await page.locator('.sp-confirm:disabled').waitFor();
+    assert.equal(await page.locator('.check-box:disabled').count(), 3);
+    await click('.sp-back');
+    await start('findings');
+    await act(() => test.finish());
+    await status('有整理建议');
+    await click('.smart-entry');
+    await page.locator('.sp-confirm:enabled').waitFor();
+    await act(() => test.change('/Synthetic/Large/background'));
+    assert(await page.locator('.sp-confirm').isEnabled());
+    assert.equal(await page.locator('.ai-badge.caution').count(), 0);
     assert.deepEqual(await act(() => test.forbidden), []);
     assert.deepEqual(errors, []);
   } finally {

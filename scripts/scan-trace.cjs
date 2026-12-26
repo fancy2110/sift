@@ -78,8 +78,8 @@ function replay({root, view}) {
     const parsed = now();
     if (name === 'scan://done') {
       d.done = elapsed();
-      const rows = document.querySelectorAll(view === 'folders' ? '.folder' : '.fx-file');
-      d.hidden = document.querySelectorAll(view === 'folders' ? '.fx-file' : '.folder').length;
+      const rows = document.querySelectorAll('.fx-file');
+      d.hidden = document.querySelectorAll('.folder').length;
       d.top = rows[0]?.title;
       d.rows = rows.length;
       d.icon = rows[0]?.querySelector('svg')?.getBBox().width;
@@ -111,9 +111,9 @@ function replay({root, view}) {
       for (const e of t.events) setTimeout(()=>deliver(...e), e[0]/1000 - elapsed());
       if (view === 'folders' || view === 'explorer') setTimeout(() => {
         d.open = elapsed();
-        document.querySelectorAll('.hub-card')[view === 'folders' ? 0 : 2].click();
+        document.querySelector('.browse-entry').click();
         const probe = () => {
-          if (document.querySelector(view === 'folders' ? '.folder' : '.fx-file')) d.openMs = elapsed()-d.open;
+          if (document.querySelector('.fx-file')) d.openMs = elapsed()-d.open;
           else if (!d.done) requestAnimationFrame(probe);
         };
         requestAnimationFrame(probe);

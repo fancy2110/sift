@@ -97,18 +97,23 @@ async function check(browser, os, viewport) {
   await page.locator('#tab-history').click();
   assert.equal(await page.locator('#tab-history').getAttribute('aria-selected'), 'true');
   await page.locator('.sp-back svg').click();
-  await page.locator('.hub-card').first().click();
-  await page.locator('.choices button').last().click();
+  await page.locator('.browse-entry').click();
+  await page.locator('#tab-explorer[aria-selected=true]').waitFor();
+  await page.locator('.fx-bar').waitFor();
+  assert.equal(await page.locator('.d-head').count(), 0);
+  assert.equal(await page.getByRole('tab').count(), 4);
+  const bounds = await page.locator('.fx-bar').evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.left >= -1 && r.top >= -1 && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1;
+  });
+  assert.equal(bounds, true);
   await expectCommands();
-
-  await layout('.d-head', '.back, .d-title, .d-head .chip, .d-scroll');
-  await page.locator('.d-title').click();
-  await expectCommands('start_dragging');
-  await page.locator('.d-head .back').click();
+  await layout('.sp-head', '.sp-back, .sp-total, .seg-tab, .sp-body');
+  await page.locator('.sp-back').click();
   await page.locator('.hub').waitFor();
   await expectCommands();
   assert.deepEqual(errors, []);
-  console.log(os, viewport, 'home, settings, tabs, dashboard OK');
+  console.log(os, viewport, 'home, settings, tabs, explorer OK');
   await page.close();
 }
 

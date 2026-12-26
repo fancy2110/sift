@@ -1,3 +1,33 @@
+# Sift #333 · 核对并整合未入主干的工作树代码
+
+基线 `main 9a4ada30`，分支 `fancy2110/integrate-worktree-code` 已推送并创建 [PR #202](https://github.com/fancy2110/sift/pull/202)（目标 `main`）。冻结产品 head `2d3cfef` 的 `release-readiness` 与 `build` CI 均通过；未合并、未打标签或发布。检查了全部 15 个 Orca 工作树：未入主干的待整合产品代码是 A（`smart-empty-ui` 的 `28defac`）与 B（`ui-redesign-impl` 的 27 个 tracked 未提交修改）。其余工作树分支的提交均已由 main 中的对应提交包含或等价：`ai-auth-mode 166ea4f` → #315 `e3db6a1`，`scan-idle-motion bee4953/3b68f92` → #300 `4ccbd57/e045c42`，`scan-perf-2 c025e48` → #301 `c3d0e92`，`window-drag-size-fix 98e5fc1` 与 main `a52609e` 等价，`smart-empty-ui` 与 `ui-redesign-impl` 即本次整合对象。其他工作树中未提交的 REPORT/STATE 或研究文档是本地记录，保持原样；`memory-investigate` 的 `watcher.rs` 中有一个未提交的 ignored 诊断测试 `probe_mem332_audit_payload_and_restart`，按“不要动其他工作区”的约束未提交、未合入。
+
+## B 的安全保存与整合
+
+- 在 `/Users/xiaocy/orca/workspaces/sift/ui-redesign-impl` 从 `320d5a6` 新建本地分支 `fancy2110/live-change-safety`，只提交 tracked 修改，commit `34ca465`（27 文件 +561/-162），排除未跟踪的 `VERIFY.md`、`VERIFY-195.md`。原分支 `fancy2110/ui-redesign-impl` 仍指向 `320d5a6`，原工作区只保留这两个未跟踪 VERIFY 文件。
+- 以独立提交 `79e41f4` 整合到 `fancy2110/integrate-worktree-code`（26 文件 +491/-161，不含旧的 REPORT/STATE，并适配选择器）。冲突处理保留 main 的安全语义与 B 的变更跟踪：`analyze.rs` 同时保留 #310 的 `batch.admitted`、#309 的 `exact && verified` 根校验和 B 的 `review_blocked`/`overlaps_change` 局部排除；`scanner.rs` 保留 #301 的异步 `scan_subscription` 阻塞池实现并加入 `knownEpoch`/`knownRevision` 与 `changedDirs`；`schedule.rs` 保留分析后 `current()` 复核和 B 的 `analysis_blocked()` 检查；`store.svelte.ts` 合并 quick-view/代/正式范围校验与 `changeGap`/`changeAffects`；`SubPageView.svelte` 把 B 的变更标记与只读横幅接入 28defac 的智能建议 sheet；`ExplorerColumns.svelte` 合并 B 的浏览页头尾/刷新/AI 布局与目录占比、流式分页；`scan-feedback.cjs` 新场景改用 `.smart-entry`，并更新 `scan-trace.cjs` 的失效选择器。
+
+## A 的 cherry-pick 与冲突处理
+
+- `smart-empty-ui` 的 `28defac` 映射为 `2b0191e`（17 文件 +405/-1000）。保留 main 的 #309/#310/#315、#301/#303、窗口与性能修复，同时保留 28defac 的四页签、智能页仅显示扫描建议（手动项不进建议但保留复核）、移除仪表盘路由与 `DashboardView.svelte`/`DiskOverview.svelte`、新增 `EnvironmentPanel.svelte` 置于例行任务下方、磁盘可用空间并入首页浏览入口、`ExplorerColumns.svelte` 的目录占比以及八语新增文案。
+- 冲突落点：`HomeView.svelte` 保留 #310 快速查看入口并采用三卡首页；`store.svelte.ts` 保留快速查看/正式范围门禁并合并新的建议过滤；`ExplorerColumns.svelte` 保留 #301 隐藏页流式限制并加入目录占比；`scan-perf.cjs` 保留性能预算并改用 `.browse-entry`/`.fx-more`；`window-interaction.cjs` 不再进入已删除的仪表盘，改为验证设置与浏览页布局；REPORT/STATE 采用当前 main 记录并在本文件重写。
+
+## 本地回归
+
+| 验证 | 结果 |
+| --- | --- |
+| `pnpm check` | 0 错误、0 警告，八语各 640 键 |
+| `pnpm build` | 通过，Vite 主分块 582.51 kB（超过 500 kB 提示仍在） |
+| `node scripts/<名称>.cjs` | 用只读 `NODE_PATH=/Users/xiaocy/orca/workspaces/sift/scan-correctness-fix/target/pw/node_modules` 的 playwright-core 1.66.1 运行 quick-view、ai-settings、window-interaction、smart-scan-status、scan-switch、scan-feedback、scan-restore、cleanup-review、scan-regression、scan-perf，全部退出码 0，见 `target/verify333/final/status.txt`。更新后的 `scan-trace.cjs` 用已有 trace 夹具另行通过 |
+| `cargo check -p sift --locked` | 通过 |
+| `cargo test --workspace --locked` | 517 通过、0 失败、12 默认忽略（main 的 514 项加 B 新增的 3 项） |
+| 相关 ignored 夹具 | `audit_cold_unchanged_then_same_size_replace`、`deep_change_latency`、`stop_then_rescan_large_fixture`、`cold_browse_cost`、`scan_children_latency_probe` 五项均通过；大夹具取消后重扫完成 120,080 文件、12,009 目录、49,184,768 字节 |
+| 差异与卫生检查 | `git diff --check` 通过；未发现真实令牌/密钥；无 target/构建产物或未跟踪 VERIFY 文件被提交；工作树最终干净 |
+
+以上为合成 IPC、本地 Chrome 与 Rust 测试结果，未在原生 WebView、真实清理或真实磁盘上复验。B 的逻辑经此次整合与回归通过，无待 owner 决策的未整合项。原始日志保留在本地忽略目录 `target/verify333/`。
+
+---
+
 # Sift #316 · 扫描修复、快速查看与 AI 认证整合
 
 [PR #201](https://github.com/fancy2110/sift/pull/201) 继续使用 `fancy2110/scan-correctness-fix`。在 `195dd68` 上将 #315 的 `166ea4f` 拣选为 `e3db6a1`，保留 #309 的 `f9e4237`、`d8da458` 和 #310 的 `ca6e58b`。仅 REPORT.md 和 STATE.md 的开头冲突，按阶段保留原文。下方各阶段的分支、推送状态和测试数字均为当时记录。

@@ -128,16 +128,18 @@ export interface Toast {
   tone: ToastTone;
 }
 
+export type SubTab = 'smart' | 'explorer' | 'history' | 'routines';
+
 /**
- * Live, event-driven state behind the three-view hub (home / dashboard / sub).
+ * Live, event-driven state behind the home screen and subpages.
  * Nodes stream in through batched scan updates; the explorer renders the
  * current folder as soon as its first batch arrives. Candidates, history and
  * routines all come from the backend so the same guardrails run everywhere.
  */
 class AppStore {
   // ---- hub navigation ----
-  view = $state<'home' | 'dashboard' | 'sub'>('home');
-  subTab = $state<'smart' | 'explorer' | 'history' | 'routines'>('smart');
+  view = $state<'home' | 'sub'>('home');
+  subTab = $state<SubTab>('smart');
   settingsOpen = $state(false);
   /** AI provider configuration behind the settings sheet. */
   aiConfig = $state<AiConfig | null>(null);
@@ -423,13 +425,13 @@ class AppStore {
 
   get canClean() {
     return !this.quickView && this.scanPhase === 'completed' && this.scanEpoch > 0 && this.scanEpoch < 2 ** 52 && !!this.scopePath &&
-      this.analysisPhase === 'ready' && !this.analysisStale && !this.partialScan &&
+      this.analysisPhase === 'ready' && !this.analysisStale && !this.partialScan && !this.changeGap &&
       this.uncertainEpoch !== this.scanEpoch && !this.cleaning;
   }
 
   eligible(path: string) {
     const root = this.scopePath;
-    if (this.quickView || !root || root === path || !pathIsWithin(path, root)) return false;
+    if (this.quickView || !root || root === path || !pathIsWithin(path, root) || this.changeAffects(path)) return false;
     return !this.volumes.some(v => v.mountPoint !== root && pathIsWithin(v.mountPoint, root)
         && pathIsWithin(path, v.mountPoint)) &&
       !this.isProtected(path) && !this.protectedPaths.some(root => pathIsWithin(root, path));
@@ -479,6 +481,34 @@ class AppStore {
   private subscriptionRoot = $state<string | null>(null);
   private observedRevision=0;
   analysisStale = $state(false);
+  // A direct listing change excludes that subtree and enclosing cleanup
+  // targets. A size roll-up alone must not exclude siblings.
+  private changeGap = $state(false);
+  private changes = $state.raw(changeIndex([]));
+
+  changeAffects(path: string) {
+    const { dirs, parents } = this.changes;
+    if (!dirs.size) return false;
+    const key = changeKey(path);
+    if (parents.has(key)) return true;
+    for (let p: string | null = key; p; p = parentPathOf(p)) {
+      if (dirs.has(p)) return true;
+    }
+    return false;
+  }
+
+  private noteChanges(paths: string[]) {
+    // An earlier subscription can arrive after a newer analysis response.
+    // Only a new scan can restore eligibility within a changed subtree.
+    if (paths.every(p => this.changes.dirs.has(changeKey(p)))) return;
+    this.changes = changeIndex([...this.changes.dirs, ...paths]);
+    const removed = this.findings.filter(item => this.selectedIds.has(item.id) && this.changeAffects(item.path));
+    if (removed.length) {
+      const selected = new Set(this.selectedIds);
+      for (const item of removed) selected.delete(item.id);
+      this.selectedIds = selected;
+    }
+  }
   private explorerSeq = 0;
   private previewSeq = 0;
   private childSeq = 0;
@@ -677,11 +707,10 @@ class AppStore {
     return this.findings.filter((f) => f.safety !== 'keep');
   }
 
-  /** Smart list, largest first (the footer promises this order). */
+  /** Manual picks stay in the review queue, outside scan suggestions. */
   smartItems = $derived.by(() =>
-    [...this.findings.filter((finding) => finding.safety !== 'keep')].sort(
-      (a, b) => b.size - a.size
-    )
+    this.findings.filter(f => f.source !== 'user' && (f.safety === 'safe' || f.safety === 'review'))
+      .sort((a, b) => b.size - a.size)
   );
 
   get candidates(): Finding[] {
@@ -722,12 +751,12 @@ class AppStore {
   }
 
   get hasFindings(): boolean {
-    return this.findings.some((f) => f.safety === 'safe' || f.safety === 'review');
+    return this.smartItems.length > 0;
   }
 
   private sumBy(risk: string): number {
     return this.findings
-      .filter((f) => f.safety === risk)
+      .filter((f) => f.safety === risk && !this.changeAffects(f.path))
       .reduce((s, f) => s + f.size, 0);
   }
 
@@ -772,6 +801,10 @@ class AppStore {
       this.scopeId = volume?.id ?? null;
     }
     const gap=s.revision>this.revision || s.storeRevision>this.observedRevision;
+    if (s.changedDirs && s.revision >= this.revision) {
+      this.noteChanges(s.changedDirs);
+      this.changeGap = false;
+    }
     if (s.analysisStale) {
       this.analysisStale=true; this.findings=[];this.selectedIds=new Set();this.routineSuggestions=[];
     }
@@ -804,7 +837,7 @@ class AppStore {
     const seq = ++this.snapshotSeq, gen = this.generation;
     if (handoff) this.buffered = [];
     try {
-      const s = await scanSubscription().catch(() => null);
+      const s = await scanSubscription(this.scanEpoch, this.changeGap ? undefined : this.revision).catch(() => null);
       if (s && seq === this.snapshotSeq && gen === this.generation) this.adoptSnapshot(s);
     } finally {
       if (handoff) this.replayEvents();
@@ -1076,6 +1109,8 @@ class AppStore {
     this.seenPaths.clear();this.observedRevision=0;
     this.storeRevision = 0;
     this.analysisStale = false;
+    this.changes = changeIndex([]);
+    this.changeGap = false;
     this.stale = false;
     this.childSeq++;
     this.filesSeq++;
@@ -1124,29 +1159,16 @@ class AppStore {
 
   // ---- hub navigation ----
 
-  go(view: 'home' | 'dashboard' | 'sub') {
-    this.view = view;
-  }
-
   goHome() {
     this.view = 'home';
   }
 
-  showFolders = $state(false);
-
-  goFolders() {
-    this.goSub('smart');
-    this.showFolders = true;
-    return this.openExplorer(this.scopePath ?? this.scanVolume?.mountPoint);
-  }
-
-  goSub(tab: 'smart' | 'explorer' | 'history' | 'routines' = 'smart') {
-    this.showFolders = false;
+  goSub(tab: SubTab = 'smart') {
     this.subTab = tab;
     this.view = 'sub';
   }
 
-  setSubTab(tab: 'smart' | 'explorer' | 'history' | 'routines') {
+  setSubTab(tab: SubTab) {
     this.subTab = tab;
   }
 
@@ -1309,6 +1331,10 @@ class AppStore {
       this.routineSuggestions = [];
     }
     const gap = event.revision !== this.revision + 1;
+    if (event.epoch && event.changedDirs && !this.analysisStale) {
+      this.noteChanges(event.changedDirs);
+      if (gap) this.changeGap = true;
+    }
     this.revision = event.revision;
     this.stale = event.stale;
     if (!verification && !event.sizes.length && !event.listingChanged?.length && !event.rejected.length && !gap) return;
@@ -1717,7 +1743,7 @@ class AppStore {
         }
       } else {
         if (this.explorerPreview) this.previewNotice = row ? t('batch.changed') : t('batch.gone');
-        if (this.findingForPath(prior.path)) {
+        if (this.findingForPath(prior.path) && !this.changeAffects(prior.path)) {
           this.selectedIds = new Set();
           this.analysisStale = true;
         }
@@ -2121,6 +2147,7 @@ class AppStore {
       try {
         const summary = await analyzeCurrent();
         if (generation !== this.generation || this.analysisStale) return;
+        if (summary.changedDirs) this.noteChanges(summary.changedDirs);
         this.findings = summary.findings;
         this.analysisPhase = 'ready';
         this.selectedIds = new Set(this.canClean && this.cleanupMethod === 'trash'
@@ -2526,7 +2553,7 @@ class AppStore {
     const generation = this.generation;
     try {
       const finding = await markPath(node.path, node.size || undefined);
-      if (generation !== this.generation || this.analysisStale) return;
+      if (generation !== this.generation || !this.canClean || !this.eligible(finding.path)) return;
       // Append the finding first; rows derive their marked state from it, so
       // the keyed row flips regardless of snapshot/rebuild timing.
       this.findings = [...this.findings, finding];
@@ -2555,7 +2582,7 @@ class AppStore {
     const generation = this.generation;
     try {
       const finding = await markPath(entry.path, entry.size || undefined);
-      if (generation !== this.generation || !this.canClean || this.findingForPath(finding.path)) return;
+      if (generation !== this.generation || !this.canClean || !this.eligible(finding.path) || this.findingForPath(finding.path)) return;
       this.findings = [...this.findings, finding];
       const next = new Set(this.selectedIds);
       next.add(finding.id);
@@ -2600,8 +2627,7 @@ class AppStore {
     }
   }
 
-  /** Re-read volume free space: a cleanup changes it, and the dashboard
-   *  gauge is otherwise stuck on the value loaded at startup. */
+  /** Refresh free space after cleanup and when returning home. */
   async refreshVolumes() {
     try {
       this.volumes = await listVolumes();
@@ -2902,6 +2928,19 @@ function pathIsWithin(path: string, ancestor: string): boolean {
   const a = stripTrailingSlash(ancestor);
   const p = stripTrailingSlash(path);
   return p === a || p.startsWith(a === '/' ? '/' : `${a}/`);
+}
+
+function changeKey(path: string) {
+  return stripTrailingSlash(path.replaceAll('\\', '/'));
+}
+
+function changeIndex(paths: string[]) {
+  const dirs = new Set(paths.map(changeKey));
+  const parents = new Set<string>();
+  for (const dir of dirs) {
+    for (let p = parentPathOf(dir); p && !parents.has(p); p = parentPathOf(p)) parents.add(p);
+  }
+  return { dirs, parents };
 }
 
 export const store = new AppStore();

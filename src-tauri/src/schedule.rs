@@ -201,6 +201,9 @@ fn run_daily(app: &AppHandle) -> Result<(), String> {
     if !current() {
         return Err("home.scan.outdated".into());
     }
+    if services.store.folders().analysis_blocked() {
+        return Err("err.scanNotReady".into());
+    }
 
     // The switch decides the outcome: off means "analyse and wait", on means
     // "execute the approved cleanup and record it in history".

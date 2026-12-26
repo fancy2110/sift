@@ -46,8 +46,7 @@
     grid-template-columns: auto minmax(0, 1fr);
     align-items: center;
     gap: 16px 14px;
-    padding: 28px 4px 12px;
-    border-top: 1px solid var(--color-border);
+    padding: 28px 4px;
   }
   .symbol {
     display: grid;
@@ -64,7 +63,7 @@
   [role=alert] { color: var(--color-warn); }
   .actions { grid-column: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .permissions { gap: 4px; padding-inline: 10px; color: var(--color-pri); }
-  .compact { grid-template-columns: auto minmax(0, 1fr) auto; padding-block: 16px; }
+  .compact { grid-template-columns: auto minmax(0, 1fr) auto; padding-block: 16px; border-top: 1px solid var(--color-border); }
   .compact .actions { grid-column: 3; }
   .compact h3 { font-size: 14px; }
   .compact p { font-size: 12px; }

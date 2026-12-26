@@ -311,6 +311,7 @@ pub(crate) fn refresh_listing(app: &AppHandle, path: &str, epoch: u64) -> Result
         let mut rejected = vec![];
         let mut signatures = HashMap::new();
         let prior = folders.signature(path);
+        let was_rejected = folders.size(path).quality == sift_core::SizeQuality::Rejected;
         let changed = match listing {
             Ok(listing) => {
                 let signature = listing.signature;
@@ -337,9 +338,13 @@ pub(crate) fn refresh_listing(app: &AppHandle, path: &str, epoch: u64) -> Result
         let revision = committed.ok_or("listing transaction failed")?;
         let target = std::path::Path::new(path);
         let root = manager.last_root();
+        let mut changed_dirs = Vec::new();
         if changed && root.as_ref().is_some_and(|p| target.starts_with(p)) {
-            folders.mark_analysis_invalid(true);
-            manager.invalidate_analysis();
+            changed_dirs.push(path.to_owned());
+            if was_rejected || !rejected.is_empty() || !folders.note_changed_dirs(&changed_dirs) {
+                folders.mark_analysis_invalid(true);
+                manager.invalidate_analysis();
+            }
         }
         let scope = root
             .as_deref()
@@ -355,6 +360,7 @@ pub(crate) fn refresh_listing(app: &AppHandle, path: &str, epoch: u64) -> Result
             serde_json::json!({
                 "epoch":epoch,"revision":state.revision.fetch_add(1,Order::AcqRel)+1,
                 "storeRevision":revision,"analysisStale":manager.analysis_stale(),
+                "changedDirs":changed_dirs,
                 "scope":scope,
                 "listingChanged":if changed{vec![path]}else{vec![]},
                 "sizes":folders.sizes_batch(&paths),"rejected":rejected,

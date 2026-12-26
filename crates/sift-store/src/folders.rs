@@ -7,7 +7,8 @@
 
 use sift_core::SizeQuality;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -282,6 +283,9 @@ const PENDING_FLUSH_ROWS: usize = 4096;
 #[derive(Debug)]
 pub struct FolderIndex {
     analysis_invalid: AtomicBool,
+    // Direct listings changed since the scan. Never use an old verdict for
+    // a changed subtree or for an ancestor which would remove it recursively.
+    changed_dirs: Mutex<BTreeSet<PathBuf>>,
     audit_unknown: AtomicBool,
     ack_errors: AtomicU64,
     rejected: Mutex<HashSet<String>>,
@@ -309,6 +313,7 @@ impl Default for FolderIndex {
     fn default() -> Self {
         Self {
             analysis_invalid: AtomicBool::new(false),
+            changed_dirs: Default::default(),
             audit_unknown: AtomicBool::new(false),
             ack_errors: AtomicU64::new(0),
             listings: Mutex::new(HashMap::new()),
@@ -352,7 +357,45 @@ impl Default for FolderIndex {
 
 impl FolderIndex {
     pub fn analysis_blocked(&self) -> bool {
+        self.review_blocked() || self.has_changed_dirs()
+    }
+    pub fn has_changed_dirs(&self) -> bool {
+        !self.changed_dirs.lock().unwrap().is_empty()
+    }
+    pub fn review_blocked(&self) -> bool {
         self.audit_unknown.load(Ordering::Acquire) || self.analysis_invalid.load(Ordering::Acquire)
+    }
+    pub fn reset_analysis_scope(&self) {
+        self.mark_analysis_invalid(true);
+        self.changed_dirs.lock().unwrap().clear();
+    }
+    pub fn changed_dirs(&self) -> Vec<PathBuf> {
+        self.changed_dirs.lock().unwrap().iter().cloned().collect()
+    }
+    /// The caller holds the scan generation gate. Fall back to a global
+    /// invalidation if the bounded change history cannot cover every edit.
+    pub fn note_changed_dirs(&self, dirs: &[String]) -> bool {
+        let mut changed = self.changed_dirs.lock().unwrap();
+        for dir in dirs {
+            let path = Path::new(dir);
+            if changed.contains(path) {
+                continue;
+            }
+            if changed.len() >= 4096 {
+                self.mark_analysis_invalid(true);
+                return false;
+            }
+            changed.insert(path.to_owned());
+        }
+        true
+    }
+    pub fn overlaps_change(&self, path: &Path) -> bool {
+        let changed = self.changed_dirs.lock().unwrap();
+        path.ancestors().any(|p| changed.contains(p))
+            || changed
+                .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+                .next()
+                .is_some_and(|p| p.starts_with(path))
     }
     pub fn mark_analysis_invalid(&self, b: bool) {
         self.analysis_invalid.store(b, Ordering::Release);
@@ -3577,6 +3620,21 @@ mod tests {
         );
         assert_eq!(index.size("/Users").size, Some(653_000));
         assert_eq!(index.node("/Users/xiaocy").unwrap().size, Some(653_000));
+    }
+
+    #[test]
+    fn change_history_overflow_blocks_review_until_a_new_scan() {
+        let index = FolderIndex::default();
+        let dirs = (0..4096).map(|n| format!("/scan/{n}")).collect::<Vec<_>>();
+        assert!(index.note_changed_dirs(&dirs));
+        assert!(index.note_changed_dirs(&dirs[..1]));
+        assert!(!index.review_blocked());
+        assert!(!index.note_changed_dirs(&["/scan/overflow".into()]));
+        assert!(index.review_blocked());
+        assert_eq!(index.changed_dirs().len(), dirs.len());
+        index.reset_analysis_scope();
+        assert!(index.changed_dirs().is_empty());
+        assert!(index.review_blocked());
     }
 
     #[test]

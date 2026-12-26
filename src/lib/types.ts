@@ -60,6 +60,7 @@ export interface Finding {
 
 export interface AnalysisSummary {
   findings: Finding[];
+  changedDirs?: string[];
   reclaimableBytes: number;
   safeBytes: number;
   knownCleanableBytes: number;

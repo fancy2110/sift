@@ -119,6 +119,8 @@ async function measure(page, cdp, name, mode) {
       await page.goto('https://sift.invalid/');
       await page.locator('.hub-scope[title="/Synthetic/Small"]').waitFor();
       if (view === 'folders' && record && !await page.locator('.orbit').count()) break;
+      const legacy = record && !await page.locator('.browse-entry').count();
+      const folderSheet = legacy && view === 'folders';
       const cdp = await page.context().newCDPSession(page);
       await cdp.send('Performance.enable');
       if (view === 'home') results['home-idle'] = await measure(page, cdp, 'home-idle', 'spin');
@@ -135,8 +137,9 @@ async function measure(page, cdp, name, mode) {
       if (view !== 'home') {
         await page.evaluate(() => test.live());
         await time('open', async () => {
-          await page.locator('.hub-card').nth(view === 'folders' ? 0 : 2).click();
-          await page.locator(view === 'folders' ? '.folder' : '.fx-file').first().waitFor();
+          if (legacy) await page.locator('.hub-card').nth(folderSheet ? 0 : 2).click();
+          else await page.locator('.browse-entry').click();
+          await page.locator(folderSheet ? '.folder' : '.fx-file').first().waitFor();
         });
         await page.evaluate(() => clearInterval(test.timer));
       }
@@ -146,24 +149,18 @@ async function measure(page, cdp, name, mode) {
         results[name] = await measure(page, cdp, name, mode);
       }
       if (view !== 'home') {
-        const rows = page.locator(view === 'folders' ? '.folder' : '.fx-file');
+        const rows = page.locator(folderSheet ? '.folder' : '.fx-file');
         assert.equal(await rows.first().getAttribute('title'), '/Synthetic/Small/40');
         if (!record) assert.equal(await rows.count(), 300);
         await page.evaluate(() => test.live());
-        const selector = view === 'folders' ? '.smart-scroll' : '.fx-files';
+        const selector = folderSheet ? '.smart-scroll' : '.fx-files';
         await page.mouse.move(550, 560);
         await time('scroll', async () => {
           await page.mouse.wheel(0, 400);
           await page.waitForFunction(s => document.querySelector(s).scrollTop > 0, selector);
         });
         if (!record && view === 'folders') {
-          // Return to a trigger below the initial streamed viewport.
-          const trigger = rows.nth(180);
-          const path = await trigger.getAttribute('title');
-          await trigger.click();
-          await page.locator('.return-source').click();
-          await page.waitForFunction(p => document.activeElement.title === p, path, {timeout:2000});
-          await page.locator('.sheet > .btn').click();
+          await page.locator('.fx-more').click();
           assert.equal(await rows.count(), 600);
         }
         await time('back', () => page.locator('.sp-back').click());

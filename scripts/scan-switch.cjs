@@ -37,9 +37,13 @@ function fixture(language, known) {
     if (name === 'analyze_current') return {findings: [
       {...test.finding, source:'catalog', reason:'reason.tempFile', size:8 * GB, name:'cache.tmp',
         path:root+'/Users/cache.tmp', fingerprint:'1:1'},
-      {...test.finding, id:'trash', kind:'trash', source:'catalog', name:'Trash', path:root+'/Trash'},
-      {...test.finding, id:'manual', safety:'review', name:'Archive', path:root+'/Archive'}
+      {...test.finding, id:'trash', kind:'trash', source:'catalog', reason:'reason.trash', name:'Trash', path:root+'/Trash'},
+      {...test.finding, id:'archive', safety:'review', kind:'archive', source:'model', name:'Archive',
+        reason:'reason.archive', reasonParams:['ZIP'], path:root+'/Archive'},
+      {...test.finding, id:'keep', safety:'keep', name:'Keep', path:root+'/Keep'}
     ]};
+    if (name === 'mark_path') return {...test.finding, id:'manual', source:'user', safety:'review',
+      kind:'userMarked', name:'a', path:args.path, size:10 * GB};
     if (name === 'file_preview') return {kind:'text', path:args.path, name:'a', size:10, text:'version '+test.edit};
     if (name === 'list_dir_entries') {
       const listing = await invoke(name,args);
@@ -97,52 +101,25 @@ function fixture(language, known) {
     console.log(label,'OK');
   }
   async function checkFolderLayout(page, known) {
-    const rows = page.locator('.folder');
+    const rows = page.locator('.fx-file');
     await rows.last().waitFor();
-    await page.mouse.move(5, 5);
-    const layout = () => page.evaluate(() => {
-      const rect = el => {
-        const {top, height} = el.getBoundingClientRect();
-        return [top, height];
-      };
-      return {
-        metrics: rect(document.querySelector('.metrics')),
-        sheet: rect(document.querySelector('.sheet')),
-        rows: [...document.querySelectorAll('.folder')].map(rect)
-      };
-    });
+    assert.equal(await rows.count(), 8);
+    assert.deepEqual(await page.locator('.fx-share').allTextContents(), known ? ['41.8%', '13.3%'] : []);
+    assert.equal(await page.locator('.overview, .gauge, .folder').count(), 0);
+    const layout = () => rows.evaluateAll(items => items.map(row => {
+      const { top, height } = row.getBoundingClientRect();
+      return [top, height];
+    }));
     const before = await layout();
-    assert.equal(before.rows.length, 6);
-    const check = async (row, state, expected) => {
-      // Allow a stationary pointer to be hit-tested again after layout.
-      await page.evaluate(() => new Promise(resolve =>
-        requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      const label = state + ' ' + await row.getAttribute('title');
-      assert.deepEqual(await layout(), before, label);
-      assert(await row.evaluate((el, state) => el.matches(state), state), label);
-      assert.equal(await page.locator('.gauge').count(), known ? 1 : 0);
-      if (known) assert.equal(await page.locator('.gauge b').innerText(), expected);
-      if (expected === '—') {
-        assert.equal(await page.locator('.gauge [pathLength]').count(), 0);
-        assert.equal(await row.locator('.track').count(), 0);
-        assert.doesNotMatch(await page.locator('.numbers').innerText(), /%/);
-      }
-    };
-    for (let i = 2; i < before.rows.length; i++) {
-      const row = rows.nth(i);
-      const box = await row.boundingBox();
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await check(row, ':hover', '—');
-      if (i === 2) await shot(page, known ? 'folders-partial' : 'folders-no-total');
-      await page.mouse.move(5, 5);
+    for (const name of ['Users','Applications','Apps','Media','Locked','Pending']) {
+      const row = page.locator('.fx-file[title$="/'+name+'"]');
+      await row.hover();
       assert.deepEqual(await layout(), before);
+      await row.locator('.fx-open').focus();
+      assert.deepEqual(await layout(), before);
+      if (!known || !['Users','Applications'].includes(name)) assert.equal(await row.locator('.fx-share').count(),0);
     }
-    await page.locator('.choices button').last().focus();
-    for (let i = 0; i < before.rows.length; i++) {
-      await page.keyboard.press('Tab');
-      await check(rows.nth(i), ':focus-visible', known && i < 2 ? ['41.8%', '13.3%'][i] : '—');
-    }
-    console.log('stable folder hover and focus', {known, ...before});
+    await shot(page, known ? 'browse-usage' : 'browse-no-total');
   }
   // Use the browser's animation clock, unaffected by IPC latency or the elapsed-time fixture.
   const rotation = page => page.evaluate(() => new Promise(resolve =>
@@ -291,6 +268,8 @@ function fixture(language, known) {
     await checkCoast(page,'analyzing');
     await act(()=>test.resumeAnalysis());
     await el('.suggestions').waitFor();
+    assert.equal(await el('.hub-card').count(),3);
+    assert.doesNotMatch(await read('.hub'),/仪表盘/);
     assert.equal(await read('.hub-total'),'100%');
     await checkCoast(page,'completed');
     await shot(page,'switch-ready');
@@ -298,28 +277,27 @@ function fixture(language, known) {
     await el('#scan-question').waitFor();
     await page.keyboard.press('Escape');
     assert.equal(await act(()=>test.starts.length),2);
-    await click('.hub-card:first-child');
+    await click('.browse-entry');
+    await el('#tab-explorer[aria-selected=true]').waitFor();
+    assert.equal(await page.getByRole('tab').count(),4);
     await checkFolderLayout(page, true);
-    const first=el('.folder').first();
-    await first.hover();
-    assert.equal(await read('.gauge b'),'41.8%');
-    await page.mouse.move(5,5);
-    await el('.folder').nth(1).focus();
-    assert.equal(await read('.gauge b'),'13.3%');
-    await shot(page,'folders-focus');
-    await first.click();
+    await click('.fx-file[title$="/Users"] .fx-open');
     await el('.fx-seg-on').filter({hasText:'Users'}).waitFor();
-    await click('.return-source');
-    await page.waitForFunction(()=>document.activeElement.matches('.folder'));
-    await click('.choices button:first-child');
+    await click('.fx-seg-first');
+    await el('.fx-file[title$="/Users"]').waitFor();
+    await click('#tab-smart');
     await el('.smart-name').first().waitFor();
+    assert.equal(await el('.overview, .choices, .gauge').count(), 0);
+    assert.equal(await el('.smart-card').count(), 3);
+    assert.match(await el('.smart-reason').first().innerText(), /系统自动生成/);
+    await shot(page, 'smart-suggestions');
     assert.equal(await el('.check-box[aria-checked=true]').count(),1);
     await click('.check-box');
     assert.equal(await el('.smart-meta').count(),0);
     assert(await el('.sp-confirm').isDisabled());
     await click('.check-box');
     await click('.smart-name');
-    assert.match(await read('.smart-reason'),/本地规则.*临时文件/);
+    assert.match(await read('.smart-source'),/本地规则.*临时文件/);
     await shot(page,'smart-expanded');
     await click('.smart-meta');
     await el('.fx-seg-on').filter({hasText:'Users'}).waitFor();
@@ -327,7 +305,19 @@ function fixture(language, known) {
     assert.equal(await el('.fx-seg-on').evaluate(e=>e.offsetHeight),26);
     await click('.return-source');
     await page.waitForFunction(()=>document.activeElement.matches('.smart-meta'));
+    await click('#tab-explorer');
+    await click('.fx-seg-first');
+    await click('.fx-file[title$="/a"] .fx-act');
+    await el('.fx-file[title$="/a"] .fx-act-on').waitFor();
+    await click('#tab-smart');
+    assert.equal(await el('.smart-card').count(), 3);
+    assert.match(await read('.smart-sheet h2'), /3 条整理建议/);
+    await click('.sp-confirm');
+    await el('dialog[open]').filter({hasText:'手动加入'}).waitFor();
+    await page.keyboard.press('Escape');
     await click('.sp-back');
+    assert.match(await read('.suggestions'), /查看 3 条建议/);
+    assert.match(await read('.smart-entry strong'), /^8(\.0)? GB$/);
     await act(()=>test.invalidate());
     const notice=el('.change-notice');
     await notice.hover();
@@ -342,7 +332,7 @@ function fixture(language, known) {
     const start=Date.now();
     await notice.waitFor({state:'detached'});
     assert(Date.now()-start>4100);
-    await click('.hub-card:nth-child(2)');
+    await click('.smart-entry');
     assert(await el('.sp-confirm').isDisabled());
     assert.equal(await el('.check-box[aria-checked=true]').count(),0);
     await click('#tab-explorer');
@@ -430,10 +420,12 @@ function fixture(language, known) {
     }
 
     const missing=await setup('zh',false);
-    await missing.locator('.hub-card').first().click();
+    await missing.locator('.browse-entry').click();
+    await missing.locator('#tab-explorer[aria-selected=true]').waitFor();
     await checkFolderLayout(missing, false);
-    await missing.locator('.folder').first().hover();
-    assert.equal(await missing.locator('.track,.gauge').count(),0);
+    await missing.locator('#tab-routines').click();
+    await missing.locator('.env-grid').waitFor();
+    await shot(missing, 'routines-environment');
     await missing.close();
     const version = require('../package.json').version;
     assert.equal(require('../src-tauri/tauri.conf.json').version,version);

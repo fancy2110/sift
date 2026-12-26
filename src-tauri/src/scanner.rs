@@ -538,6 +538,10 @@ fn start_formal(
     // A fresh scan owns the permission accounting; a replaced scan's lingering
     // events are ignored by the epoch guard.
     app.state::<crate::fetch_queue::FetchQueue>().advance(|| {
+        app.state::<AppServices>()
+            .store
+            .folders()
+            .reset_analysis_scope();
         manager.current_epoch.store(epoch, Ordering::SeqCst);
         manager.analysis_stale.store(false, Ordering::Release);
         *manager.links.lock().unwrap() = Arc::default();
@@ -669,7 +673,11 @@ pub fn scan_running(manager: State<'_, ScanManager>) -> Option<u64> {
 /// A final index commit or a watcher reconciliation can hold both locks
 /// for many frames. Keep the atomic snapshot, but wait on the blocking pool.
 #[tauri::command]
-pub async fn scan_subscription(app: AppHandle) -> Result<serde_json::Value, String> {
+pub async fn scan_subscription(
+    app: AppHandle,
+    known_epoch: Option<u64>,
+    known_revision: Option<u64>,
+) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let manager = app.state::<ScanManager>();
         let services = app.state::<AppServices>();
@@ -677,14 +685,17 @@ pub async fn scan_subscription(app: AppHandle) -> Result<serde_json::Value, Stri
         let queue = app.state::<crate::fetch_queue::FetchQueue>();
         let _gate = manager.start_gate.lock().unwrap();
         queue.read_fenced(|| {
+            let revision = watch.revision.load(Ordering::Acquire);
             serde_json::json!({
                 "root": manager.last_root(),
                 "epoch": manager.epoch(),
                 "running": manager.is_running(),
                 "storeRevision": services.store.folders().revision(),
-                "revision": watch.revision.load(Ordering::Acquire),
+                "revision": revision,
                 "stale": watch.stale.load(Ordering::Acquire),
                 "analysisStale": manager.analysis_stale(),
+                "changedDirs": (known_epoch != Some(manager.epoch()) || known_revision != Some(revision))
+                    .then(|| services.store.folders().changed_dirs()),
                 "progress": manager.final_progress.lock().unwrap().clone(),
                 "scope": watch.scope.lock().unwrap().clone(),
                 "failed": manager.failed.load(Ordering::Acquire),
@@ -880,7 +891,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
         }
         // Once an external delta supersedes the scan tree, grant refresh
         // measurements are also stale. Reconcile them from disk on completion.
-        if done_emitted && manager.analysis_stale() {
+        if done_emitted && (manager.analysis_stale() || index.has_changed_dirs()) {
             match &event {
                 ScanEvent::DirectoryListed { .. }
                 | ScanEvent::DirectorySized { .. }

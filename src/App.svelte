@@ -8,22 +8,15 @@
   import type { Component } from 'svelte';
   import { startupMark } from './lib/startup';
 
-  // Startup path: the home screen is the only view in the initial chunk. The
-  // dashboard and the heavy sub page (smart/explorer/history/routines) load on
-  // demand, so first paint never pays for their parse/compile cost.
-  const loaders = {
-    dashboard: () => import('./views/DashboardView.svelte'),
-    sub: () => import('./views/SubPageView.svelte')
-  } as const;
-
-  let viewComponents = $state<Record<string, Component>>({});
+  // Keep secondary views out of the startup bundle.
+  let SubPageView = $state<Component | null>(null);
   $effect(() => {
-    const name = store.view;
-    if (name === 'home' || viewComponents[name]) return;
-    loaders[name]().then((module) => {
-      viewComponents = { ...viewComponents, [name]: module.default };
-      startupMark(`view:${name}-loaded`);
-    });
+    if (store.view === 'sub' && !SubPageView) {
+      import('./views/SubPageView.svelte').then(module => {
+        SubPageView = module.default;
+        startupMark('view:sub-loaded');
+      });
+    }
   });
 
   let confirmation: HTMLDialogElement;
@@ -64,17 +57,9 @@
       <div class="absolute inset-0">
         <HomeView />
       </div>
-    {:else if store.view === 'dashboard'}
-      <div class="absolute inset-0" in:fade={{ duration: 280 }}>
-        {#if viewComponents.dashboard}
-          {@const DashboardView = viewComponents.dashboard}
-          <DashboardView />
-        {/if}
-      </div>
     {:else}
       <div class="absolute inset-0" in:fade={{ duration: 280 }}>
-        {#if viewComponents.sub}
-          {@const SubPageView = viewComponents.sub}
+        {#if SubPageView}
           <SubPageView />
         {/if}
       </div>

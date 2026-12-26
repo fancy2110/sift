@@ -20,6 +20,7 @@
   "quick.start": "선택한 위치 측정({0})",
   "quick.edit": "다시 선택",
   "quick.review": "검토를 위해 이 볼륨 전체 검사({0})",
+  "disk.changedSuggestions": "변경된 항목은 읽기 전용입니다. 다시 스캔하여 업데이트하세요.",
   "disk.confirm": "{0}을(를) 스캔하고 정리 제안을 업데이트할까요?",
   "disk.start": "클릭하여 시작",
   "disk.elapsed": "스캔 시간",

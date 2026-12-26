@@ -101,7 +101,7 @@ function restoreFixture(kind) {
       }
       await page.locator('.hub-scope[title="/Synthetic/Small"]').waitFor();
       assert.deepEqual(await page.evaluate(()=>test.tickets),[]);
-      if (!['single','two'].includes(kind)) await click('.hub-card:nth-child(3)');
+      if (!['single','two'].includes(kind)) await click('.browse-entry');
       if (kind==='cold') {
         await meta(/待核实.*24/);
         await shot('cold-before');
@@ -196,10 +196,10 @@ function restoreFixture(kind) {
         await page.locator('.tab-badge').filter({hasText:String(count)}).waitFor();
         await shot(kind+'-denied');
         for(let i=0;i<count;i++){
-          await click('.hub-card:nth-child(3)');
+          await click('.browse-entry');
           await click('.fx-file[title$="/'+(i?'second':'restricted')+'"]');
           await page.getByText(/无权读取此目录/).waitFor();
-          await click('.fx-ai');
+          await click('.fx-retry');
           await meta(i?/12/:/8/);
           await click('.fx-seg-first');
           await meta(i?/24/:/12/);
@@ -219,7 +219,7 @@ function restoreFixture(kind) {
             assert.doesNotMatch(await page.locator('.hub').innerText(),/部分目录未授权/);
           }
           await shot(kind+'-recovered-'+(i+1));
-          await click('.hub-card:nth-child(2)');
+          await click('.smart-entry');
           await page.locator('.smart-scroll .scan-state').filter({hasText:'文件已变化'}).waitFor();
           // The page fade may still be at opacity zero before its first animation frame.
           await page.waitForFunction(() => {
@@ -228,9 +228,9 @@ function restoreFixture(kind) {
             }
             return true;
           });
-          assert.equal(await page.locator('.sheet [aria-haspopup=dialog]').count(), i+1<count ? 1 : 0);
+          assert.equal(await page.locator('.smart-sheet [aria-haspopup=dialog]').count(), i+1<count ? 1 : 0);
           assert.equal(await page.getByRole('button',{name:'重新扫描',exact:true}).count(),1);
-          assert.match(await page.locator('.sheet').innerText(),/只读/);
+          assert.match(await page.locator('.smart-sheet').innerText(),/只读/);
           assert(await page.locator('.sp-confirm').isDisabled());
           await shot(kind+'-stale-'+(i+1));
           await click('.sp-back');

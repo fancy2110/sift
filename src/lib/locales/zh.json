@@ -20,6 +20,7 @@
   "quick.start": "查看所选位置（{0}）",
   "quick.edit": "重新选择",
   "quick.review": "彻底扫描此卷以复核（{0}）",
+  "disk.changedSuggestions": "标记为“文件已变化”的建议仅供查看。重新扫描可更新这些建议。",
   "disk.confirm": "确认扫描 {0} 并更新清理建议？",
   "disk.start": "点击启动",
   "disk.elapsed": "扫描用时",

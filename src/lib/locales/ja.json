@@ -20,6 +20,7 @@
   "quick.start": "選択した場所を測定（{0}）",
   "quick.edit": "選び直す",
   "quick.review": "このボリュームを完全スキャンして確認（{0}）",
+  "disk.changedSuggestions": "変更があった項目は閲覧のみ可能です。再スキャンすると更新されます。",
   "disk.confirm": "{0} をスキャンして整理の提案を更新しますか？",
   "disk.start": "クリックして開始",
   "disk.elapsed": "スキャン時間",
