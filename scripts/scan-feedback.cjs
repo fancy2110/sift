@@ -62,6 +62,7 @@ function installBridge() {
           if (test.mode === 'error') throw 'test analysis error';
           return { findings: test.mode === 'findings'
             ? [{ ...finding, path: snap.root + '/sample.tmp' }] : [] };
+        case 'environment_summary': return { apps: [], packageManagers: [], projects: [], hints: [] };
         case 'list_dir_files': return [];
         case 'scan_children': return { children: [], pending: false };
         case 'file_preview':
@@ -157,7 +158,7 @@ if (require.main === module) (async () => {
     }
     async function checkStaleRescan(root, label, mode) {
       await page.bringToFront();
-      await click('.hub-card:nth-child(2)');
+      await click('.smart-entry');
       const confirm = page.locator('.sp-confirm');
       await page.locator('.sp-confirm:enabled').waitFor();
       const before = await act(() => {
@@ -202,8 +203,8 @@ if (require.main === module) (async () => {
 
     async function checkFailure(title, label) {
       await page.locator('[aria-live=assertive]').last().waitFor({ state: 'hidden', timeout: 7000 });
-      await click('.hub-card:nth-child(2)');
-      const sheet = page.locator('.sheet');
+      await click('.smart-entry');
+      const sheet = page.locator('.smart-sheet');
       await sheet.getByRole('status').filter({ hasText: title }).waitFor();
       assert.equal((await sheet.innerText()).split(title).length - 1, 1);
       assert.equal(await sheet.getByRole('button', { name: '重新扫描' }).count(), 1);
@@ -237,7 +238,7 @@ if (require.main === module) (async () => {
     assert.match(await page.locator('.hub-stats').innerText(), /49,688/);
     await act(() => test.finish());
     await status('正在分析', 'analyzing');
-    assert.equal(await page.locator('.hub-card:nth-child(3) strong').innerText(), '浏览');
+    assert.match(await page.locator('.browse-entry .card-title').innerText(), /磁盘浏览/);
     const scanDuration = await page.locator('time').innerText();
     await page.waitForTimeout(1150);
     assert.equal(await page.locator('time').innerText(), scanDuration);
@@ -274,7 +275,7 @@ if (require.main === module) (async () => {
     await click('.drawer-tab');
     await page.locator('.drawer .ro-foot').first().waitFor();
     await page.keyboard.press('Escape');
-    await click('.hub-card:nth-child(2)');
+    await click('.smart-entry');
     await click('.smart-scroll .scan-state .btn-primary');
     await click('.sp-back');
     await act(() => {
@@ -283,7 +284,7 @@ if (require.main === module) (async () => {
     });
     await page.locator('.drawer-tab').waitFor();
     await status('部分结果', 'denied-home');
-    await click('.hub-card:nth-child(3)');
+    await click('.browse-entry');
     const meta = page.locator('.fx-folder-meta');
     await meta.filter({ hasText: '6 项' }).waitFor();
     await shot('mixed');

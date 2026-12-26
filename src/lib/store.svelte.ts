@@ -128,16 +128,18 @@ export interface Toast {
   tone: ToastTone;
 }
 
+export type SubTab = 'smart' | 'explorer' | 'history' | 'routines';
+
 /**
- * Live, event-driven state behind the three-view hub (home / dashboard / sub).
+ * Live, event-driven state behind the home screen and subpages.
  * Nodes stream in through batched scan updates; the explorer renders the
  * current folder as soon as its first batch arrives. Candidates, history and
  * routines all come from the backend so the same guardrails run everywhere.
  */
 class AppStore {
   // ---- hub navigation ----
-  view = $state<'home' | 'dashboard' | 'sub'>('home');
-  subTab = $state<'smart' | 'explorer' | 'history' | 'routines'>('smart');
+  view = $state<'home' | 'sub'>('home');
+  subTab = $state<SubTab>('smart');
   settingsOpen = $state(false);
   /** AI provider configuration behind the settings sheet. */
   aiConfig = $state<AiConfig | null>(null);
@@ -677,11 +679,10 @@ class AppStore {
     return this.findings.filter((f) => f.safety !== 'keep');
   }
 
-  /** Smart list, largest first (the footer promises this order). */
+  /** Manual picks stay in the review queue, outside scan suggestions. */
   smartItems = $derived.by(() =>
-    [...this.findings.filter((finding) => finding.safety !== 'keep')].sort(
-      (a, b) => b.size - a.size
-    )
+    this.findings.filter(f => f.source !== 'user' && (f.safety === 'safe' || f.safety === 'review'))
+      .sort((a, b) => b.size - a.size)
   );
 
   get candidates(): Finding[] {
@@ -722,7 +723,7 @@ class AppStore {
   }
 
   get hasFindings(): boolean {
-    return this.findings.some((f) => f.safety === 'safe' || f.safety === 'review');
+    return this.smartItems.length > 0;
   }
 
   private sumBy(risk: string): number {
@@ -1124,29 +1125,16 @@ class AppStore {
 
   // ---- hub navigation ----
 
-  go(view: 'home' | 'dashboard' | 'sub') {
-    this.view = view;
-  }
-
   goHome() {
     this.view = 'home';
   }
 
-  showFolders = $state(false);
-
-  goFolders() {
-    this.goSub('smart');
-    this.showFolders = true;
-    return this.openExplorer(this.scopePath ?? this.scanVolume?.mountPoint);
-  }
-
-  goSub(tab: 'smart' | 'explorer' | 'history' | 'routines' = 'smart') {
-    this.showFolders = false;
+  goSub(tab: SubTab = 'smart') {
     this.subTab = tab;
     this.view = 'sub';
   }
 
-  setSubTab(tab: 'smart' | 'explorer' | 'history' | 'routines') {
+  setSubTab(tab: SubTab) {
     this.subTab = tab;
   }
 
@@ -2600,8 +2588,7 @@ class AppStore {
     }
   }
 
-  /** Re-read volume free space: a cleanup changes it, and the dashboard
-   *  gauge is otherwise stuck on the value loaded at startup. */
+  /** Refresh free space after cleanup and when returning home. */
   async refreshVolumes() {
     try {
       this.volumes = await listVolumes();

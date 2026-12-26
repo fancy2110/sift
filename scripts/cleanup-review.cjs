@@ -63,7 +63,7 @@ function fixture(language, setting) {
       await page.locator('.hub-scope[title="/Synthetic/Small"]').waitFor();
       await click('.orbit');
       if (scenario === 'switch') {
-        await click('.hub-card:nth-child(3)');
+        await click('.browse-entry');
         await click('[aria-haspopup=menu]');
         await click('[role=menuitemradio]:last-of-type[aria-checked=false]');
         await click('.scan-volume');
@@ -114,7 +114,7 @@ function fixture(language, setting) {
         assert.deepEqual(await act(()=>test.starts.map(s=>s.root)),['/Synthetic/Small','/Synthetic/Small']);
       } else {
         await act(()=>test.finish());
-        await page.locator('.hub-card:nth-child(3)').waitFor();
+        await page.locator('.browse-entry').waitFor();
         await click('.suggestions');
         await page.locator('.check-box').first().waitFor();
         assert.equal(await page.locator('.check-box[aria-checked=true]').count(), permanent?0:2);
@@ -168,6 +168,7 @@ function fixture(language, setting) {
           await page.waitForFunction(()=>document.activeElement.matches('.fx-open'));
           await click('#tab-history');
           assert.equal(await page.locator('[role=tabpanel][inert]').count(),3);
+          assert.equal(await page.locator('[role=tabpanel]:not([inert])').count(),1);
           await page.waitForFunction(()=>{
             const active = document.querySelector('[role=tabpanel]:not([inert])');
             return active.getAttribute('aria-labelledby') === 'tab-history' &&
@@ -247,8 +248,8 @@ function fixture(language, setting) {
             if (unknown) {
               assert(await page.locator('.sp-confirm').isDisabled());
               assert.equal(await page.locator('.check-box:enabled').count(),0);
-              assert.match(await page.locator('.sheet').innerText(),/结果待核实/);
-              assert.doesNotMatch(await page.locator('.sheet').innerText(),/文件已变化/);
+              assert.match(await page.locator('.smart-sheet').innerText(),/结果待核实/);
+              assert.doesNotMatch(await page.locator('.smart-sheet').innerText(),/文件已变化/);
               await click('.smart-scroll .scan-state .btn-primary');
               await page.waitForFunction(()=>test.starts.length===2);
               assert(await page.locator('.sp-confirm').isDisabled());

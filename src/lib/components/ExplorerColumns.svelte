@@ -9,6 +9,7 @@
   import { store } from '../store.svelte';
   import { streamPage } from '../streamPage.svelte';
   import { formatSize } from '../format';
+  import type { DirEntry } from '../ipc';
   import { t } from '../i18n.svelte';
   import { tick } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
@@ -154,6 +155,15 @@
   const pageSize = streamPage(() => !hiddenStream && !!store.streamedDirs?.length);
   const visibleEntries = $derived(hiddenStream ? [] : store.streamedDirs
     ? store.streamedRows(pageSize(visibleCount)) : sortedEntries.slice(0, visibleCount));
+  // Only verified root folders can be compared to the whole volume.
+  const capacity = $derived(volume && store.explorerPath === volume.mountPoint &&
+    !store.explorerUnverified && !store.stale && store.volumeUsedPercent(volume) != null
+    ? volume.totalBytes : null);
+  function folderShare(entry: DirEntry) {
+    if (!capacity || !entry.isDir || entry.special || entry.known === false || entry.sizeVerified === false ||
+        entry.quality !== 'exact' || !Number.isFinite(entry.size) || entry.size < 0 || entry.size > capacity) return '';
+    return (entry.size / capacity * 100).toFixed(1) + '%';
+  }
   function quantity(size:number|null,quality?:string){
     if(quality==='rejected')return t('ctx.noPermission');
     if(size===null)return '…';
@@ -331,6 +341,7 @@
           {@const isQueued = finding ? store.isSelected(finding.id) : false}
           {@const verdict = store.explorerAi.items[entry.name]}
           {@const size = entry.known===false ? store.dirSize(entry.path) : entry.size}
+          {@const share = folderShare(entry)}
           <div
             class="fx-file"
             class:fx-file-on={store.explorerSelected?.path === entry.path}
@@ -389,6 +400,7 @@
                       : t('explorer.verdictCaution')}
                 </span>
               {/if}
+              {#if share}<span class="fx-share" title={t('disk.share')}>{share}</span>{/if}
               <span class="fx-size">{quantity(size,entry.quality)}</span>
             </button>
             <button
@@ -809,6 +821,7 @@
     color: var(--color-faint);
     border-color: var(--color-border);
   }
+  .fx-share { flex: none; color: var(--color-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   .fx-size {
     flex: none;
     font-family: var(--font-mono);
