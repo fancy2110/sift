@@ -753,7 +753,14 @@ export interface ScopeStatus {
   root: string;
   bytes: number | null;
   exact: boolean;
+  /** Bounded sample of rejected paths (may be truncated). */
   rejected: string[];
+  /** Total number of rejected paths under the scope root. */
+  rejectedCount?: number;
+  /** True when `rejected` does not enumerate every rejected path. */
+  rejectedTruncated?: boolean;
+  /** Digest of the complete rejected set; changes when any path changes. */
+  rejectedDigest?: string;
 }
 
 export interface FsRevision {

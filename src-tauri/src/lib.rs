@@ -20,6 +20,7 @@ mod cleanup;
 mod cleanup_rules;
 mod credentials;
 mod disks;
+mod events;
 mod scanner;
 mod schedule;
 pub mod startup_trace;
@@ -69,14 +70,14 @@ fn startup_mark(label: String, wall_ms: i64) {
 /// Forward business Store revisions to the webview. The receiver is created
 /// after the Store is managed, so no early mutation is missed by this bridge.
 fn start_store_bridge(app: tauri::AppHandle) {
-    use tauri::{Emitter, Manager};
+    use tauri::Manager;
     let store = app.state::<AppServices>().store.clone();
     let receiver = store.subscribe_changes();
     std::thread::Builder::new()
         .name("sift-store-events".into())
         .spawn(move || {
             while let Ok(change) = receiver.recv() {
-                let _ = app.emit("store://business-changed", change);
+                let _ = crate::events::emit(&app, "store://business-changed", change);
             }
         })
         .ok();
@@ -200,6 +201,7 @@ pub fn run() {
         ])
         .setup(|app| {
             startup_trace::mark("setup:enter");
+            events::start_probe(app.handle().clone());
             schedule::start(app.handle());
             apps::start_environment_watch(app.handle().clone());
             fetch_queue::start_workers(app.handle().clone(), 2);
@@ -230,7 +232,7 @@ pub fn run() {
                 // to do nothing. `Reopen` only exists on macOS.
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => tray::show_window(app),
-              
+
                 // The tray icon and menu are not needed to show the window.
                 // Build them on the first event-loop turn after the webview
                 // has been created, keeping NSStatusBar/menu construction out

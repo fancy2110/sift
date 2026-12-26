@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-use tauri::Emitter;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -256,7 +255,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
         "cancel" => cancel_scan(app),
         "clean" => {
             show_window(app);
-            let _ = app.emit("cleanup://review", ());
+            let _ = crate::events::emit(app, "cleanup://review", ());
         }
         "auto" => toggle_auto(app),
         "monitor" => toggle_monitor(app),

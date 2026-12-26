@@ -13,7 +13,141 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
+
+/// Periodic background verification is incremental: a fixed number of
+/// directories per slice, paced so a multi-million-directory tree cannot pin a
+/// CPU core, and a bounded queue so its frontier stays small.
+const WATCHDOG_SLICE: usize = 16;
+const WATCHDOG_PACE: Duration = Duration::from_millis(500);
+const WATCHDOG_QUEUE_CAP: usize = 65_536;
+
+/// Strictly bounded, resumable depth-first traversal for the periodic
+/// watchdog. Unlike a plain BFS frontier, it never drops children when the
+/// queue is full: a directory's remaining children stay attached to its frame
+/// as a cursor (`next`) and are fetched in later slices. The total number of
+/// buffered child entries across all frames is capped at `cap`; a single
+/// fetch/extend never exceeds `cap` either. Because every frame remembers its
+/// cursor, no subtree is skipped or starved when the frontier is wider than
+/// the cap, and a full pass eventually visits every directory.
+struct WatchdogTraversal {
+    cap: usize,
+    stack: Vec<WatchdogFrame>,
+    buffered: usize,
+    /// Root armed for the next pass; set when the traversal was empty at a
+    /// periodic tick, consumed by the first `next` call of that pass.
+    armed: Option<PathBuf>,
+}
+
+struct WatchdogFrame {
+    dir: PathBuf,
+    /// Next child index in the deterministic `children()` ordering.
+    next: usize,
+    /// Already fetched children waiting to be visited.
+    chunk: VecDeque<PathBuf>,
+    /// All children of `dir` have been fetched (or it has none).
+    exhausted: bool,
+}
+
+impl WatchdogFrame {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            next: 0,
+            chunk: VecDeque::new(),
+            exhausted: false,
+        }
+    }
+}
+
+impl WatchdogTraversal {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            stack: Vec::new(),
+            buffered: 0,
+            armed: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.stack.is_empty() && self.armed.is_none()
+    }
+
+    fn arm(&mut self, root: PathBuf) {
+        if self.is_empty() {
+            self.armed = Some(root);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.stack.clear();
+        self.buffered = 0;
+        self.armed = None;
+    }
+
+    #[cfg(test)]
+    fn buffered_len(&self) -> usize {
+        self.buffered
+    }
+
+    /// Advance the traversal one directory. Returns `None` when the current
+    /// pass has visited the whole tree (a new pass must be armed).
+    fn next<F>(&mut self, children_of: &mut F) -> Option<PathBuf>
+    where
+        F: FnMut(&Path) -> Vec<PathBuf>,
+    {
+        loop {
+            if self.stack.is_empty() {
+                let root = self.armed.take()?;
+                self.stack.push(WatchdogFrame::new(root.clone()));
+                return Some(root);
+            }
+            let idx = self.stack.len() - 1;
+            if !self.stack[idx].chunk.is_empty() {
+                let child = self.stack[idx].chunk.pop_front().unwrap();
+                self.buffered -= 1;
+                self.stack.push(WatchdogFrame::new(child.clone()));
+                return Some(child);
+            }
+            if self.stack[idx].exhausted {
+                self.stack.pop();
+                continue;
+            }
+            let dir = self.stack[idx].dir.clone();
+            let kids = children_of(&dir);
+            if self.stack[idx].next >= kids.len() {
+                self.stack[idx].exhausted = true;
+                self.stack.pop();
+                continue;
+            }
+            let remaining_budget = self.cap.saturating_sub(self.buffered);
+            let child = if remaining_budget > 0 && self.cap > 0 {
+                // Reserve at most the global cap budget; one expansion is
+                // therefore always <= cap and the queue never exceeds it.
+                let take = (kids.len() - self.stack[idx].next)
+                    .min(remaining_budget)
+                    .min(self.cap);
+                let start = self.stack[idx].next;
+                self.stack[idx].chunk.extend(kids.into_iter().skip(start).take(take));
+                self.stack[idx].next += take;
+                self.buffered += take;
+                let child = self.stack[idx].chunk.pop_front().unwrap();
+                self.buffered -= 1;
+                child
+            } else {
+                // Budget is fully used by ancestor sibling chunks. Fetch one
+                // child directly without buffering so this deep branch still
+                // makes progress; it may re-list its parent next time.
+                let child = kids.into_iter().nth(self.stack[idx].next).unwrap();
+                self.stack[idx].next += 1;
+                child
+            };
+            self.stack.push(WatchdogFrame::new(child.clone()));
+            return Some(child);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct FsWatcherState {
@@ -39,12 +173,19 @@ pub struct FsWatcherState {
 /// Keep live observations separate from immutable scan counters. The
 /// subscription also carries the last update in case it overtakes an event.
 #[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ScopeStatus {
     epoch: u64,
     root: PathBuf,
     bytes: Option<u64>,
     exact: bool,
+    /// Bounded sample of rejected paths; see `rejectedCount`/`rejectedTruncated`.
     rejected: Vec<String>,
+    rejected_count: usize,
+    rejected_truncated: bool,
+    /// Digest of the complete rejected set, so the UI can detect any change
+    /// even when the path sample is truncated.
+    rejected_digest: String,
 }
 
 impl FsWatcherState {
@@ -58,12 +199,16 @@ impl FsWatcherState {
             return None;
         }
         let size = folders.size(root.to_str()?);
+        let summary = folders.rejected_summary_under(root);
         let status = ScopeStatus {
             epoch,
             root: root.to_owned(),
             bytes: size.size,
             exact: size.exact,
-            rejected: folders.rejected_under(root),
+            rejected: summary.sample,
+            rejected_count: summary.count,
+            rejected_truncated: summary.truncated,
+            rejected_digest: format!("{:016x}", summary.digest),
         };
         *self.scope.lock().unwrap() = Some(status.clone());
         Some(status)
@@ -146,10 +291,13 @@ fn identity(root: &Path) -> Option<std::time::SystemTime> {
     std::fs::symlink_metadata(root).ok()?.created().ok()
 }
 
+fn audit_period(layered: bool) -> Duration {
+    Duration::from_secs(if layered { 15 } else { 120 })
+}
+
+#[cfg(test)]
 fn needs_audit(elapsed: Duration, layered: bool, focus: &AtomicBool, lost: bool) -> bool {
-    focus.swap(false, Ordering::AcqRel)
-        || lost
-        || elapsed >= Duration::from_secs(if layered { 15 } else { 120 })
+    focus.swap(false, Ordering::AcqRel) || lost || elapsed >= audit_period(layered)
 }
 
 pub(crate) fn subscribe(app: AppHandle, root: PathBuf, epoch: u64) {
@@ -178,7 +326,7 @@ pub(crate) fn subscribe(app: AppHandle, root: PathBuf, epoch: u64) {
             &services.store.folders(),
             services.store.root(),
             &|name, payload| {
-                let _ = app.emit(name, payload);
+                let _ = crate::events::emit(&app, name, payload);
             },
         );
     });
@@ -213,6 +361,9 @@ fn watch_job(
         let mut secondary = None;
         let mut last_focus = None;
         let mut checked = None;
+        let mut watchdog = WatchdogTraversal::new(WATCHDOG_QUEUE_CAP);
+        let mut explicit_pass = false;
+        let mut last_watchdog_work = Instant::now();
 
         let mut stale = primary.is_none();
         let mut again = false;
@@ -220,7 +371,12 @@ fn watch_job(
         while live.load(Ordering::Acquire) {
             // Debounce *new* notifications. Continue discovered descendants
             // without paying one debounce interval per level.
-            if manager.is_running() || (pending.is_empty() && audit.is_empty() && !again) {
+            if manager.is_running()
+                || (pending.is_empty()
+                    && audit.is_empty()
+                    && !again
+                    && (watchdog.is_empty() || last_watchdog_work.elapsed() < WATCHDOG_PACE))
+            {
                 std::thread::sleep(Duration::from_millis(160));
                 burst = Instant::now();
             } else if burst.elapsed() >= Duration::from_millis(16) {
@@ -245,6 +401,8 @@ fn watch_job(
                 checked = None;
                 stale = true;
                 audit.clear();
+                watchdog.clear();
+                explicit_pass = false;
                 pending.clear();
                 secondary = None;
                 last_focus = None;
@@ -345,7 +503,15 @@ fn watch_job(
             } else {
                 None
             };
-            let requested = needs_audit(elapsed, layered, &state.audit, stale) || cold.is_some();
+            // Explicit requests (file changes, overflow, scan refresh,
+            // focus verification) keep a full audit pass. The periodic timer
+            // runs an incremental watchdog instead: it never restarts a pass
+            // that is already in progress and never marks the whole tree
+            // stale/unknown while it slowly circulates.
+            let explicit_request =
+                state.audit.swap(false, Ordering::AcqRel) || stale || cold.is_some();
+            let periodic_due = elapsed >= audit_period(layered);
+            let requested = explicit_request || periodic_due;
             if let Some(dir) = outside.filter(|_| refresh_outside || requested) {
                 let _gate = manager.start_gate.lock().unwrap();
                 if !manager.is_current_epoch(epoch) || !live.load(Ordering::Acquire) {
@@ -356,18 +522,21 @@ fn watch_job(
                     queue.enqueue_list(path, crate::fetch_queue::PRIORITY_VISIBLE);
                 }
             }
-            if requested && !audit.is_empty() {
+            if explicit_request && !audit.is_empty() {
                 again = true;
             }
-            if requested || (again && audit.is_empty()) {
+            let legacy_periodic = !explicit_request && periodic_due && epoch == 0;
+            if explicit_request || legacy_periodic || (again && audit.is_empty()) {
                 if audit.is_empty() {
                     again = false;
                 }
                 folders.mark_audit_unknown(true);
+                explicit_pass = true;
                 if epoch != 0 && audit.is_empty() {
                     #[cfg(test)]
                     state.passes.fetch_add(1, Ordering::Release);
                     audit.push_back(root.clone());
+                    watchdog.clear();
                 }
                 if epoch != 0 || focus.is_none() {
                     pending.insert(root.clone());
@@ -379,6 +548,15 @@ fn watch_job(
                 stale = false;
                 state.stale.store(true, Ordering::Release);
                 emit("fs://stale", epoch.into());
+            } else if !explicit_request
+                && periodic_due
+                && epoch != 0
+                && audit.is_empty()
+                && pending.is_empty()
+                && !again
+            {
+                last = Instant::now();
+                watchdog.arm(root.clone());
             }
             if let Some((path, _)) = &cold {
                 pending.insert(path.clone());
@@ -410,6 +588,35 @@ fn watch_job(
                     );
                 } else {
                     break;
+                }
+            }
+            let mut watchdog_only = false;
+            if work.is_empty()
+                && audit.is_empty()
+                && !watchdog.is_empty()
+                && last_watchdog_work.elapsed() >= WATCHDOG_PACE
+            {
+                let mut popped = 0usize;
+                while popped < WATCHDOG_SLICE {
+                    let Some(p) = watchdog.next(&mut |dir| {
+                        folders
+                            .children(&dir.to_string_lossy())
+                            .into_iter()
+                            .map(|n| PathBuf::from(n.path))
+                            .filter(|d| {
+                                d.parent() == Some(dir)
+                                    && !internal.is_some_and(|base| d.starts_with(base))
+                            })
+                            .collect()
+                    }) else {
+                        break;
+                    };
+                    work.push(p);
+                    popped += 1;
+                }
+                if popped > 0 {
+                    watchdog_only = true;
+                    last_watchdog_work = Instant::now();
                 }
             }
             if work.is_empty() {
@@ -713,10 +920,13 @@ fn watch_job(
                     }
                 }
             }
-            if pending.is_empty() && audit.is_empty() && !again && watched.is_some() {
-                folders.mark_audit_unknown(!complete);
+            if explicit_pass && pending.is_empty() && audit.is_empty() && !again {
+                if watched.is_some() {
+                    folders.mark_audit_unknown(!complete);
+                }
+                explicit_pass = false;
             }
-            if !changed.is_empty() || audit.is_empty() {
+            if !changed.is_empty() || (audit.is_empty() && !watchdog_only) {
                 if let Some((_, id)) = &cold {
                     checked = Some(*id);
                 }
@@ -1749,4 +1959,307 @@ mod tests {
         });
         fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_period_makes_progress_without_restarting_or_pinning_audit() {
+        let tmp = std::env::temp_dir().join(format!("sift-watchdog-{}", std::process::id()));
+        let root = tmp.join("tree");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let mut leaf = root.clone();
+        for i in 0..12 {
+            let parent = root.join(format!("d{i:02}"));
+            fs::create_dir(&parent).unwrap();
+            for j in 0..8 {
+                let child = parent.join(format!("c{j:02}"));
+                fs::create_dir(&child).unwrap();
+                if i == 0 && j == 0 {
+                    leaf = child;
+                }
+            }
+        }
+        let idx = FolderIndex::default();
+        idx.enable_spilled(sift_store::folder_db::FolderDb::open(tmp.join("idx.sqlite")).unwrap());
+        scan_fixture(&idx, &root);
+        let manager = ScanManager::default();
+        manager.simulate_scan(7, false);
+        let state = FsWatcherState::default();
+        let active = Arc::new(AtomicBool::new(true));
+        *state.root.lock().unwrap() = Some(root.clone());
+        *state.focus.lock().unwrap() = Some(root.clone());
+        // The test hook makes the periodic timer due almost immediately, so
+        // the old implementation would set `again` during the pass and restart
+        // it back-to-back forever.
+        state.audit_after_ms.store(1, Ordering::Release);
+        let run = watch_job(root.clone(), 7, active.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stale_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stale_count2 = stale_count.clone();
+        std::thread::scope(|scope| {
+            let _stop = Stop(active.clone());
+            scope.spawn(|| {
+                run(
+                    &manager,
+                    &state,
+                    &FetchQueue::default(),
+                    &idx,
+                    None,
+                    &|name, p| {
+                        if name == "fs://stale" {
+                            stale_count2.fetch_add(1, Ordering::Release);
+                        }
+                        if name == "fs://revision" && p["stale"] == false {
+                            let _ = tx.send(());
+                        }
+                    },
+                )
+            });
+            state.request_audit();
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("explicit audit pass should finish");
+            let passes = state.passes.load(Ordering::Acquire);
+            let stale_before = stale_count.load(Ordering::Acquire);
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(
+                state.passes.load(Ordering::Acquire),
+                passes,
+                "a periodic tick must not restart a full audit pass"
+            );
+            assert_eq!(
+                stale_count.load(Ordering::Acquire),
+                stale_before,
+                "the periodic watchdog must not keep emitting fs://stale"
+            );
+
+            // The incremental watchdog still catches a missed deep change
+            // without an explicit audit request.
+            let file = leaf.join("new.bin");
+            fs::write(&file, [7u8; 4096]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if idx.size(leaf.to_str().unwrap()).size == Some(4096)
+                    && idx
+                        .list(leaf.to_str().unwrap())
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name == "new.bin")
+                    && idx.overlaps_change(&leaf)
+                {
+                    // A periodic watchdog hit must still feed live-change
+                    // safety (#333): the changed listing blocks overlapping
+                    // cleanup and unattended work without failing a reviewed
+                    // batch for unrelated paths.
+                    assert!(idx.analysis_blocked());
+                    assert!(!idx.review_blocked());
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("watchdog did not verify the changed leaf in time");
+        });
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn watchdog_traversal_is_bounded_fair_and_covers_deep_tree() {
+        use std::collections::{HashMap, HashSet};
+        let root = PathBuf::from("/watchdog-small");
+        let mut tree: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        let mut all = HashSet::new();
+        all.insert(root.clone());
+        let mut top = Vec::new();
+        for i in 0..100 {
+            let child = root.join(format!("c{i:03}"));
+            all.insert(child.clone());
+            top.push(child.clone());
+            let kids = (0..3)
+                .map(|j| {
+                    let grandchild = child.join(format!("g{j}"));
+                    all.insert(grandchild.clone());
+                    tree.insert(grandchild.clone(), Vec::new());
+                    grandchild
+                })
+                .collect();
+            tree.insert(child.clone(), kids);
+        }
+        // A deep branch on top of the wide frontier.
+        let mut deep = top[0].join("g0");
+        for i in 0..30 {
+            let next = deep.join(format!("d{i}"));
+            all.insert(next.clone());
+            tree.insert(deep.clone(), vec![next.clone()]);
+            deep = next;
+        }
+        tree.insert(deep.clone(), Vec::new());
+        tree.insert(root.clone(), top);
+
+        let cap = 7usize;
+        let mut watchdog = WatchdogTraversal::new(cap);
+        let mut children_of = |p: &Path| tree.get(p).cloned().unwrap_or_default();
+        let mut seen = HashSet::new();
+        for cycle in 0..2 {
+            let mut visited = HashSet::new();
+            let mut max_buffered = 0usize;
+            let mut steps = 0usize;
+            watchdog.arm(root.clone());
+            while let Some(dir) = watchdog.next(&mut children_of) {
+                steps += 1;
+                assert!(steps <= all.len() + 1, "cycle {cycle} did not terminate");
+                assert!(all.contains(&dir), "unexpected directory {dir:?}");
+                assert!(
+                    watchdog.buffered_len() <= cap,
+                    "queue exceeded cap: {} > {cap}",
+                    watchdog.buffered_len()
+                );
+                max_buffered = max_buffered.max(watchdog.buffered_len());
+                visited.insert(dir);
+            }
+            assert_eq!(
+                visited.len(),
+                all.len(),
+                "cycle {cycle} skipped directories"
+            );
+            assert_eq!(visited, all, "cycle {cycle} must cover every directory");
+            assert!(max_buffered <= cap);
+            seen.extend(visited);
+        }
+        assert_eq!(seen, all);
+        assert!(watchdog.is_empty(), "a completed cycle leaves no backlog");
+    }
+
+    #[test]
+    fn watchdog_traversal_covers_70000_child_frontier_without_skipping_grandchildren() {
+        use std::collections::HashSet;
+        let root = PathBuf::from("/watchdog-wide");
+        let cap = WATCHDOG_QUEUE_CAP;
+        let children = 70_000usize;
+        let mut root_calls = 0usize;
+        let mut list = |p: &Path| -> Vec<PathBuf> {
+            let s = p.to_str().unwrap();
+            if s == root.to_str().unwrap() {
+                root_calls += 1;
+                (0..children)
+                    .map(|i| root.join(format!("c{i:05}")))
+                    .collect()
+            } else if !s.ends_with("/g") {
+                vec![PathBuf::from(format!("{s}/g"))]
+            } else {
+                Vec::new()
+            }
+        };
+        let mut watchdog = WatchdogTraversal::new(cap);
+        watchdog.arm(root.clone());
+        let mut visited = HashSet::new();
+        let mut max_buffered = 0usize;
+        let mut grandchild_visits = 0usize;
+        let mut steps = 0usize;
+        while let Some(dir) = watchdog.next(&mut list) {
+            steps += 1;
+            assert!(
+                steps <= 1 + children * 2 + 1,
+                "traversal did not terminate after {steps} steps"
+            );
+            assert!(
+                watchdog.buffered_len() <= cap,
+                "queue exceeded cap: {} > {cap}",
+                watchdog.buffered_len()
+            );
+            max_buffered = max_buffered.max(watchdog.buffered_len());
+            if dir.to_string_lossy().ends_with("/g") {
+                grandchild_visits += 1;
+            }
+            visited.insert(dir);
+        }
+        assert!(
+            root_calls >= 2,
+            "wide directory must be resumed from its cursor, not dropped"
+        );
+        assert!(max_buffered <= cap);
+        assert_eq!(
+            visited.len(),
+            1 + children * 2,
+            "all directories and grandchildren must be visited"
+        );
+        assert_eq!(grandchild_visits, children, "no grandchild may be skipped");
+        assert!(visited.contains(&root.join(format!("c{:05}/g", children - 1))));
+        assert!(watchdog.is_empty());
+    }
+
+    #[test]
+    fn scope_payload_stays_bounded_with_many_rejected_paths() {
+        let root = PathBuf::from("/Synthetic/Memory332");
+        let idx = FolderIndex::default();
+        let mut paths = Vec::new();
+        for i in 0..5000 {
+            let path = root.join(format!("transient/nested/directory-{i:05}")).to_string_lossy().into_owned();
+            idx.reject(&path);
+            paths.push(path);
+        }
+        let state = FsWatcherState::default();
+        let scope = state.observe_scope(&idx, &root, 7).unwrap();
+        let payload = serde_json::json!({
+            "epoch": 7,
+            "scope": scope,
+            "listingChanged": [],
+            "sizes": [],
+            "rejected": [],
+            "stale": false,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap().len();
+        assert!(
+            bytes < 16_384,
+            "scope payload must stay below WebKit's shared-memory threshold, got {bytes}"
+        );
+        let scope = payload["scope"].clone();
+        assert_eq!(scope["rejectedCount"], 5000);
+        assert_eq!(scope["rejectedTruncated"], true);
+        assert!(scope["rejected"].as_array().unwrap().len() <= 64);
+        let digest = scope["rejectedDigest"].as_str().unwrap().to_string();
+
+        idx.reject(&root.join("transient/another").to_string_lossy());
+        let scope2 = state.observe_scope(&idx, &root, 7).unwrap();
+        let payload2 = serde_json::json!({ "scope": scope2 });
+        assert_ne!(
+            payload2["scope"]["rejectedDigest"].as_str().unwrap(),
+            digest,
+            "adding a rejected path must change the digest"
+        );
+        assert!(idx.has_rejected_under(&root));
+        assert_eq!(idx.rejected_summary_under(&root).count, 5001);
+        assert_eq!(idx.rejected_under(&root).len(), 5001);
+    }
+
+    #[test]
+    fn scope_payload_stays_bounded_with_escaped_control_paths() {
+        let root = PathBuf::from("/Synthetic/Memory332");
+        let idx = FolderIndex::default();
+        for i in 0..5000 {
+            idx.reject(
+                &root
+                    .join(format!("{}\"\\-{i:05}", "\u{1}".repeat(60)))
+                    .to_string_lossy(),
+            );
+        }
+        let state = FsWatcherState::default();
+        let scope = state.observe_scope(&idx, &root, 7).unwrap();
+        let payload = serde_json::json!({
+            "epoch": 7,
+            "scope": scope,
+            "listingChanged": [],
+            "sizes": [],
+            "rejected": [],
+            "stale": false,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap().len();
+        assert!(
+            bytes < 16_384,
+            "escaped scope payload must stay below WebKit's threshold, got {bytes}"
+        );
+        let scope = payload["scope"].clone();
+        assert_eq!(scope["rejectedCount"], 5000);
+        assert_eq!(scope["rejectedTruncated"], true);
+        assert!(scope["rejected"].as_array().unwrap().len() <= 64);
+    }
+
+
 }

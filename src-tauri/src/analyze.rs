@@ -26,7 +26,7 @@ use sift_analyze::{
 };
 use sift_monitor::{CleanupSource, Monitor, MonitorEvent};
 use sift_store::{AutoCleanMode, Store, StoreWarning};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::scanner::ScanManager;
 
@@ -629,7 +629,7 @@ fn cleanup_scope_verified(folders: &sift_store::FolderIndex, root: &std::path::P
     root.to_str().is_some_and(|path| {
         let view = folders.size(path);
         view.exact && view.verified
-    }) && folders.rejected_under(root).is_empty()
+    }) && !folders.has_rejected_under(root)
         && !folders.review_blocked()
 }
 
@@ -1078,7 +1078,7 @@ pub fn start_monitor_with(
         loop {
             match receiver_handle.recv_timeout(std::time::Duration::from_millis(250)) {
                 Ok(event) => {
-                    let _ = app_for_pump.emit("monitor://event", monitor_event_json(&event));
+                    let _ = crate::events::emit(&app_for_pump, "monitor://event", monitor_event_json(&event));
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -2390,6 +2390,36 @@ mod tests {
         assert!(!cleanup_scope_verified(&index, root));
         index.apply_measured_size("/scope", 4096, true);
         assert!(cleanup_scope_verified(&index, root));
+    }
+
+    #[test]
+    fn cleanup_scope_combines_rejected_summary_gate_and_live_change_safety() {
+        let index = sift_store::FolderIndex::default();
+        let root = std::path::Path::new("/scope");
+        index.apply_measured_size("/scope", 8192, true);
+        assert!(cleanup_scope_verified(&index, root));
+        index.reject("/scope/locked");
+        assert!(index.has_rejected_under(root));
+        assert!(!cleanup_scope_verified(&index, root));
+
+        // Live changes keep their #333 semantics: direct listing changes
+        // block unattended cleanup and overlapping reviewed paths, while a
+        // reviewed batch for unrelated paths can still pass the global scope
+        // gate (never weakened to analysis_blocked).
+        let changed = sift_store::FolderIndex::default();
+        changed.apply_measured_size("/scope", 8192, true);
+        assert!(changed.note_changed_dirs(&["/scope/active".to_owned()]));
+        assert!(!changed.review_blocked());
+        assert!(changed.analysis_blocked());
+        assert!(changed.overlaps_change(std::path::Path::new("/scope/active/file")));
+        assert!(!changed.overlaps_change(std::path::Path::new("/scope/other")));
+        assert!(cleanup_scope_verified(&changed, root));
+
+        let gated = sift_store::FolderIndex::default();
+        gated.apply_measured_size("/scope", 8192, true);
+        gated.mark_audit_unknown(true);
+        assert!(gated.review_blocked());
+        assert!(!cleanup_scope_verified(&gated, root));
     }
 
     #[test]

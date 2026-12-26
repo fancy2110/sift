@@ -10,7 +10,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::analyze::AppServices;
 use crate::explorer::{read_entries, recursive_size};
@@ -355,7 +355,7 @@ pub(crate) fn refresh_listing(app: &AppHandle, path: &str, epoch: u64) -> Result
             .take_while(|p| root.as_ref().is_none_or(|r| p.starts_with(r)))
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        let _ = app.emit(
+        let _ = crate::events::emit(app,
             "fs://revision",
             serde_json::json!({
                 "epoch":epoch,"revision":state.revision.fetch_add(1,Order::AcqRel)+1,
@@ -419,7 +419,7 @@ fn fetch_list(app: &AppHandle, queue: &FetchQueue, task: &Task) {
                 folders.apply(path, &listing.path, entries).revision
             };
             let epoch = app.state::<crate::scanner::ScanManager>().epoch();
-            let _ = app.emit("store://folders-changed", serde_json::json!({"revision":revision,"path":path,"resolved":listing.path,"epoch":epoch}));
+            let _ = crate::events::emit(app, "store://folders-changed", serde_json::json!({"revision":revision,"path":path,"resolved":listing.path,"epoch":epoch}));
             drop(guard);
             if epoch == 0 {
                 // The focused, bounded cold audit owns these totals.
@@ -459,7 +459,7 @@ fn fetch_list(app: &AppHandle, queue: &FetchQueue, task: &Task) {
             if !guard.current(task) {
                 return;
             }
-            let _ = app.emit(
+            let _ = crate::events::emit(app,
                 "store://folders-failed",
                 serde_json::json!({ "path": path, "error": error,"epoch":app.state::<crate::scanner::ScanManager>().epoch(),"revision":store.folders().revision() }),
             );
@@ -487,7 +487,7 @@ fn fetch_size(app: &AppHandle, queue: &FetchQueue, task: &Task) {
         .insert(path.to_owned(), std::time::Instant::now());
     if measured.quality == sift_core::SizeQuality::Rejected {
         store.folders().reject(path);
-        let _ = app.emit(
+        let _ = crate::events::emit(app,
             "store://folders-failed",
             serde_json::json!({"path":path,"epoch":app.state::<crate::scanner::ScanManager>().epoch(),"revision":store.folders().revision(),"error":"permission denied","quality":measured.quality}),
         );
@@ -500,7 +500,7 @@ fn fetch_size(app: &AppHandle, queue: &FetchQueue, task: &Task) {
     for ancestor in std::path::Path::new(path).ancestors() {
         let v = store.folders().size(&ancestor.to_string_lossy());
         if let Some(size) = v.size {
-            let _ = app.emit("store://sizes-changed",serde_json::json!({"path":v.path,"size":size,"quality":v.quality,"exact":v.exact,"epoch":epoch,"revision":change.revision}));
+            let _ = crate::events::emit(app, "store://sizes-changed",serde_json::json!({"path":v.path,"size":size,"quality":v.quality,"exact":v.exact,"epoch":epoch,"revision":change.revision}));
         }
     }
 }
