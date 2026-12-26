@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{Datelike, Timelike};
 use sift_analyze::Safety;
 use sift_store::CleanableEntry;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::analyze::AppServices;
 use crate::scanner::ScanManager;
@@ -252,7 +252,7 @@ fn run_daily(app: &AppHandle) -> Result<(), String> {
         let _ = window.show();
         let _ = window.set_focus();
     }
-    let _ = app.emit(
+    let _ = crate::events::emit(app,
         "scheduled://ready",
         ScheduledReady {
             pending,

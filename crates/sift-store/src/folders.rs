@@ -309,6 +309,19 @@ pub struct FolderIndex {
     last_snapshot_ms: AtomicU64,
 }
 
+/// Bounded view of rejected directories used by watcher/UI payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedSummary {
+    /// Total rejected directories under the requested root.
+    pub count: usize,
+    /// A bounded sample of their paths (not necessarily all when truncated).
+    pub sample: Vec<String>,
+    /// True when `sample` omits at least one rejected path.
+    pub truncated: bool,
+    /// Order-independent digest of the complete rejected set.
+    pub digest: u64,
+}
+
 impl Default for FolderIndex {
     fn default() -> Self {
         Self {
@@ -418,6 +431,64 @@ impl FolderIndex {
             .filter(|path| std::path::Path::new(path).starts_with(root))
             .cloned()
             .collect()
+    }
+
+    /// Whether any directory under `root` is currently rejected. Does not
+    /// clone the path set: a long-running watcher may accumulate thousands of
+    /// transient read failures that must not be copied on every guard check.
+    pub fn has_rejected_under(&self, root: &std::path::Path) -> bool {
+        let _view = self.visibility.read().unwrap();
+        self.rejected
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| std::path::Path::new(path).starts_with(root))
+    }
+
+    /// A bounded, order-independent snapshot of the rejected paths under
+    /// `root`, safe to serialize into periodic UI events. The UI needs the
+    /// total count and a change digest; listing every path can reach megabytes
+    /// on a long-running watcher and becomes an amplified JS/IPC payload.
+    pub fn rejected_summary_under(&self, root: &std::path::Path) -> RejectedSummary {
+        const SAMPLE_ENTRIES: usize = 64;
+        const SAMPLE_BYTES: usize = 4096;
+        let _view = self.visibility.read().unwrap();
+        let rejected = self.rejected.lock().unwrap();
+        let mut count = 0usize;
+        let mut sample = Vec::new();
+        let mut sample_bytes = 0usize;
+        let mut truncated = false;
+        let mut xor = 0u64;
+        let mut sum = 0u64;
+        for path in rejected
+            .iter()
+            .filter(|path| std::path::Path::new(path).starts_with(root))
+        {
+            count += 1;
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for &byte in path.as_bytes() {
+                hash ^= byte as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            xor ^= hash;
+            sum = sum.wrapping_add(hash);
+            if sample.len() < SAMPLE_ENTRIES && sample_bytes + path.len() <= SAMPLE_BYTES {
+                sample_bytes += path.len();
+                sample.push(path.clone());
+            } else {
+                truncated = true;
+            }
+        }
+        let digest = xor
+            .rotate_left(17)
+            .wrapping_add(sum)
+            ^ (count as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        RejectedSummary {
+            count,
+            sample,
+            truncated,
+            digest,
+        }
     }
 
     fn unknown(&self, p: &str) -> SizeQuality {
@@ -4057,6 +4128,42 @@ mod tests {
             "the stale index must not shadow a restore"
         );
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn rejected_summary_is_bounded_order_independent_and_change_sensitive() {
+        let root = std::path::Path::new("/Synthetic/Summary");
+        let make = |forward: bool| {
+            let idx = FolderIndex::default();
+            let mut paths: Vec<String> = (0..300)
+                .map(|i| root.join(format!("segment-{i:03}/child")).to_string_lossy().into_owned())
+                .collect();
+            if !forward {
+                paths.reverse();
+            }
+            for path in paths {
+                idx.reject(&path);
+            }
+            idx
+        };
+        let a = make(true);
+        let b = make(false);
+        let sa = a.rejected_summary_under(root);
+        let sb = b.rejected_summary_under(root);
+        assert_eq!(sa.count, 300);
+        assert_eq!(sa.digest, sb.digest, "digest must not depend on hash iteration order");
+        assert!(sa.truncated, "300 paths exceed the bounded sample");
+        assert!(sa.sample.len() <= 64);
+        assert!(sa.sample.iter().map(|p| p.len()).sum::<usize>() <= 4096);
+        assert!(a.has_rejected_under(root));
+        assert!(!a.has_rejected_under(std::path::Path::new("/Synthetic/Other")));
+
+        let before = sa.digest;
+        a.reject("/Synthetic/Summary/segment-extra/child");
+        let changed = a.rejected_summary_under(root);
+        assert_eq!(changed.count, 301);
+        assert_ne!(changed.digest, before);
+        assert!(!a.rejected_under(root).is_empty());
     }
 }
 

@@ -23,7 +23,7 @@ use sift_scan::{ScanControl, ScanEngine, ScanHandle};
 use sift_store::{ScanNode, SqliteScanJournal, StorePaths};
 
 use crate::analyze::AppServices;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 /// Interim progress cadence, matching what the front end animates against.
 const PROGRESS_INTERVAL_MS: u128 = 250;
@@ -592,7 +592,7 @@ fn start_formal(
         *slot = Some(Arc::clone(&handle.tree));
     }
     manager.running.store(true, Ordering::SeqCst);
-    let _ = app.emit("scan://started", epoch);
+    let _ = crate::events::emit(&app, "scan://started", epoch);
 
     let app_for_pump = AppHandle::clone(app);
     std::thread::Builder::new()
@@ -833,7 +833,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
         {
             return;
         }
-        let result = app.emit(
+        let result = crate::events::emit(&app,
             "scan://batch",
             BatchUpdate {
                 epoch,
@@ -1368,7 +1368,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                         .stale
                         .store(true, Ordering::Release);
                     manager.invalidate_analysis();
-                    let _ = app.emit("fs://stale", epoch);
+                    let _ = crate::events::emit(&app, "fs://stale", epoch);
                 }
                 if outcome != ScanOutcome::Completed {
                     crate::watcher::unwatch_fs(app.state());
@@ -1376,7 +1376,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 *manager.completed.lock().unwrap() =
                     Some((epoch, outcome != ScanOutcome::Completed));
                 manager.running.store(false, Ordering::SeqCst);
-                let _ = app.emit(
+                let _ = crate::events::emit(&app,
                     "scan://done",
                     serde_json::json!({
                         "epoch": epoch,
@@ -1396,7 +1396,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
             ScanEvent::RefreshFinished { path, .. } => {
                 let folders = app.state::<AppServices>().store.folders();
                 if !folders.commit_revision() {
-                    let _ = app.emit("fs://stale", epoch);
+                    let _ = crate::events::emit(&app, "fs://stale", epoch);
                 }
                 flush(
                     &mut discovered,
@@ -1407,7 +1407,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 );
                 // A post-completion grant finished patching totals; tell the
                 // front end to refresh analysis without a new full scan.
-                let _ = app.emit(
+                let _ = crate::events::emit(&app,
                     "scan://refreshed",
                     serde_json::json!({ "epoch": epoch, "path": path }),
                 );
@@ -1464,7 +1464,7 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
         manager.invalidate_analysis();
         crate::watcher::unwatch_fs(app.state());
         *manager.completed.lock().unwrap() = Some((epoch, true));
-        let _ = app.emit(
+        let _ = crate::events::emit(&app,
             "scan://done",
             serde_json::json!({
                 "epoch": epoch,

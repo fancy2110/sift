@@ -303,7 +303,7 @@ class AppStore {
   }
 
   get restricted() {
-    if (this.liveScope) return this.liveScope.rejected.length > 0 || this.permissionRequests.length > 0;
+    if (this.liveScope) return (this.liveScope.rejectedCount ?? this.liveScope.rejected.length) > 0 || this.permissionRequests.length > 0;
     return this.skippedPaths.length > 0 || this.progress.awaiting > 0 || !!this.progress.denied || this.permissionRequests.length > 0;
   }
 
@@ -344,21 +344,25 @@ class AppStore {
     this.permissionsOpen = true;
   }
   get unread() {
-    return this.liveScope?.rejected.length ?? Math.max(this.permissionRequests.length + this.skippedPaths.length,
-      this.progress.awaiting + (this.progress.denied ?? 0));
+    return this.liveScope
+      ? (this.liveScope.rejectedCount ?? this.liveScope.rejected.length)
+      : Math.max(this.permissionRequests.length + this.skippedPaths.length,
+          this.progress.awaiting + (this.progress.denied ?? 0));
   }
   // Skipping a grantable folder does not make it a system-protected folder.
   get skippedUnread() {
-    const rejected = this.liveScope?.rejected;
-    return this.skippedPaths.filter(path => !rejected || rejected.includes(path));
+    const scope = this.liveScope;
+    if (!scope || scope.rejectedTruncated) return this.skippedPaths;
+    return this.skippedPaths.filter(path => scope.rejected.includes(path));
   }
 
   get onlySkippedUnread() {
     if (!this.unread || !this.skippedPaths.length) return false;
     const skipped = new Set(this.skippedPaths);
-    return this.liveScope
-      ? this.liveScope.rejected.every(path => skipped.has(path))
-      : this.unread === skipped.size;
+    const scope = this.liveScope;
+    if (!scope) return this.unread === skipped.size;
+    if (scope.rejectedTruncated) return false;
+    return scope.rejected.every(path => skipped.has(path));
   }
   get analysisStatus() {
     if (this.analysisStale) return 'outdated';
@@ -780,13 +784,23 @@ class AppStore {
 
   private observeScope(scope: import('./ipc').ScopeStatus) {
     if (scope.epoch !== this.scanEpoch || scope.root !== this.scopePath || !scope.epoch) return;
-    if (this.scanPhase === 'completed' && this.liveScope?.rejected.some(path => !scope.rejected.includes(path))) {
-      this.analysisStale = true;
-      this.selectedIds = new Set();
+    const previous = this.liveScope;
+    if (this.scanPhase === 'completed' && previous) {
+      const changed = previous.rejectedDigest !== undefined && scope.rejectedDigest !== undefined
+        ? previous.rejectedDigest !== scope.rejectedDigest
+        : previous.rejected.some(path => !scope.rejected.includes(path));
+      if (changed) {
+        this.analysisStale = true;
+        this.selectedIds = new Set();
+      }
     }
     this.liveScope = scope;
-    const rejected = new Set(scope.rejected);
-    this.permissionRequests = this.permissionRequests.filter(req => rejected.has(req.path));
+    // A truncated sample cannot prove a pending request recovered; grant/skip
+    // and the next full scope update remove cards instead.
+    if (!scope.rejectedTruncated) {
+      const rejected = new Set(scope.rejected);
+      this.permissionRequests = this.permissionRequests.filter(req => rejected.has(req.path));
+    }
   }
 
   private adoptSnapshot(s:ScanSubscription) {
@@ -1595,9 +1609,10 @@ class AppStore {
       const known = new Set(this.permissionRequests.map((req) => req.id));
       // The scan batch can arrive after a same-epoch permission refresh.
       const denied = this.liveScope && new Set(this.liveScope.rejected);
+      const truncated = this.liveScope?.rejectedTruncated === true;
       this.permissionRequests = [
         ...this.permissionRequests,
-        ...batch.permissions.filter(req => !known.has(req.id) && (!denied || denied.has(req.path)))
+        ...batch.permissions.filter(req => !known.has(req.id) && (!denied || truncated || denied.has(req.path)))
       ];
     }
 

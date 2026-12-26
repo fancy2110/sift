@@ -26,7 +26,7 @@ use sift_analyze::{
 };
 use sift_monitor::{CleanupSource, Monitor, MonitorEvent};
 use sift_store::{AutoCleanMode, Store, StoreWarning};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::scanner::ScanManager;
 
@@ -629,7 +629,7 @@ fn cleanup_scope_verified(folders: &sift_store::FolderIndex, root: &std::path::P
     root.to_str().is_some_and(|path| {
         let view = folders.size(path);
         view.exact && view.verified
-    }) && folders.rejected_under(root).is_empty()
+    }) && !folders.has_rejected_under(root)
         && !folders.review_blocked()
 }
 
@@ -1078,7 +1078,7 @@ pub fn start_monitor_with(
         loop {
             match receiver_handle.recv_timeout(std::time::Duration::from_millis(250)) {
                 Ok(event) => {
-                    let _ = app_for_pump.emit("monitor://event", monitor_event_json(&event));
+                    let _ = crate::events::emit(&app_for_pump, "monitor://event", monitor_event_json(&event));
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,

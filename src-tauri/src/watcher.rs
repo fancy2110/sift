@@ -13,7 +13,14 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
+
+/// Periodic background verification is incremental: a fixed number of
+/// directories per slice, paced so a multi-million-directory tree cannot pin a
+/// CPU core, and a bounded queue so its frontier stays small.
+const WATCHDOG_SLICE: usize = 16;
+const WATCHDOG_PACE: Duration = Duration::from_millis(500);
+const WATCHDOG_QUEUE_CAP: usize = 65_536;
 
 #[derive(Default)]
 pub struct FsWatcherState {
@@ -39,12 +46,19 @@ pub struct FsWatcherState {
 /// Keep live observations separate from immutable scan counters. The
 /// subscription also carries the last update in case it overtakes an event.
 #[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ScopeStatus {
     epoch: u64,
     root: PathBuf,
     bytes: Option<u64>,
     exact: bool,
+    /// Bounded sample of rejected paths; see `rejectedCount`/`rejectedTruncated`.
     rejected: Vec<String>,
+    rejected_count: usize,
+    rejected_truncated: bool,
+    /// Digest of the complete rejected set, so the UI can detect any change
+    /// even when the path sample is truncated.
+    rejected_digest: String,
 }
 
 impl FsWatcherState {
@@ -58,12 +72,16 @@ impl FsWatcherState {
             return None;
         }
         let size = folders.size(root.to_str()?);
+        let summary = folders.rejected_summary_under(root);
         let status = ScopeStatus {
             epoch,
             root: root.to_owned(),
             bytes: size.size,
             exact: size.exact,
-            rejected: folders.rejected_under(root),
+            rejected: summary.sample,
+            rejected_count: summary.count,
+            rejected_truncated: summary.truncated,
+            rejected_digest: format!("{:016x}", summary.digest),
         };
         *self.scope.lock().unwrap() = Some(status.clone());
         Some(status)
@@ -146,10 +164,13 @@ fn identity(root: &Path) -> Option<std::time::SystemTime> {
     std::fs::symlink_metadata(root).ok()?.created().ok()
 }
 
+fn audit_period(layered: bool) -> Duration {
+    Duration::from_secs(if layered { 15 } else { 120 })
+}
+
+#[cfg(test)]
 fn needs_audit(elapsed: Duration, layered: bool, focus: &AtomicBool, lost: bool) -> bool {
-    focus.swap(false, Ordering::AcqRel)
-        || lost
-        || elapsed >= Duration::from_secs(if layered { 15 } else { 120 })
+    focus.swap(false, Ordering::AcqRel) || lost || elapsed >= audit_period(layered)
 }
 
 pub(crate) fn subscribe(app: AppHandle, root: PathBuf, epoch: u64) {
@@ -178,7 +199,7 @@ pub(crate) fn subscribe(app: AppHandle, root: PathBuf, epoch: u64) {
             &services.store.folders(),
             services.store.root(),
             &|name, payload| {
-                let _ = app.emit(name, payload);
+                let _ = crate::events::emit(&app, name, payload);
             },
         );
     });
@@ -213,6 +234,9 @@ fn watch_job(
         let mut secondary = None;
         let mut last_focus = None;
         let mut checked = None;
+        let mut watchdog: VecDeque<PathBuf> = VecDeque::new();
+        let mut explicit_pass = false;
+        let mut last_watchdog_work = Instant::now();
 
         let mut stale = primary.is_none();
         let mut again = false;
@@ -220,7 +244,12 @@ fn watch_job(
         while live.load(Ordering::Acquire) {
             // Debounce *new* notifications. Continue discovered descendants
             // without paying one debounce interval per level.
-            if manager.is_running() || (pending.is_empty() && audit.is_empty() && !again) {
+            if manager.is_running()
+                || (pending.is_empty()
+                    && audit.is_empty()
+                    && !again
+                    && (watchdog.is_empty() || last_watchdog_work.elapsed() < WATCHDOG_PACE))
+            {
                 std::thread::sleep(Duration::from_millis(160));
                 burst = Instant::now();
             } else if burst.elapsed() >= Duration::from_millis(16) {
@@ -245,6 +274,8 @@ fn watch_job(
                 checked = None;
                 stale = true;
                 audit.clear();
+                watchdog.clear();
+                explicit_pass = false;
                 pending.clear();
                 secondary = None;
                 last_focus = None;
@@ -345,7 +376,15 @@ fn watch_job(
             } else {
                 None
             };
-            let requested = needs_audit(elapsed, layered, &state.audit, stale) || cold.is_some();
+            // Explicit requests (file changes, overflow, scan refresh,
+            // focus verification) keep a full audit pass. The periodic timer
+            // runs an incremental watchdog instead: it never restarts a pass
+            // that is already in progress and never marks the whole tree
+            // stale/unknown while it slowly circulates.
+            let explicit_request =
+                state.audit.swap(false, Ordering::AcqRel) || stale || cold.is_some();
+            let periodic_due = elapsed >= audit_period(layered);
+            let requested = explicit_request || periodic_due;
             if let Some(dir) = outside.filter(|_| refresh_outside || requested) {
                 let _gate = manager.start_gate.lock().unwrap();
                 if !manager.is_current_epoch(epoch) || !live.load(Ordering::Acquire) {
@@ -356,18 +395,21 @@ fn watch_job(
                     queue.enqueue_list(path, crate::fetch_queue::PRIORITY_VISIBLE);
                 }
             }
-            if requested && !audit.is_empty() {
+            if explicit_request && !audit.is_empty() {
                 again = true;
             }
-            if requested || (again && audit.is_empty()) {
+            let legacy_periodic = !explicit_request && periodic_due && epoch == 0;
+            if explicit_request || legacy_periodic || (again && audit.is_empty()) {
                 if audit.is_empty() {
                     again = false;
                 }
                 folders.mark_audit_unknown(true);
+                explicit_pass = true;
                 if epoch != 0 && audit.is_empty() {
                     #[cfg(test)]
                     state.passes.fetch_add(1, Ordering::Release);
                     audit.push_back(root.clone());
+                    watchdog.clear();
                 }
                 if epoch != 0 || focus.is_none() {
                     pending.insert(root.clone());
@@ -379,6 +421,17 @@ fn watch_job(
                 stale = false;
                 state.stale.store(true, Ordering::Release);
                 emit("fs://stale", epoch.into());
+            } else if !explicit_request
+                && periodic_due
+                && epoch != 0
+                && audit.is_empty()
+                && pending.is_empty()
+                && !again
+            {
+                last = Instant::now();
+                if watchdog.is_empty() {
+                    watchdog.push_back(root.clone());
+                }
             }
             if let Some((path, _)) = &cold {
                 pending.insert(path.clone());
@@ -410,6 +463,37 @@ fn watch_job(
                     );
                 } else {
                     break;
+                }
+            }
+            let mut watchdog_only = false;
+            if work.is_empty()
+                && audit.is_empty()
+                && !watchdog.is_empty()
+                && last_watchdog_work.elapsed() >= WATCHDOG_PACE
+            {
+                let mut popped = 0usize;
+                while popped < WATCHDOG_SLICE {
+                    let Some(p) = watchdog.pop_front() else {
+                        break;
+                    };
+                    work.push(p.clone());
+                    if watchdog.len() < WATCHDOG_QUEUE_CAP {
+                        watchdog.extend(
+                            folders
+                                .children(&p.to_string_lossy())
+                                .into_iter()
+                                .map(|n| PathBuf::from(n.path))
+                                .filter(|d| {
+                                    d.parent() == Some(p.as_path())
+                                        && !internal.is_some_and(|base| d.starts_with(base))
+                                }),
+                        );
+                    }
+                    popped += 1;
+                }
+                if popped > 0 {
+                    watchdog_only = true;
+                    last_watchdog_work = Instant::now();
                 }
             }
             if work.is_empty() {
@@ -713,10 +797,13 @@ fn watch_job(
                     }
                 }
             }
-            if pending.is_empty() && audit.is_empty() && !again && watched.is_some() {
-                folders.mark_audit_unknown(!complete);
+            if explicit_pass && pending.is_empty() && audit.is_empty() && !again {
+                if watched.is_some() {
+                    folders.mark_audit_unknown(!complete);
+                }
+                explicit_pass = false;
             }
-            if !changed.is_empty() || audit.is_empty() {
+            if !changed.is_empty() || (audit.is_empty() && !watchdog_only) {
                 if let Some((_, id)) = &cold {
                     checked = Some(*id);
                 }
@@ -1749,4 +1836,143 @@ mod tests {
         });
         fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_period_makes_progress_without_restarting_or_pinning_audit() {
+        let tmp = std::env::temp_dir().join(format!("sift-watchdog-{}", std::process::id()));
+        let root = tmp.join("tree");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let mut leaf = root.clone();
+        for i in 0..12 {
+            let parent = root.join(format!("d{i:02}"));
+            fs::create_dir(&parent).unwrap();
+            for j in 0..8 {
+                let child = parent.join(format!("c{j:02}"));
+                fs::create_dir(&child).unwrap();
+                if i == 0 && j == 0 {
+                    leaf = child;
+                }
+            }
+        }
+        let idx = FolderIndex::default();
+        idx.enable_spilled(sift_store::folder_db::FolderDb::open(tmp.join("idx.sqlite")).unwrap());
+        scan_fixture(&idx, &root);
+        let manager = ScanManager::default();
+        manager.simulate_scan(7, false);
+        let state = FsWatcherState::default();
+        let active = Arc::new(AtomicBool::new(true));
+        *state.root.lock().unwrap() = Some(root.clone());
+        *state.focus.lock().unwrap() = Some(root.clone());
+        // The test hook makes the periodic timer due almost immediately, so
+        // the old implementation would set `again` during the pass and restart
+        // it back-to-back forever.
+        state.audit_after_ms.store(1, Ordering::Release);
+        let run = watch_job(root.clone(), 7, active.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stale_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stale_count2 = stale_count.clone();
+        std::thread::scope(|scope| {
+            let _stop = Stop(active.clone());
+            scope.spawn(|| {
+                run(
+                    &manager,
+                    &state,
+                    &FetchQueue::default(),
+                    &idx,
+                    None,
+                    &|name, p| {
+                        if name == "fs://stale" {
+                            stale_count2.fetch_add(1, Ordering::Release);
+                        }
+                        if name == "fs://revision" && p["stale"] == false {
+                            let _ = tx.send(());
+                        }
+                    },
+                )
+            });
+            state.request_audit();
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("explicit audit pass should finish");
+            let passes = state.passes.load(Ordering::Acquire);
+            let stale_before = stale_count.load(Ordering::Acquire);
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(
+                state.passes.load(Ordering::Acquire),
+                passes,
+                "a periodic tick must not restart a full audit pass"
+            );
+            assert_eq!(
+                stale_count.load(Ordering::Acquire),
+                stale_before,
+                "the periodic watchdog must not keep emitting fs://stale"
+            );
+
+            // The incremental watchdog still catches a missed deep change
+            // without an explicit audit request.
+            let file = leaf.join("new.bin");
+            fs::write(&file, [7u8; 4096]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if idx.size(leaf.to_str().unwrap()).size == Some(4096)
+                    && idx
+                        .list(leaf.to_str().unwrap())
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name == "new.bin")
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("watchdog did not verify the changed leaf in time");
+        });
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scope_payload_stays_bounded_with_many_rejected_paths() {
+        let root = PathBuf::from("/Synthetic/Memory332");
+        let idx = FolderIndex::default();
+        let mut paths = Vec::new();
+        for i in 0..5000 {
+            let path = root.join(format!("transient/nested/directory-{i:05}")).to_string_lossy().into_owned();
+            idx.reject(&path);
+            paths.push(path);
+        }
+        let state = FsWatcherState::default();
+        let scope = state.observe_scope(&idx, &root, 7).unwrap();
+        let payload = serde_json::json!({
+            "epoch": 7,
+            "scope": scope,
+            "listingChanged": [],
+            "sizes": [],
+            "rejected": [],
+            "stale": false,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap().len();
+        assert!(
+            bytes < 16_384,
+            "scope payload must stay below WebKit's shared-memory threshold, got {bytes}"
+        );
+        let scope = payload["scope"].clone();
+        assert_eq!(scope["rejectedCount"], 5000);
+        assert_eq!(scope["rejectedTruncated"], true);
+        assert!(scope["rejected"].as_array().unwrap().len() <= 64);
+        let digest = scope["rejectedDigest"].as_str().unwrap().to_string();
+
+        idx.reject(&root.join("transient/another").to_string_lossy());
+        let scope2 = state.observe_scope(&idx, &root, 7).unwrap();
+        let payload2 = serde_json::json!({ "scope": scope2 });
+        assert_ne!(
+            payload2["scope"]["rejectedDigest"].as_str().unwrap(),
+            digest,
+            "adding a rejected path must change the digest"
+        );
+        assert!(idx.has_rejected_under(&root));
+        assert_eq!(idx.rejected_summary_under(&root).count, 5001);
+        assert_eq!(idx.rejected_under(&root).len(), 5001);
+    }
+
+
 }
