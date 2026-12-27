@@ -1,3 +1,53 @@
+# Sift #347 · 监听线程持续高 CPU 根因与修复
+
+基线 `main 00f1928`（#332/#333 整合后），工作树 `fancy2110/watcher-cpu-investigate`。只读核对了用户运行中的 debug 二进制与 `/tmp/sift-cpu-sample.txt`，未 kill/重启/附加 PID 89362 或 tauri dev，未写真实 `Application Support/Sift`，未改依赖、版本或锁文件；改动仅限 `src-tauri/src/watcher.rs`、`src-tauri/src/scanner.rs`、`crates/sift-store/src/folders.rs`、`crates/sift-store/src/scan_write.rs`，未推送、创建 PR、合并或发布。
+
+## 根因结论
+
+1. **持续事件源是真实系统活动，不是 Sift 自己的 DB 回环。** 真实 `environment.json` 的扫描根为 `/`，`scan` 完成时不会撤销监听，因此 watcher 对 `/` 建立递归 FSEvents。独立 C 探针确认根 `/` 3 秒内持续收到其他构建（Rust target/release/build）、浏览器/Orca 缓存和日志事件；Sift 数据目录事件在 drain 时被过滤，未发现 observe→写 DB→再触发自身的闭环。前端 `applyRevision`/`loadChildren`/`scan_children`/`list_dir_files` 也均为只读路径，未发现 UI 反馈环。
+2. **旧 pending 上限逻辑把持续事件变成审计抖动。** 旧代码在 pending 达到 4096 时直接 `stale = true; break`，下一次循环再次清空/重入全量审计并 emit `fs://stale`；系统事件持续时每个循环都重入，形成“事件风暴→丢弃→全量审计重启”的放大链。
+3. **采样热点的直接原因：** `watch_jobs` 线程中 211/417 样本在 `LinkOwners::lost_owner`（每次非空 pending 都 `retain` 扫描全部硬链接并对 owner 做 stat），127/417 在 pending 全量排序（比较器反复 `components().count()`），67/417 在 `observe_scope`→`rejected_summary_under`（每次变化都遍历并哈希/JSON 转义 rejected 集合，其中 58 个样本在 `serde_json::to_string`）。
+4. **不是 #332 的 DFS/summary 回归。** pending 上限抖动、`lost_owner` 全表扫描和 pending 排序均早于 #332（`f0180de`）；#332/`64eded2` 的 JSON 截断使 `rejected_summary_under` 内的序列化开销更明显，但不是事件风暴或 99% CPU 的根因。release profile 同样受影响：release 下旧/新微基准仍显示 `lost_owner` 约 3.98→2.15 ms、排序 0.59→0.27 ms、rejected 摘要 0.60→0.001 ms，抖动逻辑与 profile 无关。
+
+## 修复
+
+- `watcher.rs`：保留 `PENDING_CAP=4096`，但事件 drain 达到上限时不再 `break`/每轮置 `stale`，而是继续排空传输并设置 `deferred_audit`；仅在非 explicit pass 时把 deferred audit 转成一次 `stale`，避免每轮重启全量审计。pending 选择改为 64 个最浅路径的有界最大堆，Unix 用斜杠计数近似深度；缺失子目录入队前过滤内部目录并校验 `safe_dir`。
+- `scanner.rs`：`LinkOwners` 增加按父目录的 `by_parent` 索引，`lost_owner` 只检查 pending 父目录下的 owner（并保持 owner 替换/移动时索引一致），批量扫描写入改为一次加锁的 `record_many`。
+- `folders.rs`：`rejected` 集合增加 generation 与按 `(generation, root)` 缓存摘要，只有集合实际变化（reject/stage/apply/clear/reconcile）才失效；重复拒绝、其他 root 与未变化路径不再重算哈希/JSON 样本。
+- 独立验收（`VERIFY-347.md`）后的修正：`scan_write.rs::finish` 在同一把 `rejected` 锁的临界区内替换集合并递增 `rejected_generation`，修复 `rejected_summary_under` 在 scan 完成后返回旧 count/digest；`folders.rs` 的 `reject`、`stage_scan_page`、`apply_locked`、`enable_spilled` 四处改为持有局部 `denied` guard 直至 `fetch_add` 完成，消除 guard 提前释放的竞态；watcher 事件入队/延迟审计/最浅路径选择提取为辅助函数，并补齐对应回归测试。
+
+## 合成复现与量化
+
+在工作树隔离临时目录和 `/tmp/sift-watcher-target` 构建，不接触真实数据或运行中进程：
+
+| 场景 | 结果 |
+| --- | --- |
+| debug 微基准（20k 文件/200 目录、4096 pending、10k rejected） | `lost_owner` 19.905→3.979 ms（5.0x）；pending 选择 2.032→0.972 ms（2.1x）；rejected 摘要 2.607→0.002 ms（1411.5x） |
+| release 微基准（同上，release profile） | `lost_owner` 3.982→2.147 ms（1.9x）；pending 选择 0.589→0.267 ms（2.2x）；rejected 摘要 0.597→0.001 ms（510.7x） |
+| 4200 目录、3 秒持续写入风暴（debug） | 修复前：`fs://stale` 64 次、`fs://revision` 65 次；修复后：`fs://stale` 1 次、`fs://revision` 15 次，均约 3.1 s、process CPU 6.4 s（含测试写入线程） |
+
+基线对照从 `git archive HEAD` 复制到 `/tmp/sift-baseline-347` 后单独构建，未改动原仓库或运行中二进制。临时基准测试与日志均未纳入提交。
+
+## 回归测试与验证
+
+新增 `lost_owner_is_scoped_and_tracks_owner_replacement`、`rejected_summary_cache_invalidates_on_set_changes`、`rejected_summary_invalidates_after_scan_writer_finish`，以及 watcher 的 `pending_cap_defers_one_audit_instead_of_repeating_stale`、`shallowest_pending_selection_is_bounded_and_keeps_deeper_work`、`pending_depth_handles_non_utf8_paths`、`safe_dir_rejects_traversal_and_symlinked_children`；现有 owner/scope/watchdog 测试保留并通过。watcher 测试覆盖 `PENDING_CAP` 后延迟审计仅转一次 `stale`、explicit pass 不清 deferred、内部/外部路径分类，以及 64 项有界最浅路径选择的批间不重不漏。
+
+| 命令 | 结果 |
+| --- | --- |
+| `CARGO_TARGET_DIR=/tmp/sift-watcher-target cargo test --workspace --locked` | 通过：534 passed、0 failed、12 ignored（sift 107、sift-analyze 110、sift-apps 20、sift-core 60、sift-monitor 35+4、sift-platform 25、sift-scan 33、sift-store 137+3） |
+| `CARGO_TARGET_DIR=/tmp/sift-watcher-target cargo check --workspace --locked` | 通过 |
+| `pnpm check` | 通过：svelte-check 3930 文件 0 errors、0 warnings；八语 640 键通过 |
+| `git diff --check` | 通过 |
+
+## 边界与后续
+
+- 根因中“对 `/` 递归监听”的配置本身仍存在，系统级事件仍会唤醒 watcher；本次修复消除了 4096 上限触发的审计抖动和三个主要热点，但持续高事件量下仍有事件 drain 成本。
+- `lost_owner` 仍对 pending 父目录下候选 owner 做 `symlink_metadata`；若单目录含极大量硬链接，release 下仍有 stat 成本，后续可考虑限制候选或按事件类型跳过。pending 选择仍每轮遍历 pending 集合，后续可缓存深度或用索引队列。
+- 未在真实 Tauri 原生窗口、真实用户卷或长时间整盘运行中复验；未对运行中的 PID 89362 做任何操作。建议合入后由用户自行重启应用观察 CPU，并以 release 构建复核。原始临时日志在 `/tmp/sift-watcher-*`，未提交。
+- 独立验收的非阻断备注仍保留：revision 事件的 `stale` 字段不含 `deferred_audit`（延迟审计在下一次 debounce 生效）；dirty/updates/rejected/unverified 路径的 `pending.extend` 仍不设上限；`safe_dir` 会额外 stat 祖先。本次未改变这些行为。
+
+---
+
 # Sift #332 × #333 · 内存修复与智能/变更安全整合
 
 基线 `main 8c37f030`（PR #202 合并后，已包含 smart-empty-ui `28defac` 与 live-change-safety `79e41f4`），整合分支 `fancy2110/memory-fix-integrate`。已推送并创建 [PR #203](https://github.com/fancy2110/sift/pull/203)（目标 `main`），未合并、打标签或发布；未改依赖、版本、锁文件或构建配置。

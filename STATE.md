@@ -1,3 +1,13 @@
+# #347 监听线程持续高 CPU 根因与修复
+
+- 基线 `main 00f1928`，分支 `fancy2110/watcher-cpu-investigate`。改动仅 `watcher.rs`、`scanner.rs`、`folders.rs`、`scan_write.rs`；未推送、开 PR、合并或发布，未改依赖/版本/锁文件，未触碰运行中 PID 89362 或真实 `Application Support/Sift`。
+- 根因：真实扫描根为 `/` 的递归 FSEvents 持续收到系统/构建/缓存事件；旧 4096 pending 上限每轮置 stale 并重启全量审计，叠加 `lost_owner` 全表 stat、pending 全量排序和未缓存 `rejected_summary_under` 的 JSON/哈希开销。#332 不是根因（旧逻辑早于 #332），但 JSON 截断放大了摘要热点；无 Sift 自身 DB 回环或 UI 反馈环。
+- 修复：达到上限时继续排空并延迟一次审计而非每轮 stale；`LinkOwners` 按父目录索引并批量写入；pending 选择用 64 项有界堆和 Unix 斜杠深度；rejected 摘要按 generation/root 缓存并在集合变化时失效。验收修正：`ScanWrite::finish` 在持有 rejected 锁时替换集合并递增 generation；四处 rejected 变更的 guard 保持到 `fetch_add`；补齐 owner 索引、摘要缓存/scan finish、watcher 延迟审计与最浅路径选择等回归测试。
+- 验证：debug 微基准 lost_owner 19.9→4.0 ms、排序 2.0→1.0 ms、摘要 2.6→0.002 ms；release 微基准 3.98→2.15 ms、0.59→0.27 ms、0.60→0.001 ms；4200 目录风暴 `fs://stale` 64→1、revision 65→15；`cargo test --workspace --locked` 534 通过/0 失败/12 ignored，`cargo check --workspace --locked`、`pnpm check`、`git diff --check` 通过。
+- 限制：系统级事件仍会唤醒对 `/` 的递归监听，未做真实 Tauri/长时间整盘验收；后续可优化候选 stat 与 pending 遍历。详见 [REPORT.md](REPORT.md)。
+
+---
+
 # #332 内存修复 × #333 整合状态
 
 - 分支 `fancy2110/memory-fix-integrate`，基线 `main 8c37f030`（PR #202 合并后）。提交：`315411a`（#332 `3998ffd`）、`64eded2`（#332 `59e0ac3`）、`601d0fa`（合并适配与共存测试）、`2df8481`（整合记录）。已推送并创建 [PR #203](https://github.com/fancy2110/sift/pull/203)，代码 head `2df8481` 的 `release-readiness`/`build` CI 均通过；未合并/发布，未改依赖/版本/锁文件。

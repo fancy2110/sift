@@ -380,7 +380,11 @@ impl ScanWrite<'_> {
         idx.live.store(rev, Ordering::Release);
         idx.revision.store(rev, Ordering::Release);
         idx.size_revision.store(rev, Ordering::Release);
-        *idx.rejected.lock().unwrap() = idx.db().unwrap().rejected();
+        {
+            let mut denied = idx.rejected.lock().unwrap();
+            *denied = idx.db().unwrap().rejected();
+            idx.rejected_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(self.metrics)
     }
 }

@@ -6,7 +6,7 @@ use crate::{analyze::AppServices, fetch_queue::FetchQueue, scanner::ScanManager}
 use sift_platform::watch::{FsEvent, FsWatcherHandle};
 use sift_store::FolderIndex;
 use sift_store::{FolderEntry, ListingState};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -21,6 +21,14 @@ use tauri::{AppHandle, Manager, State};
 const WATCHDOG_SLICE: usize = 16;
 const WATCHDOG_PACE: Duration = Duration::from_millis(500);
 const WATCHDOG_QUEUE_CAP: usize = 65_536;
+/// Bound on parent directories queued from live events. When a burst reaches
+/// this cap we keep draining the transport (so it does not overflow) and defer
+/// one full audit until the explicit pass finishes; previously the cap set
+/// `stale` on every loop, restarting audits and emitting `fs://stale` forever.
+const PENDING_CAP: usize = 4096;
+/// At most this many pending parent directories enter one live work batch;
+/// the rest stay queued for the next loop iteration.
+const PENDING_WORK_LIMIT: usize = 64;
 
 /// Strictly bounded, resumable depth-first traversal for the periodic
 /// watchdog. Unlike a plain BFS frontier, it never drops children when the
@@ -367,6 +375,7 @@ fn watch_job(
 
         let mut stale = primary.is_none();
         let mut again = false;
+        let mut deferred_audit = false;
         let mut burst = Instant::now();
         while live.load(Ordering::Acquire) {
             // Debounce *new* notifications. Continue discovered descendants
@@ -435,37 +444,24 @@ fn watch_job(
                 last_focus = target;
             }
             for (handle, rx) in primary.iter().chain(secondary.iter()) {
-                stale |= handle.take_overflow();
+                if handle.take_overflow() {
+                    deferred_audit = true;
+                }
                 for event in rx.try_iter().take(4096) {
                     #[cfg(test)]
                     if state.mute.load(Ordering::Acquire) {
                         continue;
                     }
-                    if pending.len() >= 4096 {
-                        stale = true;
-                        break;
-                    }
-                    match event {
-                        FsEvent::Created(p) | FsEvent::Deleted(p) | FsEvent::Changed(p)
-                            if p.starts_with(&root) =>
-                        {
-                            if internal.is_some_and(|base| p.starts_with(base)) {
-                                continue;
-                            }
-                            if let Some(parent) = p.parent().filter(|p| p.starts_with(&root)) {
-                                pending.insert(parent.to_owned());
-                            }
-                            if p == root || p.is_dir() {
-                                pending.insert(p);
-                            }
-                        }
-                        FsEvent::Created(p) | FsEvent::Deleted(p) | FsEvent::Changed(p)
-                            if outside.is_some_and(|d| p.starts_with(d)) =>
-                        {
-                            refresh_outside = true
-                        }
-                        _ => stale = true,
-                    }
+                    ingest_fs_event(
+                        &mut pending,
+                        &mut deferred_audit,
+                        &mut stale,
+                        event,
+                        &root,
+                        internal,
+                        outside.map(PathBuf::as_path),
+                        &mut refresh_outside,
+                    );
                 }
             }
             pending.extend(
@@ -485,6 +481,10 @@ fn watch_job(
             if !pending.is_empty() && links.lost_owner(&pending) {
                 stale = true;
             }
+            // A capped event burst must not re-arm a full audit on every loop:
+            // one explicit pass already marks the tree unknown, and any drops
+            // that happened meanwhile are covered by a fresh pass once it ends.
+            apply_deferred_audit(&mut deferred_audit, &mut stale, explicit_pass);
             let elapsed = last.elapsed();
             #[cfg(test)]
             let elapsed = match state.audit_after_ms.load(Ordering::Acquire) {
@@ -565,10 +565,8 @@ fn watch_job(
             if let Some(p) = focus.as_ref().and_then(|p| pending.take(p)) {
                 work.push(p);
             }
-            let mut ordered = pending.iter().collect::<Vec<_>>();
-            ordered.sort_unstable_by_key(|p| p.components().count());
-            if cold.is_none() {
-                work.extend(ordered.into_iter().take(64).cloned());
+            if cold.is_none() && !pending.is_empty() {
+                work.extend(take_shallowest_pending(&mut pending, PENDING_WORK_LIMIT));
             }
             for p in &work {
                 pending.remove(p);
@@ -741,7 +739,13 @@ fn watch_job(
                                 if size.state == ListingState::Missing
                                     && size.quality != sift_core::SizeQuality::Rejected
                                 {
-                                    pending.insert(PathBuf::from(size.path));
+                                    let child = PathBuf::from(size.path);
+                                    if internal.is_some_and(|base| child.starts_with(base))
+                                        || !safe_dir(&root, &child)
+                                    {
+                                        continue;
+                                    }
+                                    pending.insert(child);
                                 }
                             }
                         }
@@ -964,6 +968,108 @@ fn watch_job(
                 emit("fs://revision", payload);
             }
         }
+    }
+}
+
+/// Feed one transport event into the pending-directory set. Once the cap is
+/// reached, events are dropped from the queue but flagged for one deferred
+/// full audit; the transport is still drained so it cannot overflow.
+fn ingest_fs_event(
+    pending: &mut HashSet<PathBuf>,
+    deferred_audit: &mut bool,
+    stale: &mut bool,
+    event: FsEvent,
+    root: &Path,
+    internal: Option<&Path>,
+    outside: Option<&Path>,
+    refresh_outside: &mut bool,
+) {
+    match event {
+        FsEvent::Created(p) | FsEvent::Deleted(p) | FsEvent::Changed(p)
+            if p.starts_with(root) =>
+        {
+            if internal.is_some_and(|base| p.starts_with(base)) {
+                return;
+            }
+            if pending.len() >= PENDING_CAP {
+                *deferred_audit = true;
+                return;
+            }
+            if let Some(parent) = p.parent().filter(|p| p.starts_with(root)) {
+                if pending.len() < PENDING_CAP {
+                    pending.insert(parent.to_owned());
+                } else {
+                    *deferred_audit = true;
+                }
+            }
+            if p == root || p.is_dir() {
+                if pending.len() < PENDING_CAP {
+                    pending.insert(p);
+                } else {
+                    *deferred_audit = true;
+                }
+            }
+        }
+        FsEvent::Created(p) | FsEvent::Deleted(p) | FsEvent::Changed(p)
+            if outside.is_some_and(|d| p.starts_with(d)) =>
+        {
+            *refresh_outside = true;
+        }
+        _ => *stale = true,
+    }
+}
+
+/// Turn a deferred audit into one stale request only after the current
+/// explicit pass ends. Returns whether a new stale request was raised.
+fn apply_deferred_audit(deferred_audit: &mut bool, stale: &mut bool, explicit_pass: bool) -> bool {
+    if *deferred_audit && !explicit_pass {
+        *deferred_audit = false;
+        *stale = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// Take up to `limit` shallowest pending directories out of the set using a
+/// bounded heap. Full sorting recomputed `components()` in every comparison
+/// and was a top debug-build hotspot; unselected paths stay queued.
+fn take_shallowest_pending(pending: &mut HashSet<PathBuf>, limit: usize) -> Vec<PathBuf> {
+    if limit == 0 || pending.is_empty() {
+        return Vec::new();
+    }
+    let mut shallow: BinaryHeap<(usize, PathBuf)> = BinaryHeap::with_capacity(limit + 1);
+    for p in pending.iter() {
+        let depth = pending_depth(p);
+        if shallow.len() < limit {
+            shallow.push((depth, p.clone()));
+        } else if shallow.peek().is_some_and(|(top, _)| depth < *top) {
+            shallow.pop();
+            shallow.push((depth, p.clone()));
+        }
+    }
+    let mut selected = Vec::with_capacity(shallow.len());
+    for (_, p) in shallow {
+        pending.remove(&p);
+        selected.push(p);
+    }
+    selected
+}
+
+/// Approximate depth for pending selection. Component counting in a tight
+/// loop over a capped pending set was measurable even in release builds; on
+/// Unix an absolute normalized path's slash count is monotonic with depth.
+/// Selection is only a breadth-first priority, so weird spellings that skew
+/// the estimate cannot drop work.
+fn pending_depth(p: &Path) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        p.as_os_str().as_bytes().iter().filter(|&&b| b == b'/').count()
+    }
+    #[cfg(not(unix))]
+    {
+        p.components().count()
     }
 }
 
@@ -1432,6 +1538,58 @@ mod tests {
                 .is_none());
         }
         fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lost_owner_is_scoped_and_tracks_owner_replacement() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("sift-owner-index-{}", std::process::id()));
+        let a = root.join("a");
+        let b = root.join("b");
+        let other = root.join("other");
+        for d in [&a, &b, &other] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let live_a = a.join("live");
+        let live_b = b.join("live");
+        fs::write(&live_a, [0; 16]).unwrap();
+        fs::hard_link(&live_a, &live_b).unwrap();
+        let meta = fs::symlink_metadata(&live_a).unwrap();
+        let id = sift_core::FileId::new(meta.dev(), meta.ino());
+
+        let ledger = LinkOwners::default();
+        // A vanished owner is only re-checked when its own parent is pending.
+        ledger.record_many([(id, a.join("vanished"))]);
+        assert!(!ledger.lost_owner(&HashSet::from([other.clone()])));
+        assert!(!ledger.lost_owner(&HashSet::from([b.clone()])));
+        assert!(ledger.lost_owner(&HashSet::from([a.clone()])));
+        assert!(!ledger.lost_owner(&HashSet::from([a.clone()])));
+
+        // Bulk scan updates replace an owner and move its parent index.
+        ledger.record_many([(id, a.join("vanished"))]);
+        ledger.record_many([(id, b.join("vanished"))]);
+        assert!(!ledger.lost_owner(&HashSet::from([a.clone()])));
+        assert!(ledger.lost_owner(&HashSet::from([b.clone()])));
+
+        // `counts` only reassigns an invalid owner, and moves the index then.
+        ledger.record_many([(id, a.join("vanished"))]);
+        assert!(ledger.counts(id, &live_a));
+        assert!(
+            !ledger.counts(id, &live_b),
+            "a valid owner must not be reassigned to another link"
+        );
+        fs::remove_file(&live_a).unwrap();
+        assert!(ledger.counts(id, &live_b));
+        assert!(
+            !ledger.lost_owner(&HashSet::from([a.clone()])),
+            "old parent must no longer reference the moved owner"
+        );
+        assert!(!ledger.lost_owner(&HashSet::from([b.clone()])));
+        fs::remove_file(&live_b).unwrap();
+        assert!(!ledger.lost_owner(&HashSet::from([a.clone()])));
+        assert!(ledger.lost_owner(&HashSet::from([b.clone()])));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2261,5 +2419,221 @@ mod tests {
         assert!(scope["rejected"].as_array().unwrap().len() <= 64);
     }
 
+    #[test]
+    fn pending_cap_defers_one_audit_instead_of_repeating_stale() {
+        let base = std::env::temp_dir().join(format!(
+            "sift-watcher-cap-missing-{}",
+            std::process::id()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let mut pending = HashSet::new();
+        let mut deferred = false;
+        let mut stale = false;
+        let mut refresh_outside = false;
+        let internal = root.join("internal");
+        for i in 0..PENDING_CAP {
+            ingest_fs_event(
+                &mut pending,
+                &mut deferred,
+                &mut stale,
+                FsEvent::Created(root.join(format!("d{i:05}")).join("file")),
+                &root,
+                Some(&internal),
+                Some(&outside),
+                &mut refresh_outside,
+            );
+        }
+        assert_eq!(pending.len(), PENDING_CAP);
+        assert!(!deferred, "filling up to the cap must not defer yet");
+        assert!(!stale);
+        assert!(!refresh_outside);
 
+        // A capped burst is dropped from the queue but still schedules one
+        // deferred audit; it must not set `stale` while an explicit pass runs.
+        ingest_fs_event(
+            &mut pending,
+            &mut deferred,
+            &mut stale,
+            FsEvent::Created(root.join("overflow").join("file")),
+            &root,
+            Some(&internal),
+            Some(&outside),
+            &mut refresh_outside,
+        );
+        assert_eq!(pending.len(), PENDING_CAP);
+        assert!(deferred);
+        assert!(!stale);
+
+        assert!(!apply_deferred_audit(&mut deferred, &mut stale, true));
+        assert!(deferred, "explicit pass must keep the audit deferred");
+        assert!(!stale, "cap hits must not restart an explicit pass");
+
+        assert!(apply_deferred_audit(&mut deferred, &mut stale, false));
+        assert!(!deferred);
+        assert!(stale);
+        // The loop consumes stale when it emits the explicit request; the
+        // deferred flag is cleared, so later loops do not repeat fs://stale.
+        stale = false;
+        assert!(!apply_deferred_audit(&mut deferred, &mut stale, false));
+        assert!(!stale);
+
+        // Internal paths are ignored even when the queue has room, outside
+        // paths only refresh their shallow focus, and Rescan marks stale.
+        let mut small = HashSet::new();
+        let mut deferred = false;
+        let mut stale = false;
+        let mut refresh_outside = false;
+        ingest_fs_event(
+            &mut small,
+            &mut deferred,
+            &mut stale,
+            FsEvent::Created(internal.join("cache.bin")),
+            &root,
+            Some(&internal),
+            Some(&outside),
+            &mut refresh_outside,
+        );
+        assert!(small.is_empty());
+        assert!(!deferred && !stale && !refresh_outside);
+        ingest_fs_event(
+            &mut small,
+            &mut deferred,
+            &mut stale,
+            FsEvent::Changed(outside.join("child")),
+            &root,
+            Some(&internal),
+            Some(&outside),
+            &mut refresh_outside,
+        );
+        assert!(small.is_empty());
+        assert!(refresh_outside);
+        assert!(!deferred && !stale);
+        ingest_fs_event(
+            &mut small,
+            &mut deferred,
+            &mut stale,
+            FsEvent::Rescan,
+            &root,
+            Some(&internal),
+            Some(&outside),
+            &mut refresh_outside,
+        );
+        assert!(stale);
+    }
+
+    #[test]
+    fn shallowest_pending_selection_is_bounded_and_keeps_deeper_work() {
+        let root = PathBuf::from("/Synthetic/Shallow");
+        let mut pending = HashSet::new();
+        for i in 0..10 {
+            pending.insert(root.join(format!("s{i}")));
+        }
+        for i in 0..5 {
+            for j in 0..20 {
+                pending.insert(root.join(format!("s{i}")).join(format!("m{j}")));
+            }
+        }
+        for i in 0..5 {
+            for j in 0..20 {
+                pending.insert(
+                    root.join(format!("s{i}"))
+                        .join(format!("m{j}"))
+                        .join("deep"),
+                );
+            }
+        }
+        let original = pending.clone();
+        assert_eq!(pending.len(), 210);
+        let shallow_depth = pending_depth(&root.join("s0"));
+        let medium_depth = pending_depth(&root.join("s0").join("m0"));
+        let deep_depth = pending_depth(&root.join("s0").join("m0").join("deep"));
+        assert_eq!((shallow_depth, medium_depth, deep_depth), (3, 4, 5));
+
+        let first = take_shallowest_pending(&mut pending, 64);
+        assert_eq!(first.len(), 64);
+        assert_eq!(
+            first
+                .iter()
+                .filter(|p| pending_depth(p) == shallow_depth)
+                .count(),
+            10,
+            "all shallow paths must be selected first"
+        );
+        assert_eq!(
+            first
+                .iter()
+                .filter(|p| pending_depth(p) == medium_depth)
+                .count(),
+            54,
+            "remaining slots go to the next depth"
+        );
+        assert!(
+            first.iter().all(|p| pending_depth(p) <= medium_depth),
+            "deep paths must not displace shallower work"
+        );
+        assert_eq!(pending.len(), 210 - 64);
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|p| pending_depth(p) == deep_depth)
+                .count(),
+            100,
+            "deeper paths stay queued instead of being dropped"
+        );
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|p| pending_depth(p) == medium_depth)
+                .count(),
+            46
+        );
+
+        // Repeated bounded batches drain the queue without losing or
+        // duplicating any pending directory.
+        let mut seen: HashSet<PathBuf> = first.into_iter().collect();
+        while !pending.is_empty() {
+            let batch = take_shallowest_pending(&mut pending, 64);
+            assert!(!batch.is_empty() && batch.len() <= 64);
+            for p in batch {
+                assert!(seen.insert(p), "a pending path must not be returned twice");
+            }
+        }
+        assert_eq!(seen, original);
+
+        let mut small = HashSet::from([root.join("s0"), root.join("s1")]);
+        assert_eq!(take_shallowest_pending(&mut small, 0).len(), 0);
+        assert_eq!(small.len(), 2);
+        let mut small = HashSet::from([root.join("s0"), root.join("s1")]);
+        assert_eq!(take_shallowest_pending(&mut small, 64).len(), 2);
+        assert!(small.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_depth_handles_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(pending_depth(Path::new("/")), 1);
+        assert_eq!(pending_depth(Path::new("/a/b/c")), 3);
+        let raw = PathBuf::from(OsString::from_vec(b"/tmp/\xff/child".to_vec()));
+        assert_eq!(pending_depth(&raw), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_dir_rejects_traversal_and_symlinked_children() {
+        let base = std::env::temp_dir().join(format!("sift-safe-dir-{}", std::process::id()));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("child")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        assert!(safe_dir(&root, &root));
+        assert!(safe_dir(&root, &root.join("child")));
+        assert!(!safe_dir(&root, &root.join("link")));
+        assert!(!safe_dir(&root, &root.join("../outside")));
+        assert!(!safe_dir(&root, &outside));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -289,6 +289,11 @@ pub struct FolderIndex {
     audit_unknown: AtomicBool,
     ack_errors: AtomicU64,
     rejected: Mutex<HashSet<String>>,
+    /// Bumped whenever the rejected set actually changes. `observe_scope`
+    /// asks for a summary on every changed revision; hashing and JSON-escaping
+    /// thousands of paths each time was a watcher hotspot.
+    rejected_generation: AtomicU64,
+    rejected_cache: Mutex<Option<RejectedCache>>,
     has_live: AtomicBool,
     live: AtomicU64,
     visibility: std::sync::RwLock<()>,
@@ -322,6 +327,13 @@ pub struct RejectedSummary {
     pub digest: u64,
 }
 
+#[derive(Debug)]
+struct RejectedCache {
+    generation: u64,
+    root: PathBuf,
+    summary: RejectedSummary,
+}
+
 impl Default for FolderIndex {
     fn default() -> Self {
         Self {
@@ -331,6 +343,8 @@ impl Default for FolderIndex {
             ack_errors: AtomicU64::new(0),
             listings: Mutex::new(HashMap::new()),
             rejected: Default::default(),
+            rejected_generation: AtomicU64::new(0),
+            rejected_cache: Default::default(),
             has_live: AtomicBool::new(false),
             live: AtomicU64::new(0),
             visibility: Default::default(),
@@ -418,7 +432,10 @@ impl FolderIndex {
     }
     pub fn reject(&self, path: &str) {
         self.invalidate(path);
-        self.rejected.lock().unwrap().insert(path.to_owned());
+        let mut denied = self.rejected.lock().unwrap();
+        if denied.insert(path.to_owned()) {
+            self.rejected_generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
     /// Permission state for the current scan only. Prefix lookalikes and
     /// sibling volumes must not leak into the active scope.
@@ -459,6 +476,12 @@ impl FolderIndex {
         const SAMPLE_JSON_BYTES: usize = 4096;
         let _view = self.visibility.read().unwrap();
         let rejected = self.rejected.lock().unwrap();
+        let generation = self.rejected_generation.load(Ordering::Acquire);
+        if let Some(cached) = self.rejected_cache.lock().unwrap().as_ref() {
+            if cached.generation == generation && cached.root == root {
+                return cached.summary.clone();
+            }
+        }
         let mut count = 0usize;
         let mut sample = Vec::new();
         let mut sample_json_bytes = 0usize;
@@ -497,12 +520,18 @@ impl FolderIndex {
             .rotate_left(17)
             .wrapping_add(sum)
             ^ (count as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        RejectedSummary {
+        let summary = RejectedSummary {
             count,
             sample,
             truncated,
             digest,
-        }
+        };
+        *self.rejected_cache.lock().unwrap() = Some(RejectedCache {
+            generation,
+            root: root.to_owned(),
+            summary: summary.clone(),
+        });
+        summary
     }
 
     fn unknown(&self, p: &str) -> SizeQuality {
@@ -583,10 +612,14 @@ impl FolderIndex {
                 listings.remove(p);
             }
             let mut denied = self.rejected.lock().unwrap();
+            let mut rejected_changed = false;
             for p in removed {
-                denied.remove(&p);
+                rejected_changed |= denied.remove(&p);
                 tree.nodes.remove(&p);
                 tree.node_ticks.remove(&p);
+            }
+            if rejected_changed {
+                self.rejected_generation.fetch_add(1, Ordering::AcqRel);
             }
         } else {
             // The memory-only index has no database. Hold the same reader
@@ -624,10 +657,16 @@ impl FolderIndex {
             .max(self.size_revision.load(Ordering::Acquire));
         {
             let mut denied = self.rejected.lock().unwrap();
+            let mut changed = false;
             for p in refreshed {
-                denied.remove(&p);
+                changed |= denied.remove(&p);
             }
+            let before = denied.len();
             denied.extend(rejected.iter().cloned());
+            changed |= denied.len() != before;
+            if changed {
+                self.rejected_generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
         self.has_live.store(true, Ordering::Release);
         self.live.store(revision, Ordering::Release);
@@ -729,7 +768,12 @@ impl FolderIndex {
                 .lock()
                 .unwrap()
                 .retain(|p, _| !std::path::Path::new(p).starts_with(path));
-            self.rejected.lock().unwrap().remove(path);
+            {
+                let mut denied = self.rejected.lock().unwrap();
+                if denied.remove(path) {
+                    self.rejected_generation.fetch_add(1, Ordering::AcqRel);
+                }
+            }
             let mut t = self.tree.lock().unwrap();
             t.nodes.clear();
             t.sizes.clear();
@@ -764,7 +808,12 @@ impl FolderIndex {
                 db.forget_live(Some(requested.to_owned()));
             }
         }
-        self.rejected.lock().unwrap().remove(requested);
+        {
+            let mut denied = self.rejected.lock().unwrap();
+            if denied.remove(requested) {
+                self.rejected_generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         // Direct file contribution of this listing.
         let direct_files: u64 = streamed.unwrap_or_else(|| {
             entries
@@ -1168,7 +1217,13 @@ impl FolderIndex {
         self.listings.lock().unwrap().clear();
         self.evict_heap.lock().unwrap().clear();
         self.has_live.store(false, Ordering::Release);
-        self.rejected.lock().unwrap().clear();
+        {
+            let mut denied = self.rejected.lock().unwrap();
+            if !denied.is_empty() {
+                denied.clear();
+                self.rejected_generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         self.pending.lock().unwrap().nodes.clear();
         self.pending.lock().unwrap().sizes.clear();
         self.pending.lock().unwrap().slots.clear();
@@ -1896,7 +1951,11 @@ impl FolderIndex {
         let cold = db.has_rows();
         let rev = db.revision();
         if rev != 0 {
-            *self.rejected.lock().unwrap() = db.rejected();
+            {
+                let mut denied = self.rejected.lock().unwrap();
+                *denied = db.rejected();
+                self.rejected_generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
         self.has_live.store(rev != 0, Ordering::Release);
         self.live.store(rev, Ordering::Release);
@@ -4141,6 +4200,92 @@ mod tests {
             !db.is_complete(),
             "the stale index must not shadow a restore"
         );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn rejected_summary_cache_invalidates_on_set_changes() {
+        let root = std::path::Path::new("/Synthetic/Cache");
+        let idx = FolderIndex::default();
+        for i in 0..256 {
+            idx.reject(&root.join(format!("d{i:03}")).to_string_lossy());
+        }
+        let first = idx.rejected_summary_under(root);
+        assert_eq!(first.count, 256);
+        assert_eq!(idx.rejected_summary_under(root), first);
+        // Rejecting an existing path is not a set change.
+        idx.reject(&root.join("d000").to_string_lossy());
+        assert_eq!(idx.rejected_summary_under(root), first);
+
+        idx.reject("/Synthetic/Other/x");
+        let other = idx.rejected_summary_under(std::path::Path::new("/Synthetic/Other"));
+        assert_eq!(other.count, 1);
+        assert_eq!(idx.rejected_summary_under(root), first);
+
+        idx.reject(&root.join("extra").to_string_lossy());
+        let added = idx.rejected_summary_under(root);
+        assert_eq!(added.count, 257);
+        assert_ne!(added.digest, first.digest);
+
+        // A refreshed listing removes the rejected path from the set.
+        idx.apply("/Synthetic/Cache/d001", "/Synthetic/Cache/d001", vec![]);
+        let applied = idx.rejected_summary_under(root);
+        assert_eq!(applied.count, 256);
+        assert_ne!(applied.digest, added.digest);
+
+        idx.reconcile_live(
+            idx.live_revision(),
+            vec![("/Synthetic/Cache/d002".into(), vec![])],
+            &[],
+        )
+        .unwrap();
+        let refreshed = idx.rejected_summary_under(root);
+        assert_eq!(refreshed.count, 255);
+        assert_ne!(refreshed.digest, applied.digest);
+
+        idx.reconcile_observed(
+            idx.live_revision(),
+            vec![],
+            &["/Synthetic/Cache/d002".into()],
+            HashMap::new(),
+        )
+        .unwrap();
+        let readded = idx.rejected_summary_under(root);
+        assert_eq!(readded.count, 256);
+        assert_ne!(readded.digest, refreshed.digest);
+
+        idx.clear();
+        let cleared = idx.rejected_summary_under(root);
+        assert_eq!(cleared.count, 0);
+        assert!(cleared.sample.is_empty());
+        assert!(!cleared.truncated);
+    }
+
+    #[test]
+    fn rejected_summary_invalidates_after_scan_writer_finish() {
+        let scratch = unique_scratch("scan-finish-rejected");
+        let db_path = scratch.join("index.sqlite");
+        let root = std::path::Path::new("/Synthetic/Scan");
+        let idx = FolderIndex::default();
+        idx.enable_spilled(FolderDb::open(&db_path).unwrap());
+        let old1 = root.join("old1").to_string_lossy().into_owned();
+        let old2 = root.join("old2").to_string_lossy().into_owned();
+        let new1 = root.join("new1").to_string_lossy().into_owned();
+        idx.reject(&old1);
+        idx.reject(&old2);
+        let before = idx.rejected_summary_under(root);
+        assert_eq!(before.count, 2);
+
+        let mut writer = idx.begin_scan().unwrap().unwrap();
+        writer.reject(&new1).unwrap();
+        writer.finish().unwrap();
+
+        assert_eq!(idx.rejected_under(root), vec![new1.clone()]);
+        let after = idx.rejected_summary_under(root);
+        assert_eq!(after.count, 1, "cached summary must not survive finish");
+        assert_eq!(after.sample, vec![new1]);
+        assert_ne!(after.digest, before.digest);
+        assert_eq!(idx.rejected_summary_under(root), after);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

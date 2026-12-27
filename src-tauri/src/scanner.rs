@@ -203,10 +203,75 @@ impl PermissionBranches {
 
 /// First counted directory entry owns the allocated bytes for this scan.
 /// A replaced scan gets a separate ledger, even if an old job is still running.
+///
+/// Owners are also indexed by their immediate parent. The watcher asks
+/// `lost_owner` on every batch of pending directories; scanning the entire
+/// ledger there is O(all hardlinks on the volume) and pinned a debug watcher
+/// core at 100% CPU on a whole-volume scan. The parent index keeps that check
+/// proportional to the pending directories instead.
 #[derive(Default)]
-pub(crate) struct LinkOwners(Mutex<std::collections::HashMap<sift_core::FileId, PathBuf>>);
+pub(crate) struct LinkOwners(Mutex<LinkOwnerState>);
+
+#[derive(Default)]
+struct LinkOwnerState {
+    owners: std::collections::HashMap<sift_core::FileId, PathBuf>,
+    by_parent: std::collections::HashMap<PathBuf, std::collections::HashSet<sift_core::FileId>>,
+}
+
+impl LinkOwnerState {
+    fn insert(&mut self, id: sift_core::FileId, path: PathBuf) {
+        if !id.is_usable() {
+            return;
+        }
+        if let Some(old) = self.owners.get(&id) {
+            if old == &path {
+                return;
+            }
+            if let Some(parent) = old.parent() {
+                if let Some(ids) = self.by_parent.get_mut(parent) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.by_parent.remove(parent);
+                    }
+                }
+            }
+        }
+        if let Some(parent) = path.parent() {
+            self.by_parent
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(id);
+        }
+        self.owners.insert(id, path);
+    }
+
+    fn remove(&mut self, id: &sift_core::FileId) -> Option<PathBuf> {
+        let path = self.owners.remove(id)?;
+        if let Some(parent) = path.parent() {
+            if let Some(ids) = self.by_parent.get_mut(parent) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.by_parent.remove(parent);
+                }
+            }
+        }
+        Some(path)
+    }
+}
 
 impl LinkOwners {
+    /// Record the owners selected by a directory listing. Unlike `counts`, the
+    /// scan engine has already decided which link is the owner.
+    pub(crate) fn record_many(
+        &self,
+        owners: impl IntoIterator<Item = (sift_core::FileId, PathBuf)>,
+    ) {
+        let mut links = self.0.lock().unwrap();
+        for (id, path) in owners {
+            links.insert(id, path);
+        }
+    }
+
     /// A survivor can be outside the notifying parent. Schedule an audit so
     /// the remaining link gets charged even if its own path received no event.
     pub(crate) fn lost_owner(&self, parents: &std::collections::HashSet<PathBuf>) -> bool {
@@ -214,13 +279,29 @@ impl LinkOwners {
         {
             use std::os::unix::fs::MetadataExt;
             let mut links = self.0.lock().unwrap();
-            let old = links.len();
-            links.retain(|id, p| {
-                !p.parent().is_some_and(|d| parents.contains(d))
-                    || std::fs::symlink_metadata(p)
+            let mut candidates = Vec::new();
+            for parent in parents {
+                if let Some(ids) = links.by_parent.get(parent) {
+                    candidates.extend(ids.iter().copied());
+                }
+            }
+            if candidates.is_empty() {
+                return false;
+            }
+            candidates.sort_unstable_by_key(|id| (id.device, id.inode));
+            candidates.dedup();
+            let mut lost = false;
+            for id in candidates {
+                let invalid = links.owners.get(&id).is_some_and(|path| {
+                    !std::fs::symlink_metadata(path)
                         .is_ok_and(|m| m.dev() == id.device && m.ino() == id.inode)
-            });
-            old != links.len()
+                });
+                if invalid {
+                    links.remove(&id);
+                    lost = true;
+                }
+            }
+            lost
         }
         #[cfg(not(unix))]
         {
@@ -234,19 +315,31 @@ impl LinkOwners {
             return true;
         }
         let mut links = self.0.lock().unwrap();
-        let owner = links.entry(id).or_insert_with(|| path.to_owned());
-        if owner != path {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if std::fs::symlink_metadata(&*owner)
-                    .map_or(true, |m| m.dev() != id.device || m.ino() != id.inode)
+        match links.owners.get(&id) {
+            None => {
+                links.insert(id, path.to_owned());
+                true
+            }
+            Some(owner) if owner == path => true,
+            Some(owner) => {
+                #[cfg(unix)]
                 {
-                    *owner = path.to_owned();
+                    use std::os::unix::fs::MetadataExt;
+                    if !std::fs::symlink_metadata(owner)
+                        .map_or(true, |m| m.dev() != id.device || m.ino() != id.inode)
+                    {
+                        return false;
+                    }
+                    links.insert(id, path.to_owned());
+                    true
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (links, path);
+                    false
                 }
             }
         }
-        owner == path
     }
 }
 
@@ -966,10 +1059,9 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 dir_paths.insert(dir.key.to_string(), dir.path.clone());
                 if !dir.link_owners.is_empty() {
                     let ledger = manager.links();
-                    let mut links = ledger.0.lock().unwrap();
-                    for (i, id) in dir.link_owners {
-                        links.insert(id, Path::new(&dir.path).join(&dir.entries[i].name));
-                    }
+                    ledger.record_many(dir.link_owners.into_iter().map(|(i, id)| {
+                        (id, Path::new(&dir.path).join(&dir.entries[i].name))
+                    }));
                 }
                 // The directory itself is known and still filling in.
                 sized.push(SizedInfo {
