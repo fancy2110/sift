@@ -4206,36 +4206,42 @@ mod tests {
     #[test]
     fn rejected_summary_cache_invalidates_on_set_changes() {
         let root = std::path::Path::new("/Synthetic/Cache");
+        let other_root = std::path::Path::new("/Synthetic/Other");
+        // Build every path through `Path::join` so the test uses the
+        // platform's separator (Windows would otherwise mix `\` and `/`).
+        let under_root = |suffix: &str| root.join(suffix).to_string_lossy().into_owned();
         let idx = FolderIndex::default();
         for i in 0..256 {
-            idx.reject(&root.join(format!("d{i:03}")).to_string_lossy());
+            idx.reject(&under_root(&format!("d{i:03}")));
         }
         let first = idx.rejected_summary_under(root);
         assert_eq!(first.count, 256);
         assert_eq!(idx.rejected_summary_under(root), first);
         // Rejecting an existing path is not a set change.
-        idx.reject(&root.join("d000").to_string_lossy());
+        idx.reject(&under_root("d000"));
         assert_eq!(idx.rejected_summary_under(root), first);
 
-        idx.reject("/Synthetic/Other/x");
-        let other = idx.rejected_summary_under(std::path::Path::new("/Synthetic/Other"));
+        idx.reject(&other_root.join("x").to_string_lossy());
+        let other = idx.rejected_summary_under(other_root);
         assert_eq!(other.count, 1);
         assert_eq!(idx.rejected_summary_under(root), first);
 
-        idx.reject(&root.join("extra").to_string_lossy());
+        idx.reject(&under_root("extra"));
         let added = idx.rejected_summary_under(root);
         assert_eq!(added.count, 257);
         assert_ne!(added.digest, first.digest);
 
         // A refreshed listing removes the rejected path from the set.
-        idx.apply("/Synthetic/Cache/d001", "/Synthetic/Cache/d001", vec![]);
+        let d001 = under_root("d001");
+        idx.apply(&d001, &d001, vec![]);
         let applied = idx.rejected_summary_under(root);
         assert_eq!(applied.count, 256);
         assert_ne!(applied.digest, added.digest);
 
+        let d002 = under_root("d002");
         idx.reconcile_live(
             idx.live_revision(),
-            vec![("/Synthetic/Cache/d002".into(), vec![])],
+            vec![(d002.clone(), vec![])],
             &[],
         )
         .unwrap();
@@ -4246,7 +4252,7 @@ mod tests {
         idx.reconcile_observed(
             idx.live_revision(),
             vec![],
-            &["/Synthetic/Cache/d002".into()],
+            &[d002],
             HashMap::new(),
         )
         .unwrap();
