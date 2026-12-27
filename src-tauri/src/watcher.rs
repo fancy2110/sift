@@ -2548,7 +2548,16 @@ mod tests {
         let shallow_depth = pending_depth(&root.join("s0"));
         let medium_depth = pending_depth(&root.join("s0").join("m0"));
         let deep_depth = pending_depth(&root.join("s0").join("m0").join("deep"));
+        assert_eq!(
+            (medium_depth - shallow_depth, deep_depth - shallow_depth),
+            (1, 2)
+        );
+        // Unix counts slashes (3/4/5); Windows counts components including
+        // the root directory (4/5/6).
+        #[cfg(unix)]
         assert_eq!((shallow_depth, medium_depth, deep_depth), (3, 4, 5));
+        #[cfg(not(unix))]
+        assert_eq!((shallow_depth, medium_depth, deep_depth), (4, 5, 6));
 
         let first = take_shallowest_pending(&mut pending, 64);
         assert_eq!(first.len(), 64);

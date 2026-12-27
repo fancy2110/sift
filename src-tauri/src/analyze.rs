@@ -2524,7 +2524,18 @@ mod tests {
         assert_no_credentials();
         drop(store);
         TEST_DIRECTORY.set(None);
-        std::fs::remove_dir_all(root).unwrap();
+        // The folder-index SQLite worker closes its connection on a background
+        // thread after the store's last handle drops; on Windows remove_dir_all
+        // can race that close and fail with a sharing violation.
+        let mut removed = std::fs::remove_dir_all(&root);
+        for _ in 0..50 {
+            if removed.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            removed = std::fs::remove_dir_all(&root);
+        }
+        removed.unwrap();
     }
 
     #[test]
