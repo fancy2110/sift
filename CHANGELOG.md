@@ -5,6 +5,43 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-27
+
+Sift 1.0.1 focuses on scan correctness, isolated read-only quick views, AI authentication extensions and background watcher stability, and fixes window dragging, startup sizing and scan performance. Cleanup safety boundaries are unchanged.
+
+### Added
+
+- Isolated read-only quick views and a folder picker: multiple roots scan independently in order with restricted directory descriptors, a separate scan generation and read-only gates; unknown sizes are not shown as zero; results never enter review or cleanup; quick views can be stopped, re-picked or promoted to a full volume scan.
+- Custom request-header authentication and the Responses API for AI profiles, alongside API Key, Chat Completions and Claude Messages; legacy configurations keep working; custom mode never reads the API Key, sensitive header values live only in the private local credential file (`0600` on Unix), and settings echo only names and masks.
+- Live listing change tracking for browsing and review: affected directories, overlap checks and review blocking keep stale analysis or selections out of cleanup while concrete targets remain gated by fingerprints, batch revisions and identity; the cleanup scope also conservatively rejects any directory with rejected entries.
+- Regression tests for deferred single watcher audit after `PENDING_CAP`, bounded shallowest pending selection, non-UTF-8 path depth, `safe_dir` traversal and symlink-child rejection, `lost_owner` parent scoping and owner replacement, rejected-summary cache invalidation, and summary refresh after scan-writer completion.
+
+### Changed
+
+- Window: restored main-window title-bar dragging and static drag regions on home, sub-page and dashboard titles; default 1080×680 centered, clamped to the work area at startup, minimum 980×640, keeping native decorations, resizing and maximizing.
+- Scan switch: the outer arc idles slowly and ramps smoothly on start/stop/completion/failure; reduced motion pauses both rings while keeping numbers, progress line and focus.
+- Scan performance: subscription lock waits and related synchronous commands moved off the Tauri sync dispatch path; the frontend reads on demand, coalesces list notifications, mounts progressively, skips hidden-panel updates and streams wide directories in pages.
+- Smart suggestions now focus on scan suggestions with consolidated read-only stale, unverified and rescan states; manual items remain reviewable. Folder usage is consolidated in Browse; the home screen adds quick-view and folder-picker entries; the environment panel moves below routines and the dashboard route is removed.
+- Background watcher: when the event drain hits `PENDING_CAP` it keeps draining and defers a single audit instead of restarting a full audit every loop; pending selection uses a bounded max-heap of at most 64 shallowest paths; the watchdog traverses with a bounded recoverable DFS cursor; event emission checks WebView liveness before sending and replaces every app event emission.
+- `lost_owner` is indexed by parent directory and only checks owners under pending parents; batched scan writes use a single locked `record_many`; rejected summaries gain a generation and per-root cache invalidated only when the set actually changes, and the scan writer replaces the set and increments the generation in the same critical section.
+- Bumped every version source to `1.0.1`: `Cargo.toml` workspace version, workspace members through `version.workspace = true`, `Cargo.lock` workspace package versions, `package.json` and `src-tauri/tauri.conf.json`; updated current-version references, download asset names and release-note links in `README.md`, `README.en.md` and `docs/product/description.{zh,en}.md`; added `docs/release/v1.0.1/github-release.{zh,en}.md`.
+
+### Fixed
+
+- Deep full scans: scoped rescans invalidate ancestor proofs; roots that are deleted, replaced or unreadable revoke their proofs; a scan completing without a root record is rejected for the requested root; parent proofs cannot be restored through old signatures or listings; deep progress is recoverable.
+- Watcher no longer re-enters full audits on every overflow loop, eliminating the sustained CPU churn from audit restarts; rejected-summary guard races removed.
+- Cleanup scope combines the rejected-summary gate with live-change safety (`review_blocked`/`overlaps_change`); rejected summary truncation keeps the permission card and stale digests block cleanup.
+- Window startup no longer overflows small work areas and title bars drag again.
+
+### Performance
+
+- Watcher hot paths: bounded shallowest pending selection, parent-indexed `lost_owner`, cached rejected summaries and deferred single audit; synthetic microbenchmarks show roughly 2x faster pending selection, 1.9–5x faster `lost_owner` and 500–1400x faster rejected-summary recomputation, and a 3-second write storm drops `fs://stale` emissions from 64 to 1.
+- Scan progress subscriptions no longer block the UI thread and streamed directory rendering is bounded; the scan switch runs on a Web Animations timeline.
+
+### Notes
+
+- No dependency versions, non-version `Cargo.lock` content, build configuration or release workflows were modified.
+
 ## [1.0.0] - 2026-12-23
 
 Sift 1.0.0 is the first stable open-source release. Product behavior is unchanged from 0.7.0 (which already shipped the full-circle scan switch, folder usage, cleanup review rework and scan main-thread optimizations); 1.0.0 adds the MIT license, rewrites the README and product documentation, adds real product screenshots, and aligns release metadata for the 1.0.0 release.

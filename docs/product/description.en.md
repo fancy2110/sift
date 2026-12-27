@@ -67,4 +67,4 @@ Simplified Chinese, Traditional Chinese, English, Japanese, Korean, Hindi, Indon
 
 ## Version and license
 
-Current version: **v1.0.0**. See [docs/release/v1.0.0/](../release/v1.0.0/github-release.en.md) for release notes and [CHANGELOG.md](../../CHANGELOG.md) for history. This project is released under the [MIT License](../../LICENSE), copyright `Copyright (c) 2026 Fancy2110`.
+Current version: **v1.0.1**. See [docs/release/v1.0.1/](../release/v1.0.1/github-release.en.md) for release notes and [CHANGELOG.md](../../CHANGELOG.md) for history. This project is released under the [MIT License](../../LICENSE), copyright `Copyright (c) 2026 Fancy2110`.

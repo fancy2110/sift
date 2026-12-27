@@ -4,7 +4,7 @@
 
 Sift 是一个跨平台（macOS / Windows / Linux）磁盘空间管理与安全清理桌面应用。它扫描整卷或指定目录，用本地规则提名可清理项（可选接入 AI 辅助判断），在逐批复核后默认移入系统回收站，并在文件发生变化时实时更新目录统计。
 
-Sift 基于 **Tauri v2 + Svelte 5**，扫描、分析、本地存储与后台监控等核心逻辑位于共享 Rust crates 中。当前版本：**1.0.0**，采用 **MIT License**。
+Sift 基于 **Tauri v2 + Svelte 5**，扫描、分析、本地存储与后台监控等核心逻辑位于共享 Rust crates 中。当前版本：**1.0.1**，采用 **MIT License**。
 
 ## 目录
 
@@ -58,13 +58,13 @@ Sift 基于 **Tauri v2 + Svelte 5**，扫描、分析、本地存储与后台监
 
 ## 下载与安装
 
-正式安装包发布在 [GitHub Releases](https://github.com/fancy2110/sift/releases)。当前正式版本为 [v1.0.0](https://github.com/fancy2110/sift/releases/tag/v1.0.0)，发布资产包括：
+正式安装包发布在 [GitHub Releases](https://github.com/fancy2110/sift/releases)。当前正式版本为 [v1.0.1](https://github.com/fancy2110/sift/releases/tag/v1.0.1)，发布资产包括：
 
 | 平台 | 资产 | 说明 |
 | --- | --- | --- |
-| macOS（Apple Silicon） | `Sift_1.0.0_aarch64.dmg` | 打开 dmg 后将 Sift 拖入「应用程序」。GitHub Actions 已配置 Apple 开发者证书与公证凭据，发布构建会对应用签名并公证；dmg 本身通常不单独公证，属正常流程。 |
-| Windows（x64） | `Sift_1.0.0_x64-setup.exe` | 当前未做代码签名，SmartScreen 可能提示「未知发布者」；可核对 SHA256 后选择「更多信息 → 仍要运行」。 |
-| Linux（x86_64） | `Sift_1.0.0_amd64.deb`、`Sift_1.0.0_amd64.AppImage` | 当前未做包签名。AppImage 需先添加可执行权限（`chmod +x`）再运行；deb 可用系统包管理器安装。 |
+| macOS（Apple Silicon） | `Sift_1.0.1_aarch64.dmg` | 打开 dmg 后将 Sift 拖入「应用程序」。GitHub Actions 已配置 Apple 开发者证书与公证凭据，发布构建会对应用签名并公证；dmg 本身通常不单独公证，属正常流程。 |
+| Windows（x64） | `Sift_1.0.1_x64-setup.exe` | 当前未做代码签名，SmartScreen 可能提示「未知发布者」；可核对 SHA256 后选择「更多信息 → 仍要运行」。 |
+| Linux（x86_64） | `Sift_1.0.1_amd64.deb`、`Sift_1.0.1_amd64.AppImage` | 当前未做包签名。AppImage 需先添加可执行权限（`chmod +x`）再运行；deb 可用系统包管理器安装。 |
 
 每个 Release 同时提供 `SHA256SUMS-macos.txt`、`SHA256SUMS-windows.txt`、`SHA256SUMS-linux.txt`。下载后建议校验：
 
@@ -179,7 +179,7 @@ pnpm build                                                    # 前端生产构�
 node scripts/scan-regression.cjs                              # 扫描/复核核心 TS 回归
 cargo test --workspace --locked                               # Rust 工作区单元与集成测试
 cargo clippy --workspace --all-targets                        # Clippy（保留既有告警，不应新增）
-python3 scripts/check-release.py version --target 1.0.0       # 版本源一致性
+python3 scripts/check-release.py version --target 1.0.1       # 版本源一致性
 python3 scripts/check-release.py readiness                    # 版本 + CHANGELOG + 中英文 release notes
 python3 -m unittest discover -s scripts/tests -p 'test_*.py'  # 发布检查脚本离线自测
 ```
@@ -201,7 +201,7 @@ cargo test -p sift-platform -- --ignored
 
 ```bash
 python3 scripts/check-release.py checks --pr <N>              # PR 必需检查
-python3 scripts/check-release.py release --tag v1.0.0         # tag / Release / 资产 / checksum / workflow run
+python3 scripts/check-release.py release --tag v1.0.1         # tag / Release / 资产 / checksum / workflow run
 ```
 
 更完整的说明见 [发布与状态自动检查](docs/release/verification.md) 与 [发布打包指南](docs/release/packaging.md)。
@@ -233,7 +233,7 @@ scripts/             发布检查、扫描回归与性能/验证脚本
 - [软件说明（中文）](docs/product/description.zh.md) · [Product description (English)](docs/product/description.en.md)
 - [架构说明](docs/architecture/overview.md) · [快速磁盘扫描调研](docs/research/fast-disk-scan.md)
 - [发布与状态自动检查](docs/release/verification.md) · [发布打包指南](docs/release/packaging.md)
-- [变更日志](CHANGELOG.md) · [v1.0.0 发布说明](docs/release/v1.0.0/github-release.zh.md)
+- [变更日志](CHANGELOG.md) · [v1.0.1 发布说明](docs/release/v1.0.1/github-release.zh.md)
 
 ## 贡献与问题反馈
 
