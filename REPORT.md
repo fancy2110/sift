@@ -1,3 +1,41 @@
+# Sift #353 · 大量待处理目录下的 watcher CPU 和硬链接锁竞争
+
+基线 `f22b0cc`，分支 `fancy2110/watcher-cpu-2`，macOS ARM64，2026-12-28。修改 `src-tauri/src/watcher.rs`、`src-tauri/src/scanner.rs` 和本报告。未启动 GUI、重启 dev、访问用户数据目录或扫描真实卷。
+
+## 现场与根因
+
+- 复核 `/tmp/sift-43101-sample.txt` 头部及 1152、1164、1307 行。采样于 21:46:03，进程启动于 12 月 27 日 22:16:37，父进程 cargo-tauri 89126。#347 的 `b1b03df` 提交时间为 12 月 27 日 22:15:50 +0800，栈中确有该版的 `take_shallowest_pending`、`pending_depth`。复查时 `ps` 已看不到 43101，89126 仍在，磁盘二进制 mtime 已变为 12 月 28 日 21:50:06。不能用当前文件复原旧构建，也不能确认现场队列长度、实时事件速率或当前 CPU。
+- watcher 线程 4165395 的 350 个样本中，177 个在 `watch_job` 的 owner 检查分支（165 个集中在父路径查表），173 个在选批分支（167 个进了深度计算）。大小线程 3216981 有 177 个样本在 `counts` 等同一把锁（采样 197、211 行起）。锁竞争与代码吻合，采样本身没有记录锁持有者。两条 FSEvents 接收线程在等待。
+- 基线 watcher.rs:481、569、1037–1074 和 scanner.rs:277–311 每轮先持锁查询全部 pending 父路径、排序并 stat，再遍历全部路径数分隔符建堆。即使只取 64 个目录，前置工作也随积压量线性增长。4096 只限制事件入口，扫描发现的缺失子目录、超时回队、版本冲突重试均可继续入队（基线 watcher.rs:663、748、828–830）。已有积压本身就能维持高负载，无需假设一直有新通知。旧逻辑忙 16 ms 后仅睡 2 ms，单次全表遍历还会超出这一窗口。
+- 自触发排查见 crates/sift-platform/src/watch.rs:68、129 和新版 watcher.rs:453、963–1006。传输有界，忽略 Access，自身 Store 路径在入队前过滤，外部焦点单独刷新。未见普通读目录或 Store 写入回环。溢出和无路径 Rescan 仍会要求校验。历史采样无法证明事件来源或排除其他进程写入。
+
+## 修复与取舍
+
+- watcher.rs:1022–1094 以共享路径建立去重索引及按深度、入队序号排列的 BTreeMap。深度仅在新入队时计算，同深度 FIFO，取出、重试、清空及焦点提取同步更新索引。每轮选批 O(B log N)，B 至多 64 加焦点。冷验证仅取焦点，审计根及焦点单独加入 work 后统一去重。代价是每条记录多一个索引。
+- watcher.rs:502–503 在决定是否发起审计前仅检查本批。scanner.rs:280–363 逐父目录取 owner 快照，文件系统调用放到锁外，重新持锁后比对路径再删除或改派。父索引中一个 ID 只属于一个父目录，无需排序去重。若大小线程先发现失效并改派，保留一次审计请求，防止延后检查漏掉已移走的 owner。
+- watcher.rs:383–397、453、978–1017 保留空闲 160 ms 去抖、每订阅每轮最多 4096 条传输事件、父路径合并及超限延后审计。持续积压每工作约 16 ms 后休眠从 2 增到 16 ms，给其他线程留出时间。单次工作不可抢占，休眠不保证固定 CPU 上限。未改递归范围、前端、扫描过滤或审计完成条件。
+
+## 隔离验证
+
+`cargo test --workspace --locked` 共 537 通过，0 失败，14 默认忽略。新回归覆盖重复路径、FIFO、焦点、重试、清空、跨批失效 owner、并发改派和锁外探测。另单独运行以下 4 个忽略测试，均通过。
+
+`cargo test -p sift --locked --lib pending_batch_cost -- --ignored --nocapture` 使用 debug 构建，预填临时路径下的合成队列，非空 ledger 的一个 owner 位于无关父目录。每种规模取 21 轮，每轮取 64 个并检查 owner，再在计时外补回。基线在改代码前用同一夹具按旧顺序运行 `lost_owner(&pending)` 和 `take_shallowest_pending`。下表只计这两个采样热点，不含建队、真实 listing 或数据库提交。
+
+| 积压 | 基线中位数 / p95 | 修复后中位数 / p95 |
+| --- | --- | --- |
+| 4096 | 6.251 / 8.951 ms | 0.142 / 0.151 ms |
+| 100000 | 160.662 / 167.740 ms | 0.143 / 0.151 ms |
+
+- 用 cargo 输出的 sift_lib 测试二进制运行 `/usr/bin/time -p "$test_bin" watcher_idle_cost --ignored --nocapture`。真实临时目录订阅，real 5.05 s，user 0.00 s，sys 0.00 s（计时精度内接近零，未覆盖周期 watchdog）。初版断言从启动起零事件遇到夹具创建通知，改用规范路径并容许首秒启动事件，此后不能有事件。
+- `"$test_bin" audit_cold_unchanged_then_same_size_replace deep_change_latency --ignored --nocapture --test-threads=1` 验证 4100 目录审计和同尺寸替换、24 次深层变化写入已验证 Store，后者共 4.014 s，单次 161–171 ms。
+- `rustfmt --edition 2021 --check src-tauri/src/{watcher,scanner}.rs` 和 `git diff --check` 通过。`cargo fmt --all -- --check` 在改动前有 39 个文件不合规，改动后仍有 37 个未触及文件不合规，未做跨仓格式化。
+
+## 残余风险与产品选择
+
+选批和父路径查询不再遍历积压。单个父目录若拥有大量硬链接，快照仍与该目录的 owner 数成正比。超宽目录的 listing、批量 app 删除、子目录发现和真实审计也可能耗时。持续浅层事件可延后深层工作，增加休眠会降低持续积压时的吞吐。未在 owner 实例上实测修复后 CPU。建议先保留全卷递归订阅，若将来改为仅监听焦点加轮询，需要 owner 接受其他目录的变化显示延迟。
+
+---
+
 # Sift #347 · 监听线程持续高 CPU 根因与修复
 
 基线 `main 00f1928`（#332/#333 整合后），工作树 `fancy2110/watcher-cpu-investigate`。只读核对了用户运行中的 debug 二进制与 `/tmp/sift-cpu-sample.txt`，未 kill/重启/附加 PID 89362 或 tauri dev，未写真实 `Application Support/Sift`，未改依赖、版本或锁文件；改动仅限 `src-tauri/src/watcher.rs`、`src-tauri/src/scanner.rs`、`crates/sift-store/src/folders.rs`、`crates/sift-store/src/scan_write.rs`，未推送、创建 PR、合并或发布。

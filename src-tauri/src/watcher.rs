@@ -6,7 +6,7 @@ use crate::{analyze::AppServices, fetch_queue::FetchQueue, scanner::ScanManager}
 use sift_platform::watch::{FsEvent, FsWatcherHandle};
 use sift_store::FolderIndex;
 use sift_store::{FolderEntry, ListingState};
-use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -137,7 +137,9 @@ impl WatchdogTraversal {
                     .min(remaining_budget)
                     .min(self.cap);
                 let start = self.stack[idx].next;
-                self.stack[idx].chunk.extend(kids.into_iter().skip(start).take(take));
+                self.stack[idx]
+                    .chunk
+                    .extend(kids.into_iter().skip(start).take(take));
                 self.stack[idx].next += take;
                 self.buffered += take;
                 let child = self.stack[idx].chunk.pop_front().unwrap();
@@ -363,7 +365,7 @@ fn watch_job(
         .ok();
     move |manager, state, queue, folders, internal, emit| {
         let links = manager.links();
-        let mut pending = HashSet::new();
+        let mut pending = Pending::default();
         let mut audit = VecDeque::new();
         let mut last = Instant::now();
         let mut secondary = None;
@@ -389,7 +391,8 @@ fn watch_job(
                 std::thread::sleep(Duration::from_millis(160));
                 burst = Instant::now();
             } else if burst.elapsed() >= Duration::from_millis(16) {
-                std::thread::sleep(Duration::from_millis(2));
+                // Give sustained backlogs a quiet interval to coalesce events.
+                std::thread::sleep(Duration::from_millis(16));
                 burst = Instant::now();
             }
             if !live.load(Ordering::Acquire) || !manager.is_current_epoch(epoch) {
@@ -464,22 +467,13 @@ fn watch_job(
                     );
                 }
             }
-            pending.extend(
-                state
-                    .dirty
-                    .lock()
-                    .unwrap()
-                    .drain()
-                    .filter(|p| p.starts_with(&root)),
-            );
+            let dirty = std::mem::take(&mut *state.dirty.lock().unwrap());
+            pending.extend(dirty.into_iter().filter(|p| p.starts_with(&root)));
             if manager.is_running() {
                 continue;
             }
             if !manager.is_current_epoch(epoch) {
                 break;
-            }
-            if !pending.is_empty() && links.lost_owner(&pending) {
-                stale = true;
             }
             // A capped event burst must not re-arm a full audit on every loop:
             // one explicit pass already marks the tree unknown, and any drops
@@ -503,6 +497,10 @@ fn watch_job(
             } else {
                 None
             };
+            // Check only the live batch, before deciding whether to start an
+            // audit. Cold verification must leave unrelated jobs queued.
+            let mut work = pending.live_batch(focus.as_deref(), cold.is_some());
+            stale |= links.lost_owner(&work);
             // Explicit requests (file changes, overflow, scan refresh,
             // focus verification) keep a full audit pass. The periodic timer
             // runs an incremental watchdog instead: it never restarts a pass
@@ -539,10 +537,10 @@ fn watch_job(
                     watchdog.clear();
                 }
                 if epoch != 0 || focus.is_none() {
-                    pending.insert(root.clone());
+                    work.push(root.clone());
                 }
                 if let Some(p) = focus.clone() {
-                    pending.insert(p);
+                    work.push(p);
                 }
                 last = Instant::now();
                 stale = false;
@@ -553,23 +551,11 @@ fn watch_job(
                 && epoch != 0
                 && audit.is_empty()
                 && pending.is_empty()
+                && work.is_empty()
                 && !again
             {
                 last = Instant::now();
                 watchdog.arm(root.clone());
-            }
-            if let Some((path, _)) = &cold {
-                pending.insert(path.clone());
-            }
-            let mut work = Vec::new();
-            if let Some(p) = focus.as_ref().and_then(|p| pending.take(p)) {
-                work.push(p);
-            }
-            if cold.is_none() && !pending.is_empty() {
-                work.extend(take_shallowest_pending(&mut pending, PENDING_WORK_LIMIT));
-            }
-            for p in &work {
-                pending.remove(p);
             }
             for _ in 0..16 {
                 if let Some(p) = audit.pop_front() {
@@ -975,7 +961,7 @@ fn watch_job(
 /// reached, events are dropped from the queue but flagged for one deferred
 /// full audit; the transport is still drained so it cannot overflow.
 fn ingest_fs_event(
-    pending: &mut HashSet<PathBuf>,
+    pending: &mut Pending,
     deferred_audit: &mut bool,
     stale: &mut bool,
     event: FsEvent,
@@ -985,9 +971,7 @@ fn ingest_fs_event(
     refresh_outside: &mut bool,
 ) {
     match event {
-        FsEvent::Created(p) | FsEvent::Deleted(p) | FsEvent::Changed(p)
-            if p.starts_with(root) =>
-        {
+        FsEvent::Created(p) | FsEvent::Deleted(p) | FsEvent::Changed(p) if p.starts_with(root) => {
             if internal.is_some_and(|base| p.starts_with(base)) {
                 return;
             }
@@ -1031,46 +1015,82 @@ fn apply_deferred_audit(deferred_audit: &mut bool, stale: &mut bool, explicit_pa
     }
 }
 
-/// Take up to `limit` shallowest pending directories out of the set using a
-/// bounded heap. Full sorting recomputed `components()` in every comparison
-/// and was a top debug-build hotspot; unselected paths stay queued.
-fn take_shallowest_pending(pending: &mut HashSet<PathBuf>, limit: usize) -> Vec<PathBuf> {
-    if limit == 0 || pending.is_empty() {
-        return Vec::new();
-    }
-    let mut shallow: BinaryHeap<(usize, PathBuf)> = BinaryHeap::with_capacity(limit + 1);
-    for p in pending.iter() {
-        let depth = pending_depth(p);
-        if shallow.len() < limit {
-            shallow.push((depth, p.clone()));
-        } else if shallow.peek().is_some_and(|(top, _)| depth < *top) {
-            shallow.pop();
-            shallow.push((depth, p.clone()));
-        }
-    }
-    let mut selected = Vec::with_capacity(shallow.len());
-    for (_, p) in shallow {
-        pending.remove(&p);
-        selected.push(p);
-    }
-    selected
+/// The transport cap does not apply to descendants discovered by listings
+/// or retries. Keep a single path allocation with two indexes: exact lookup
+/// for focus/coalescing and shallow-first FIFO for bounded batch removal.
+#[derive(Default)]
+struct Pending {
+    paths: HashMap<Arc<Path>, (usize, u64)>,
+    order: BTreeMap<(usize, u64), Arc<Path>>,
+    sequence: u64,
 }
 
-/// Approximate depth for pending selection. Component counting in a tight
-/// loop over a capped pending set was measurable even in release builds; on
-/// Unix an absolute normalized path's slash count is monotonic with depth.
-/// Selection is only a breadth-first priority, so weird spellings that skew
-/// the estimate cannot drop work.
+impl Pending {
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn insert(&mut self, path: PathBuf) {
+        if self.paths.contains_key(path.as_path()) {
+            return;
+        }
+        let key = (pending_depth(&path), self.sequence);
+        self.sequence += 1;
+        let path = Arc::<Path>::from(path);
+        self.order.insert(key, path.clone());
+        self.paths.insert(path, key);
+    }
+
+    fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            self.insert(path);
+        }
+    }
+
+    fn take(&mut self, path: &Path) -> Option<PathBuf> {
+        let key = self.paths.remove(path)?;
+        self.order.remove(&key).map(|p| p.to_path_buf())
+    }
+
+    fn live_batch(&mut self, focus: Option<&Path>, cold: bool) -> Vec<PathBuf> {
+        let mut batch = Vec::new();
+        if let Some(path) = focus.and_then(|p| self.take(p)) {
+            batch.push(path);
+        }
+        if !cold {
+            batch.extend(self.take_shallowest(PENDING_WORK_LIMIT));
+        }
+        batch
+    }
+
+    fn take_shallowest(&mut self, limit: usize) -> Vec<PathBuf> {
+        let mut batch = Vec::with_capacity(limit.min(self.len()));
+        while batch.len() < limit {
+            let Some((_, path)) = self.order.pop_first() else {
+                break;
+            };
+            self.paths.remove(&path);
+            batch.push(path.to_path_buf());
+        }
+        batch
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Path> {
+        self.order.values().map(AsRef::as_ref)
+    }
+}
+
 fn pending_depth(p: &Path) -> usize {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        p.as_os_str().as_bytes().iter().filter(|&&b| b == b'/').count()
-    }
-    #[cfg(not(unix))]
-    {
-        p.components().count()
-    }
+    p.components().count()
 }
 
 fn safe_dir(root: &Path, path: &Path) -> bool {
@@ -1561,16 +1581,16 @@ mod tests {
         let ledger = LinkOwners::default();
         // A vanished owner is only re-checked when its own parent is pending.
         ledger.record_many([(id, a.join("vanished"))]);
-        assert!(!ledger.lost_owner(&HashSet::from([other.clone()])));
-        assert!(!ledger.lost_owner(&HashSet::from([b.clone()])));
-        assert!(ledger.lost_owner(&HashSet::from([a.clone()])));
-        assert!(!ledger.lost_owner(&HashSet::from([a.clone()])));
+        assert!(!ledger.lost_owner(&[other.clone()]));
+        assert!(!ledger.lost_owner(&[b.clone()]));
+        assert!(ledger.lost_owner(&[a.clone()]));
+        assert!(!ledger.lost_owner(&[a.clone()]));
 
         // Bulk scan updates replace an owner and move its parent index.
         ledger.record_many([(id, a.join("vanished"))]);
         ledger.record_many([(id, b.join("vanished"))]);
-        assert!(!ledger.lost_owner(&HashSet::from([a.clone()])));
-        assert!(ledger.lost_owner(&HashSet::from([b.clone()])));
+        assert!(!ledger.lost_owner(&[a.clone()]));
+        assert!(ledger.lost_owner(&[b.clone()]));
 
         // `counts` only reassigns an invalid owner, and moves the index then.
         ledger.record_many([(id, a.join("vanished"))]);
@@ -1582,13 +1602,17 @@ mod tests {
         fs::remove_file(&live_a).unwrap();
         assert!(ledger.counts(id, &live_b));
         assert!(
-            !ledger.lost_owner(&HashSet::from([a.clone()])),
+            ledger.lost_owner(&[]),
+            "reassignment must trigger one audit"
+        );
+        assert!(
+            !ledger.lost_owner(&[a.clone()]),
             "old parent must no longer reference the moved owner"
         );
-        assert!(!ledger.lost_owner(&HashSet::from([b.clone()])));
+        assert!(!ledger.lost_owner(&[b.clone()]));
         fs::remove_file(&live_b).unwrap();
-        assert!(!ledger.lost_owner(&HashSet::from([a.clone()])));
-        assert!(ledger.lost_owner(&HashSet::from([b.clone()])));
+        assert!(!ledger.lost_owner(&[a.clone()]));
+        assert!(ledger.lost_owner(&[b.clone()]));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1612,7 +1636,7 @@ mod tests {
         };
         assert_eq!(measure(&ledger), 8192);
         fs::remove_file(&a).unwrap();
-        assert!(ledger.lost_owner(&HashSet::from([dirs[0].clone()])));
+        assert!(ledger.lost_owner(&[dirs[0].clone()]));
         assert_eq!(measure(&ledger), 8192);
         let next = LinkOwners::default();
         assert_eq!(
@@ -2349,7 +2373,10 @@ mod tests {
         let idx = FolderIndex::default();
         let mut paths = Vec::new();
         for i in 0..5000 {
-            let path = root.join(format!("transient/nested/directory-{i:05}")).to_string_lossy().into_owned();
+            let path = root
+                .join(format!("transient/nested/directory-{i:05}"))
+                .to_string_lossy()
+                .into_owned();
             idx.reject(&path);
             paths.push(path);
         }
@@ -2420,14 +2447,117 @@ mod tests {
     }
 
     #[test]
+    fn pending_coalesces_bursts_and_preserves_fifo_across_focus_and_retries() {
+        let mut pending = Pending::default();
+        let a = PathBuf::from("a");
+        let b = PathBuf::from("b");
+        let focus = PathBuf::from("x/y");
+        pending.extend([a.clone(), b.clone(), focus.clone()]);
+        for _ in 0..4096 {
+            pending.insert(PathBuf::from("a/./"));
+        }
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending.take(&focus), Some(focus.clone()));
+        assert_eq!(pending.take(&focus), None);
+        assert_eq!(pending.take_shallowest(1), [a.clone()]);
+        pending.insert(a.clone());
+        assert_eq!(pending.take_shallowest(64), [b, a]);
+        assert!(pending.is_empty());
+        pending.insert(focus);
+        pending.clear();
+        assert!(pending.is_empty());
+        assert!(pending.take_shallowest(64).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_check_follows_live_batch_and_cold_focus() {
+        let root = std::env::temp_dir().join(format!("sift-owner-batch-{}", std::process::id()));
+        let mut pending = Pending::default();
+        pending.extend((0..PENDING_WORK_LIMIT).map(|i| root.join(i.to_string())));
+        let last = root.join("last");
+        let focus = root.join("nested/focus");
+        pending.extend([last.clone(), focus.clone()]);
+        let links = LinkOwners::default();
+        links.record_many([(sift_core::FileId::new(1, 1), last.join("gone"))]);
+
+        assert_eq!(pending.live_batch(Some(&focus), true), [focus]);
+        let first = pending.live_batch(None, false);
+        assert_eq!(first.len(), PENDING_WORK_LIMIT);
+        assert!(!links.lost_owner(&first));
+        let tail = pending.live_batch(None, false);
+        assert_eq!(tail, [last]);
+        assert!(links.lost_owner(&tail));
+        assert!(!links.lost_owner(&tail));
+    }
+
+    #[test]
+    #[ignore = "synthetic debug timing, run with --nocapture"]
+    fn pending_batch_cost() {
+        let root = std::env::temp_dir().join("sift-synthetic-backlog");
+        let links = LinkOwners::default();
+        links.record_many([(sift_core::FileId::new(1, 1), root.join("elsewhere/link"))]);
+        for count in [4096, 100_000] {
+            let mut pending = Pending::default();
+            for i in 0..count {
+                pending.insert(root.join(format!("nested/path/to/directory/{i}")));
+            }
+            let mut times = Vec::new();
+            for _ in 0..21 {
+                let start = Instant::now();
+                let batch = pending.live_batch(None, false);
+                assert!(!links.lost_owner(&batch));
+                times.push(start.elapsed());
+                assert_eq!(batch.len(), PENDING_WORK_LIMIT);
+                pending.extend(batch);
+                assert_eq!(pending.len(), count);
+            }
+            times.sort();
+            eprintln!("pending={count} median={:?} p95={:?}", times[10], times[19]);
+        }
+    }
+
+    #[test]
+    #[ignore = "measure idle process CPU with time"]
+    fn watcher_idle_cost() {
+        let root = std::env::temp_dir().join(format!("sift-idle-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let manager = ScanManager::default();
+        manager.simulate_scan(7, false);
+        let state = FsWatcherState::default();
+        let active = Arc::new(AtomicBool::new(true));
+        let run = watch_job(root.clone(), 7, active.clone());
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                run(
+                    &manager,
+                    &state,
+                    &FetchQueue::default(),
+                    &FolderIndex::default(),
+                    None,
+                    &|event, _| {
+                        eprintln!("{event} at {:?}", start.elapsed());
+                        // FSEvents can deliver creation of the fixture itself.
+                        assert!(start.elapsed() < Duration::from_secs(1));
+                    },
+                )
+            });
+            std::thread::sleep(Duration::from_secs(5));
+            assert!(!handle.is_finished());
+            active.store(false, Ordering::Release);
+        });
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn pending_cap_defers_one_audit_instead_of_repeating_stale() {
-        let base = std::env::temp_dir().join(format!(
-            "sift-watcher-cap-missing-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("sift-watcher-cap-missing-{}", std::process::id()));
         let root = base.join("root");
         let outside = base.join("outside");
-        let mut pending = HashSet::new();
+        let mut pending = Pending::default();
         let mut deferred = false;
         let mut stale = false;
         let mut refresh_outside = false;
@@ -2480,7 +2610,7 @@ mod tests {
 
         // Internal paths are ignored even when the queue has room, outside
         // paths only refresh their shallow focus, and Rescan marks stale.
-        let mut small = HashSet::new();
+        let mut small = Pending::default();
         let mut deferred = false;
         let mut stale = false;
         let mut refresh_outside = false;
@@ -2525,7 +2655,7 @@ mod tests {
     #[test]
     fn shallowest_pending_selection_is_bounded_and_keeps_deeper_work() {
         let root = PathBuf::from("/Synthetic/Shallow");
-        let mut pending = HashSet::new();
+        let mut pending = Pending::default();
         for i in 0..10 {
             pending.insert(root.join(format!("s{i}")));
         }
@@ -2543,7 +2673,7 @@ mod tests {
                 );
             }
         }
-        let original = pending.clone();
+        let original = pending.iter().map(Path::to_owned).collect::<HashSet<_>>();
         assert_eq!(pending.len(), 210);
         let shallow_depth = pending_depth(&root.join("s0"));
         let medium_depth = pending_depth(&root.join("s0").join("m0"));
@@ -2552,14 +2682,9 @@ mod tests {
             (medium_depth - shallow_depth, deep_depth - shallow_depth),
             (1, 2)
         );
-        // Unix counts slashes (3/4/5); Windows counts components including
-        // the root directory (4/5/6).
-        #[cfg(unix)]
-        assert_eq!((shallow_depth, medium_depth, deep_depth), (3, 4, 5));
-        #[cfg(not(unix))]
         assert_eq!((shallow_depth, medium_depth, deep_depth), (4, 5, 6));
 
-        let first = take_shallowest_pending(&mut pending, 64);
+        let first = pending.take_shallowest(64);
         assert_eq!(first.len(), 64);
         assert_eq!(
             first
@@ -2602,7 +2727,7 @@ mod tests {
         // duplicating any pending directory.
         let mut seen: HashSet<PathBuf> = first.into_iter().collect();
         while !pending.is_empty() {
-            let batch = take_shallowest_pending(&mut pending, 64);
+            let batch = pending.take_shallowest(64);
             assert!(!batch.is_empty() && batch.len() <= 64);
             for p in batch {
                 assert!(seen.insert(p), "a pending path must not be returned twice");
@@ -2610,11 +2735,11 @@ mod tests {
         }
         assert_eq!(seen, original);
 
-        let mut small = HashSet::from([root.join("s0"), root.join("s1")]);
-        assert_eq!(take_shallowest_pending(&mut small, 0).len(), 0);
+        let mut small = Pending::default();
+        small.extend([root.join("s0"), root.join("s1")]);
+        assert_eq!(small.take_shallowest(0).len(), 0);
         assert_eq!(small.len(), 2);
-        let mut small = HashSet::from([root.join("s0"), root.join("s1")]);
-        assert_eq!(take_shallowest_pending(&mut small, 64).len(), 2);
+        assert_eq!(small.take_shallowest(64).len(), 2);
         assert!(small.is_empty());
     }
 
@@ -2624,9 +2749,9 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
         assert_eq!(pending_depth(Path::new("/")), 1);
-        assert_eq!(pending_depth(Path::new("/a/b/c")), 3);
+        assert_eq!(pending_depth(Path::new("/a/b/c")), 4);
         let raw = PathBuf::from(OsString::from_vec(b"/tmp/\xff/child".to_vec()));
-        assert_eq!(pending_depth(&raw), 3);
+        assert_eq!(pending_depth(&raw), 4);
     }
 
     #[cfg(unix)]

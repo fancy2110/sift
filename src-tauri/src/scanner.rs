@@ -214,6 +214,9 @@ pub(crate) struct LinkOwners(Mutex<LinkOwnerState>);
 
 #[derive(Default)]
 struct LinkOwnerState {
+    // A reader may replace a vanished owner before its queued parent runs.
+    #[cfg(unix)]
+    reassigned: bool,
     owners: std::collections::HashMap<sift_core::FileId, PathBuf>,
     by_parent: std::collections::HashMap<PathBuf, std::collections::HashSet<sift_core::FileId>>,
 }
@@ -274,34 +277,10 @@ impl LinkOwners {
 
     /// A survivor can be outside the notifying parent. Schedule an audit so
     /// the remaining link gets charged even if its own path received no event.
-    pub(crate) fn lost_owner(&self, parents: &std::collections::HashSet<PathBuf>) -> bool {
+    pub(crate) fn lost_owner(&self, parents: &[PathBuf]) -> bool {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            let mut links = self.0.lock().unwrap();
-            let mut candidates = Vec::new();
-            for parent in parents {
-                if let Some(ids) = links.by_parent.get(parent) {
-                    candidates.extend(ids.iter().copied());
-                }
-            }
-            if candidates.is_empty() {
-                return false;
-            }
-            candidates.sort_unstable_by_key(|id| (id.device, id.inode));
-            candidates.dedup();
-            let mut lost = false;
-            for id in candidates {
-                let invalid = links.owners.get(&id).is_some_and(|path| {
-                    !std::fs::symlink_metadata(path)
-                        .is_ok_and(|m| m.dev() == id.device && m.ino() == id.inode)
-                });
-                if invalid {
-                    links.remove(&id);
-                    lost = true;
-                }
-            }
-            lost
+            self.check_owners(parents, Self::matches_owner)
         }
         #[cfg(not(unix))]
         {
@@ -310,34 +289,74 @@ impl LinkOwners {
         }
     }
 
+    #[cfg(unix)]
+    fn matches_owner(id: sift_core::FileId, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.dev() == id.device && m.ino() == id.inode)
+    }
+
+    #[cfg(unix)]
+    fn check_owners(
+        &self,
+        parents: &[PathBuf],
+        mut valid: impl FnMut(sift_core::FileId, &Path) -> bool,
+    ) -> bool {
+        let mut lost = std::mem::take(&mut self.0.lock().unwrap().reassigned);
+        for parent in parents {
+            // Each ID has exactly one parent. Snapshot one bucket at a time
+            // and never hold up size workers during filesystem calls.
+            let candidates = {
+                let links = self.0.lock().unwrap();
+                let Some(ids) = links.by_parent.get(parent) else {
+                    continue;
+                };
+                ids.iter()
+                    .map(|&id| (id, links.owners[&id].clone()))
+                    .collect::<Vec<_>>()
+            };
+            for (id, path) in candidates {
+                if !valid(id, &path) {
+                    let mut links = self.0.lock().unwrap();
+                    if links.owners.get(&id) == Some(&path) {
+                        links.remove(&id);
+                    }
+                    lost = true;
+                }
+            }
+        }
+        lost
+    }
+
     pub fn counts(&self, id: sift_core::FileId, path: &Path) -> bool {
         if !id.is_usable() {
             return true;
         }
         let mut links = self.0.lock().unwrap();
-        match links.owners.get(&id) {
-            None => {
+        loop {
+            let Some(owner) = links.owners.get(&id) else {
                 links.insert(id, path.to_owned());
-                true
+                return true;
+            };
+            if owner == path {
+                return true;
             }
-            Some(owner) if owner == path => true,
-            Some(owner) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if !std::fs::symlink_metadata(owner)
-                        .map_or(true, |m| m.dev() != id.device || m.ino() != id.inode)
-                    {
-                        return false;
-                    }
-                    links.insert(id, path.to_owned());
-                    true
+            #[cfg(not(unix))]
+            return false;
+            #[cfg(unix)]
+            {
+                let snapshot = owner.clone();
+                drop(links);
+                let valid = Self::matches_owner(id, &snapshot);
+                links = self.0.lock().unwrap();
+                if links.owners.get(&id) != Some(&snapshot) {
+                    continue;
                 }
-                #[cfg(not(unix))]
-                {
-                    let _ = (links, path);
-                    false
+                if valid {
+                    return false;
                 }
+                links.insert(id, path.to_owned());
+                links.reassigned = true;
+                return true;
             }
         }
     }
@@ -926,7 +945,8 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
         {
             return;
         }
-        let result = crate::events::emit(&app,
+        let result = crate::events::emit(
+            &app,
             "scan://batch",
             BatchUpdate {
                 epoch,
@@ -1059,9 +1079,11 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 dir_paths.insert(dir.key.to_string(), dir.path.clone());
                 if !dir.link_owners.is_empty() {
                     let ledger = manager.links();
-                    ledger.record_many(dir.link_owners.into_iter().map(|(i, id)| {
-                        (id, Path::new(&dir.path).join(&dir.entries[i].name))
-                    }));
+                    ledger.record_many(
+                        dir.link_owners
+                            .into_iter()
+                            .map(|(i, id)| (id, Path::new(&dir.path).join(&dir.entries[i].name))),
+                    );
                 }
                 // The directory itself is known and still filling in.
                 sized.push(SizedInfo {
@@ -1468,7 +1490,8 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 *manager.completed.lock().unwrap() =
                     Some((epoch, outcome != ScanOutcome::Completed));
                 manager.running.store(false, Ordering::SeqCst);
-                let _ = crate::events::emit(&app,
+                let _ = crate::events::emit(
+                    &app,
                     "scan://done",
                     serde_json::json!({
                         "epoch": epoch,
@@ -1499,7 +1522,8 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
                 );
                 // A post-completion grant finished patching totals; tell the
                 // front end to refresh analysis without a new full scan.
-                let _ = crate::events::emit(&app,
+                let _ = crate::events::emit(
+                    &app,
                     "scan://refreshed",
                     serde_json::json!({ "epoch": epoch, "path": path }),
                 );
@@ -1556,7 +1580,8 @@ fn pump_events(app: AppHandle, handle: ScanHandle, root: PathBuf, volume_used: u
         manager.invalidate_analysis();
         crate::watcher::unwatch_fs(app.state());
         *manager.completed.lock().unwrap() = Some((epoch, true));
-        let _ = crate::events::emit(&app,
+        let _ = crate::events::emit(
+            &app,
             "scan://done",
             serde_json::json!({
                 "epoch": epoch,
@@ -1786,6 +1811,28 @@ pub(crate) async fn list_dir_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_owner_probe_cannot_remove_a_concurrent_replacement() {
+        let ledger = LinkOwners::default();
+        let id = sift_core::FileId::new(1, 42);
+        let old = PathBuf::from("old/file");
+        let new = PathBuf::from("new/file");
+        ledger.record_many([(id, old.clone())]);
+        assert!(
+            ledger.check_owners(&[PathBuf::from("old")], |candidate, path| {
+                assert_eq!((candidate, path), (id, old.as_path()));
+                assert!(ledger.0.try_lock().is_ok(), "probe held the ledger mutex");
+                ledger.record_many([(id, new.clone())]);
+                false
+            })
+        );
+        let links = ledger.0.lock().unwrap();
+        assert_eq!(links.owners.get(&id), Some(&new));
+        assert!(links.by_parent[Path::new("new")].contains(&id));
+        assert!(!links.by_parent.contains_key(Path::new("old")));
+    }
 
     #[test]
     #[ignore = "creates 120080 temporary files"]
