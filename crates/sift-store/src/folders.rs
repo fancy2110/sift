@@ -561,12 +561,33 @@ impl FolderIndex {
     pub fn reconcile_observed(
         &self,
         expected: u64,
-        mut updates: Vec<(String, Vec<FolderEntry>)>,
+        updates: Vec<(String, Vec<FolderEntry>)>,
         rejected: &[String],
         signatures: HashMap<String, u64>,
     ) -> Option<u64> {
+        self.reconcile_with_summaries(expected, updates, rejected, signatures, HashMap::new())
+    }
+
+    /// For each summarized path the rows contain every direct subdirectory
+    /// and no files. Only a completed read can supply the direct file bytes.
+    pub fn reconcile_with_summaries(
+        &self,
+        expected: u64,
+        mut updates: Vec<(String, Vec<FolderEntry>)>,
+        rejected: &[String],
+        signatures: HashMap<String, u64>,
+        summaries: HashMap<String, u64>,
+    ) -> Option<u64> {
         let _exclusive = self.visibility.write().unwrap();
         let _gate = self.spill.gate.lock().unwrap();
+        if !summaries.is_empty()
+            && (!self.is_spilled()
+                || updates
+                    .iter()
+                    .any(|(p, rows)| summaries.contains_key(p) && rows.iter().any(|e| !e.is_dir)))
+        {
+            return None;
+        }
         if updates.iter().any(|(p, rows)| {
             rows.iter().any(|e| {
                 let entry = std::path::Path::new(&e.path);
@@ -598,7 +619,7 @@ impl FolderIndex {
                 );
             }
             let db = self.db()?;
-            let removed = db.live(signatures, updates, rejected.to_owned(), rev)?;
+            let removed = db.live(signatures, summaries, updates, rejected.to_owned(), rev)?;
             self.spill.cold_edges.store(true, Ordering::Release);
             let mut tree = self.tree.lock().unwrap();
             let mut listings = self.listings.lock().unwrap();

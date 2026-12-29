@@ -81,6 +81,7 @@ enum Msg {
     Rejected(Sender<HashSet<String>>),
     Live {
         signatures: std::collections::HashMap<String, u64>,
+        summaries: std::collections::HashMap<String, u64>,
         updates: Vec<(String, Vec<FolderEntry>)>,
         rejected: Vec<String>,
         revision: u64,
@@ -214,6 +215,7 @@ impl FolderDb {
     pub(crate) fn live(
         &self,
         signatures: std::collections::HashMap<String, u64>,
+        summaries: std::collections::HashMap<String, u64>,
         updates: Vec<(String, Vec<FolderEntry>)>,
         rejected: Vec<String>,
         revision: u64,
@@ -222,6 +224,7 @@ impl FolderDb {
         self.cmd
             .send(Msg::Live {
                 signatures,
+                summaries,
                 updates,
                 rejected,
                 revision,
@@ -665,6 +668,7 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
             }
             Msg::Live {
                 signatures,
+                summaries,
                 updates,
                 rejected,
                 revision,
@@ -672,7 +676,14 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
             } => {
                 let result = tx.commit().and_then(|_| {
                     let live = conn.unchecked_transaction()?;
-                    let removed = write_live(&live, &signatures, &updates, &rejected, revision)?;
+                    let removed = write_live(
+                        &live,
+                        &signatures,
+                        &summaries,
+                        &updates,
+                        &rejected,
+                        revision,
+                    )?;
                     live.commit()?;
                     Ok(removed)
                 });
@@ -1418,6 +1429,7 @@ fn stage_page(
 fn write_live(
     tx: &rusqlite::Transaction<'_>,
     signatures: &std::collections::HashMap<String, u64>,
+    summaries: &std::collections::HashMap<String, u64>,
     updates: &[(String, Vec<FolderEntry>)],
     rejected: &[String],
     revision: u64,
@@ -1464,6 +1476,13 @@ fn write_live(
             purpose: None,
         }));
         upsert_nodes(tx, &nodes)?;
+        // A complete streamed observation has all child edges but only
+        // aggregate file bytes. Invalidate any older cached listing atomically.
+        if let Some(&bytes) = summaries.get(path) {
+            direct.insert(path.clone(), bytes);
+            tx.execute("DELETE FROM live WHERE path=?1", [path])?;
+            continue;
+        }
         direct.insert(
             path.clone(),
             rows.iter()

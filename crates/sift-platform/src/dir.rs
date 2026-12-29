@@ -880,7 +880,9 @@ impl DirReader {
     pub fn read_portable(dir: &Path, want_physical: bool) -> io::Result<Self> {
         Self::portable_chunks(dir, want_physical, usize::MAX, &mut |_| true)
     }
-    fn portable_chunks(
+    /// Stream portable metadata pages when a bulk reader is unsupported.
+    /// Callers must discard any prior partial bulk result before restarting.
+    pub fn portable_chunks(
         dir: &Path,
         want_physical: bool,
         limit: usize,

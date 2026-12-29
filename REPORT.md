@@ -1,3 +1,40 @@
+# Sift #353 复测 · 超大目录后台读取、数据库写入和持续审计
+
+2026-12-29，macOS ARM64，基线 `2fb284c`。只读核对 PID 23010，未重启 dev 或打开用户数据库。下文区分现场旧进程与独立 worktree 的测试二进制。
+
+## 现场证据
+
+- 原始 sample、sample2 在 08:24:59 和 08:26:35 仍可见 scan worker，第二份中 `read_job` 占 755 个样本，watcher 在等待。不能按 08:25:50 划定扫描已结束。sample3、sample4 在 08:27:45、08:29:16 各有 593/593 个 watcher 样本在 `read_entries_while`，其中 556、540 个在逐条取元数据。
+- 追加采样 `/tmp/sift-23010-worker1.txt`（08:30:02）中 watcher 630/630 等待 `reconcile_observed → FolderDb::live`，数据库线程 630/630 在 `write_live → serde_json::to_vec`。这时大目录 FD 已关闭，进程 RSS 从约 1.1 GiB 一度涨至 2,246,496 KiB，随后回落到约 0.8 GiB。符合整表 DTO、排序、JSON 分配的阶段性峰值，不能由此认定泄漏。
+- `worker2.txt`（同前缀，08:30:31）显示 watcher 同时有 235 个休眠样本、92 个显式审计扩展 `FolderIndex::children` 样本及 69 个读目录样本。随后 lsof 再次出现同一目录 `~/.gitlog/log`，inode 45121889，目录自身大小从 56,126,368 增至 56,141,824 字节。其间句柄再次消失、RSS 达 2,276,624 KiB，之后再打开。`worker3.txt`（08:35:00）580/580 又在读取，536 个进元数据分支。可确认多次读取，不能将所有采样误判为同一次读取或每轮都重读。
+- 基线 watcher.rs:449–481 在扫描时也积累事件，完成后开始处理。通知将文件的父目录入队，溢出、焦点校验、失效 owner 均可要求审计。显式审计还会沿已知子目录展开（新版 watcher.rs:672–737）。基线 watcher.rs:645–678 只在目录间检查 16 ms/2 MiB，非冷验证对每一项始终返回 true。explorer.rs:282–418 全量 readdir、lstat、建行和排序，基线 folder_db.rs:1467–1477 再将变更列表完整序列化。长读取期间通道溢出会要求后续补审计。
+- 目录大小变化说明有真实变动。访问事件被过滤，Store 路径被排除，常规 revision 刷新不要求递归审计，窗口获焦可主动要求审计（store.svelte.ts:880–884）。未发现读目录自触发的证据。静态栈没有事件内容、生产者或队列来源，无法归因到特定写入程序，也不能断定某一次重读来自通知、溢出、审计或版本重试。
+
+## 实现
+
+- src-tauri/src/watcher.rs:33–178、826–904。Unix 上使用 SQLite 的非焦点后台目录，普通读取最多探测 2048 项。超限丢弃前缀，从头复用扫描器分块读取，macOS 使用 getattrlistbulk，失败时重新走便携分块路径（crates/sift-platform/src/dir.rs:885）。逐页计算签名和硬链接去重后的分配字节，保留子目录边。到达 EOF 且目录身份一致才能提交。取消不发布部分数据。
+- crates/sift-store/src/folders.rs:573–622、folder_db.rs:1429–1492。在同一事务替换子目录关系、更新直接文件字节和祖先总量，清掉旧 listing，避免构造文件列表 JSON。之后浏览该目录会走正常按需读取。相同签名和直接字节仍复用已有记录。
+- watcher.rs:531–541、594–632、851–865。持续积压超过 1 秒或进入大目录后，每累计约 12 ms 工作按耗时的 16 倍休眠，单次最多 480 ms，分段检查取消。长读取期间在页边界约每 160 ms 或更久排空一次主订阅，每次最多 4096 条。同目录后续变化去重但保留一次复查，防止漏掉已读页上的变化。保留溢出补审计、焦点及冷验证路径。
+
+## 验证与成本
+
+使用 `export CARGO_TARGET_DIR="$PWD/target"`，路径位于 watcher-cpu-2 独立工作树。运行 `cargo test --workspace --locked`，538 通过、0 失败、15 默认忽略。新增 wide_observation_matches_listing_and_never_caches_a_prefix 通过，覆盖真实临时目录、硬链接、符号链接、取消、与完整签名和字节数比对、1 万次重复 dirty 合并、SQLite 清理旧列表及子目录保留。另用 /usr/bin/time -p 运行 watcher_idle_cost，5.19 秒空载 user/sys 均为 0.00 秒。串行运行 audit_cold_unchanged_then_same_size_replace 与 deep_change_latency 均通过，共 13.93 秒。git diff --check 通过，rustfmt 检查在 folders.rs 的 5 处未改动旧代码仍有差异。
+
+用 cargo 输出的 sift_lib debug 测试程序分别运行 `SIFT_BENCH_FULL=1 "$test_bin" wide_file_cost --ignored --nocapture` 和 `"$test_bin" wide_file_cost --ignored --nocapture`。10 万个临时普通文件含一个非空文件，在 fixture ready 和结果行用 ps 取测试进程 TIME、RSS 差。数字为近似端点增量，不含创建、删除、SQLite 写入或前置探测。两种模式均校验字节数。
+
+| 读取方式 | 墙钟 | CPU 时间 | 单核平均 | RSS 增量 | 保留文件行 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原完整读取 | 0.373 s | 0.37 s | 约 99% | 22512 KiB | 100000 |
+| 后台分块及节流 | 5.235 s | 0.26 s | 约 5% | 1072 KiB | 0 |
+
+分块期间 20 次注入同目录文件变化，最终仅 1 个 pending。日志 /tmp/sift353b-bench-final.log、/tmp/sift353b-suite.log、/tmp/sift353b-live.log。
+
+## 产品影响与边界
+
+不跳过目录、不改变递归范围、不以截断结果充当完整列表。建议接受后台验证耗时增加的代价。长读取期间其他目录能排队但提交仍需等当前读取完成，持续写入仍需复查。文件行占用受页大小限制，子目录边、硬链接账本及审计队列仍随各自基数增长。显式浏览超大目录、内存后端、非 Unix 仍走原完整列表路径。若需要同时保证秒级刷新和极低 CPU，建议另行设计可中断的跨目录调度及按需分页浏览。这里的 CPU 是隔离测试，无法保证任意设备、真实负载或整个 GUI 进程低于 10%。实际 dev 验收需另行部署。
+
+---
+
 # Sift #353 · 大量待处理目录下的 watcher CPU 和硬链接锁竞争
 
 基线 `f22b0cc`，分支 `fancy2110/watcher-cpu-2`，macOS ARM64，2026-12-28。修改 `src-tauri/src/watcher.rs`、`src-tauri/src/scanner.rs` 和本报告。未启动 GUI、重启 dev、访问用户数据目录或扫描真实卷。
