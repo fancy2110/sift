@@ -324,6 +324,8 @@ pub struct FsWatcherState {
     audit_after_ms: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     passes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    no_pace: AtomicBool,
 }
 
 /// Keep live observations separate from immutable scan counters. The
@@ -372,6 +374,16 @@ impl FsWatcherState {
 
     pub(crate) fn request_audit(&self) {
         self.audit.store(true, Ordering::Release);
+    }
+    fn pace_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.no_pace.load(Ordering::Acquire)
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
     /// App deletions and watcher echoes both trigger a fresh parent read.
     pub(crate) fn deleted(&self, path: &Path) -> bool {
@@ -536,7 +548,7 @@ fn watch_job(
             {
                 std::thread::sleep(Duration::from_millis(160));
                 pace = BackgroundPace::new();
-            } else {
+            } else if state.pace_enabled() {
                 pace.yield_if_busy(&live, false);
             }
             if !live.load(Ordering::Acquire) || !manager.is_current_epoch(epoch) {
@@ -1460,6 +1472,10 @@ mod tests {
         let manager = ScanManager::default();
         manager.simulate_scan(7, true);
         let state = FsWatcherState::default();
+        // BackgroundPace deliberately throttles sustained work after one
+        // second; keep this import-latency guard independent of runner speed
+        // so it still measures the deep-import path itself.
+        state.no_pace.store(true, Ordering::Release);
         let active = Arc::new(AtomicBool::new(true));
         *state.root.lock().unwrap() = Some(root.clone());
         let run = watch_job(root.clone(), 7, active.clone());
