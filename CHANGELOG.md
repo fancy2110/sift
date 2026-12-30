@@ -5,6 +5,37 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-30
+
+Sift 1.0.2 is a patch release that reduces background watcher CPU and memory churn under sustained file activity and very wide directory listings, and paces sustained background audits. Cleanup safety boundaries, dependencies, build configuration and release workflows are unchanged.
+
+### Changed
+
+- Background watcher pending queue: pending directories are indexed by path and depth/arrival order, so each batch selects up to 64 shallowest entries in bounded time with same-depth FIFO order instead of traversing the whole backlog twice per loop; focus extraction, retries and clears update the index together.
+- Link-owner checks: `lost_owner` snapshots one parent bucket at a time and runs filesystem metadata probes outside the lock, then revalidates the path before removing or reassigning owners; an audit is requested before starting one only for the live batch, while cold verification leaves unrelated jobs queued.
+- Sustained bursts: when a backlog persists, the watcher charges elapsed work against a conservative background duty cycle instead of sleeping a fixed 2 ms after 16 ms of work, giving other threads room to run.
+- Wide background listings: non-focused Unix directory reads stream in pages of up to 2048 entries using the scanner's chunked metadata reader (with a portable fallback), keeping directory edges and direct file bytes without serializing a giant file listing; only a complete, identity-consistent EOF observation publishes a summary and superseded live listings are invalidated atomically in the same transaction.
+- Long reads drain notifications at page boundaries (up to 4096 events, about every 160 ms or longer) so mutations on already-read pages queue another observation; focused reads, cold verification, overflow audit requests and explicit audit traversal keep their existing behavior.
+- Bumped every version source to `1.0.2`: `Cargo.toml` workspace version, workspace members through `version.workspace = true`, `Cargo.lock` workspace package versions, `package.json` and `src-tauri/tauri.conf.json`; updated current-version references, download asset names and release-note links in `README.md`, `README.en.md` and `docs/product/description.{zh,en}.md`; added `docs/release/v1.0.2/github-release.{zh,en}.md`.
+
+### Fixed
+
+- Background watcher no longer performs two full pending-backlog traversals per batch, eliminating the sustained CPU churn when many directories are pending.
+- Hard-link owner probes no longer hold the scanner store lock during filesystem calls, removing lock contention with size workers while preserving concurrent reassignment.
+- Very wide background directory listings no longer build and serialize a full file-row DTO in memory, lowering the temporary memory peak and avoiding repeated full re-reads after overflow.
+- Regression tests cover concurrent owner reassignment, pending batching/FIFO/focus/retries, wide observation matching the full listing without caching prefixes, and idle watcher behavior.
+
+### Performance
+
+- Synthetic microbenchmarks: batch selection plus owner checks for 4096 pending directories drops from about 6.3 ms to 0.14 ms median, and for 100,000 pending from about 160 ms to 0.14 ms median.
+- Streaming a 100,000-file directory in the background test binary uses about 5% of one core and about 1 MB additional RSS instead of roughly one core and 22 MB, retaining directory edges instead of 100,000 file rows.
+- Isolated dev idle measurements are about 1.2–1.4% CPU with RSS stable around 140 MB.
+
+### Notes
+
+- No dependency versions, non-version `Cargo.lock` content, build configuration or release workflows were modified.
+- Background watching and wide listings were not re-verified in a real Tauri window or during long full-volume runs; a running app needs a restart to pick up the changes. Explicit browsing of very wide directories, the memory backend and non-Unix platforms keep the full listing path.
+
 ## [1.0.1] - 2026-12-27
 
 Sift 1.0.1 focuses on scan correctness, isolated read-only quick views, AI authentication extensions and background watcher stability, and fixes window dragging, startup sizing and scan performance. Cleanup safety boundaries are unchanged.

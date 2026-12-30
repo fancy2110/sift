@@ -4,7 +4,7 @@ English · [简体中文](README.md)
 
 Sift is a cross-platform (macOS / Windows / Linux) desktop disk-space manager and safe cleanup tool. It scans a whole volume or a chosen directory, nominates candidates with local rules (with optional AI assistance), puts every manual cleanup through a per-batch review that defaults to the OS Trash, and keeps directory totals up to date as files change.
 
-Sift is built with **Tauri v2 + Svelte 5**, with scanning, analysis, local persistence and background monitoring implemented in shared Rust crates. Current version: **1.0.1**, released under the **MIT License**.
+Sift is built with **Tauri v2 + Svelte 5**, with scanning, analysis, local persistence and background monitoring implemented in shared Rust crates. Current version: **1.0.2**, released under the **MIT License**.
 
 ## Contents
 
@@ -58,13 +58,13 @@ These screenshots come from the current production front end rendered with **syn
 
 ## Download and install
 
-Official installers are published on [GitHub Releases](https://github.com/fancy2110/sift/releases). The current stable release is [v1.0.1](https://github.com/fancy2110/sift/releases/tag/v1.0.1), with these assets:
+Official installers are published on [GitHub Releases](https://github.com/fancy2110/sift/releases). The current stable release is [v1.0.2](https://github.com/fancy2110/sift/releases/tag/v1.0.2), with these assets:
 
 | Platform | Asset | Notes |
 | --- | --- | --- |
-| macOS (Apple Silicon) | `Sift_1.0.1_aarch64.dmg` | Open the dmg and drag Sift into Applications. GitHub Actions has the Apple Developer certificate and notarization credentials configured, so release builds sign and notarize the app; the dmg itself is not separately notarized, which is expected. |
-| Windows (x64) | `Sift_1.0.1_x64-setup.exe` | Currently unsigned; SmartScreen may warn about an unknown publisher. Verify the SHA256, then choose "More info → Run anyway". |
-| Linux (x86_64) | `Sift_1.0.1_amd64.deb`, `Sift_1.0.1_amd64.AppImage` | Currently unsigned. Make the AppImage executable (`chmod +x`) before running, or install the deb with your package manager. |
+| macOS (Apple Silicon) | `Sift_1.0.2_aarch64.dmg` | Open the dmg and drag Sift into Applications. GitHub Actions has the Apple Developer certificate and notarization credentials configured, so release builds sign and notarize the app; the dmg itself is not separately notarized, which is expected. |
+| Windows (x64) | `Sift_1.0.2_x64-setup.exe` | Currently unsigned; SmartScreen may warn about an unknown publisher. Verify the SHA256, then choose "More info → Run anyway". |
+| Linux (x86_64) | `Sift_1.0.2_amd64.deb`, `Sift_1.0.2_amd64.AppImage` | Currently unsigned. Make the AppImage executable (`chmod +x`) before running, or install the deb with your package manager. |
 
 Each release also provides `SHA256SUMS-macos.txt`, `SHA256SUMS-windows.txt` and `SHA256SUMS-linux.txt`. Verify after download:
 
@@ -179,7 +179,7 @@ pnpm build                                                    # production front
 node scripts/scan-regression.cjs                              # scan/review core TS regression
 cargo test --workspace --locked                               # Rust workspace unit and integration tests
 cargo clippy --workspace --all-targets                        # Clippy (existing warnings remain; no new ones expected)
-python3 scripts/check-release.py version --target 1.0.1       # version source consistency
+python3 scripts/check-release.py version --target 1.0.2       # version source consistency
 python3 scripts/check-release.py readiness                    # version + CHANGELOG + zh/en release notes
 python3 -m unittest discover -s scripts/tests -p 'test_*.py'  # offline tests for release checks
 ```
@@ -201,7 +201,7 @@ Release workflow and deterministic gates:
 
 ```bash
 python3 scripts/check-release.py checks --pr <N>              # required PR checks
-python3 scripts/check-release.py release --tag v1.0.1         # tag / Release / assets / checksums / workflow run
+python3 scripts/check-release.py release --tag v1.0.2         # tag / Release / assets / checksums / workflow run
 ```
 
 See [release and status checks](docs/release/verification.md) and [release packaging guide](docs/release/packaging.md) for details.
@@ -233,7 +233,7 @@ More documentation:
 - [Product description (English)](docs/product/description.en.md) · [软件说明（中文）](docs/product/description.zh.md)
 - [Architecture overview](docs/architecture/overview.md) · [Fast disk scan research](docs/research/fast-disk-scan.md)
 - [Release and status checks](docs/release/verification.md) · [Packaging guide](docs/release/packaging.md)
-- [Changelog](CHANGELOG.md) · [v1.0.1 release notes](docs/release/v1.0.1/github-release.en.md)
+- [Changelog](CHANGELOG.md) · [v1.0.2 release notes](docs/release/v1.0.2/github-release.en.md)
 
 ## Contributing and issues
 
