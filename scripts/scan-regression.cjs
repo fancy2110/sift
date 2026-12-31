@@ -8,7 +8,7 @@ const klass = file.statements.find(n => n.name?.text === 'AppStore');
 const methods = ['currentNode', 'parentNodeOf', 'MAX_CACHED_TREE_NODES', 'cacheNode', 'touch',
   'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries', 'sortedDirectories', 'listEntries',
   'changeAffects', 'noteChanges',
-  'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'isProtected'];
+  'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'queueable', 'isProtected'];
 const src = `${['changeIndex','changeKey','stripTrailingSlash','parentPathOf'].map(
   m=>file.statements.find(n=>n.name?.text===m).getText(file)).join('\n')}
 class Store {

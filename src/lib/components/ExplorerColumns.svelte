@@ -371,9 +371,9 @@
             <button
               type="button"
               class="fx-act"
-              disabled={!store.canClean || !store.eligible(entry.path) || store.explorerReading || entry.quality === 'rejected'}
+              disabled={!store.canClean || !store.queueable(entry.path) || store.explorerReading || entry.quality === 'rejected'}
               class:fx-act-on={isQueued}
-              title={!store.canClean || !store.eligible(entry.path) ? t('batch.readonly') : isQueued ? t('sub.remove') : t('batch.add')}
+              title={!store.canClean || !store.queueable(entry.path) ? t('batch.readonly') : isQueued ? t('sub.remove') : t('batch.add')}
               aria-label={`${isQueued ? t('sub.remove') : t('batch.add')} ${entry.name}`}
               onclick={(event) => {
                 event.stopPropagation();

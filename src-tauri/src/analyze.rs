@@ -1127,6 +1127,15 @@ pub fn mark_path(
     path: String,
     bytes: Option<u64>,
 ) -> Result<FindingDto, String> {
+    mark_path_in(manager.inner(), services.inner(), path, bytes)
+}
+
+fn mark_path_in(
+    manager: &ScanManager,
+    services: &AppServices,
+    path: String,
+    bytes: Option<u64>,
+) -> Result<FindingDto, String> {
     use sift_core::deletable::classify_with_permissions;
 
     if manager.quick.active() {
@@ -2677,6 +2686,51 @@ mod tests {
         batch.epoch -= 1;
         batch.items[0].fingerprint.push('x');
         assert!(batch.validate(&report, "delete", &[]).is_err());
+    }
+
+    #[test]
+    fn mark_path_accepts_directories_and_reports_recursive_metadata() {
+        let manager = ScanManager::new();
+        let services = test_services();
+        let root =
+            std::env::temp_dir().join(format!("sift-mark-dir-{}-{}", std::process::id(), now_ms()));
+        let folder = root.join("folder").join("nested");
+        let bundle = root.join("Demo.app");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        let bytes = 8 * 1024 * 1024;
+        let finding = mark_path_in(
+            &manager,
+            &services,
+            folder.to_string_lossy().into_owned(),
+            Some(bytes),
+        )
+        .expect("ordinary directory is markable");
+        assert!(finding.is_dir);
+        assert_eq!(finding.path, folder.to_string_lossy());
+        assert!(
+            finding.size >= bytes,
+            "directory keeps the supplied subtree size"
+        );
+        assert_eq!(finding.safety, "review");
+        assert_eq!(finding.source, "user");
+        assert!(!finding.fingerprint.is_empty());
+        {
+            let report = services.last_report.lock().unwrap();
+            let item = report
+                .get(&folder)
+                .expect("directory is registered for review validation");
+            assert!(item.is_dir);
+            assert_eq!(item.safety, Safety::Review);
+        }
+        let refused = mark_path_in(
+            &manager,
+            &services,
+            bundle.to_string_lossy().into_owned(),
+            None,
+        );
+        assert_eq!(refused.unwrap_err(), "delete.refused.bundle");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

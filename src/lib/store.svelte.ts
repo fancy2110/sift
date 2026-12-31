@@ -433,12 +433,22 @@ class AppStore {
       this.uncertainEpoch !== this.scanEpoch && !this.cleaning;
   }
 
-  eligible(path: string) {
+  /**
+   * Path policy shared by queueing and cleanup eligibility. Live listing
+   * changes are a cleanup-freshness gate, not a path-policy refusal: the
+   * Browse list still lets the user queue a changed file or folder, while
+   * review/cleanup stays blocked until a rescan (see `changeAffects`).
+   */
+  queueable(path: string) {
     const root = this.scopePath;
-    if (this.quickView || !root || root === path || !pathIsWithin(path, root) || this.changeAffects(path)) return false;
+    if (this.quickView || !root || root === path || !pathIsWithin(path, root)) return false;
     return !this.volumes.some(v => v.mountPoint !== root && pathIsWithin(v.mountPoint, root)
         && pathIsWithin(path, v.mountPoint)) &&
       !this.isProtected(path) && !this.protectedPaths.some(root => pathIsWithin(root, path));
+  }
+
+  eligible(path: string) {
+    return this.queueable(path) && !this.changeAffects(path);
   }
 
   get safeItems() {
@@ -2552,13 +2562,13 @@ class AppStore {
 
   /** Add a node to the deletion queue via the backend user-mark path. */
   async addManualCandidate(node: Node) {
-    if (!this.canClean || !this.eligible(node.path)) return;
+    if (!this.canClean || !this.queueable(node.path)) return;
     if (!node.deletable) {
       this.toastError(t('toast.noDeletePermission', [nameOf(node.path)]));
       return;
     }
     const existing = this.findingsById.get(node.id);
-    if (existing) {
+    if (existing && existing.safety !== 'keep') {
       const next = new Set(this.selectedIds);
       next.add(existing.id);
       this.selectedIds = next;
@@ -2568,10 +2578,13 @@ class AppStore {
     const generation = this.generation;
     try {
       const finding = await markPath(node.path, node.size || undefined);
-      if (generation !== this.generation || !this.canClean || !this.eligible(finding.path)) return;
+      if (generation !== this.generation || !this.canClean || !this.queueable(finding.path)) return;
+      const current = this.findings.find(f => f.path === finding.path || f.id === finding.id);
+      if (current && current.safety !== 'keep') return;
       // Append the finding first; rows derive their marked state from it, so
-      // the keyed row flips regardless of snapshot/rebuild timing.
-      this.findings = [...this.findings, finding];
+      // the keyed row flips regardless of snapshot/rebuild timing. A manual
+      // choice replaces an earlier auto `keep` verdict at the same path.
+      this.findings = [...this.findings.filter(f => f.path !== finding.path && f.id !== finding.id), finding];
       const next = new Set(this.selectedIds);
       next.add(finding.id);
       this.selectedIds = next;
@@ -2588,17 +2601,22 @@ class AppStore {
 
   /** One-click add/remove from the Explorer (works for files and folders). */
   async toggleExplorerCandidate(entry: DirEntry) {
-    if (!this.canClean || !this.eligible(entry.path) || entry.quality === 'rejected') return;
+    if (!this.canClean || !this.queueable(entry.path) || entry.quality === 'rejected') return;
     const existing = this.findingForPath(entry.path);
-    if (existing) {
+    // A changed path can still be queued manually; cleanup stays blocked by
+    // review/clean_paths until a rescan. Only an auto `keep` verdict must not
+    // swallow the explicit manual add — mark_path replaces it with Review.
+    if (existing && existing.safety !== 'keep') {
       this.toggleSelected(existing.id);
       return;
     }
     const generation = this.generation;
     try {
       const finding = await markPath(entry.path, entry.size || undefined);
-      if (generation !== this.generation || !this.canClean || !this.eligible(finding.path) || this.findingForPath(finding.path)) return;
-      this.findings = [...this.findings, finding];
+      if (generation !== this.generation || !this.canClean || !this.queueable(finding.path)) return;
+      const current = this.findings.find(f => f.path === finding.path || f.id === finding.id);
+      if (current && current.safety !== 'keep') return;
+      this.findings = [...this.findings.filter(f => f.path !== finding.path && f.id !== finding.id), finding];
       const next = new Set(this.selectedIds);
       next.add(finding.id);
       this.selectedIds = next;

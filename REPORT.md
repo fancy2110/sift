@@ -1,3 +1,40 @@
+# Sift #423 · 浏览列表文件夹无法加入待删除清单
+
+2026-12-31，分支 `fancy2110/cleanup-folder-add`，基线 `main 6dbacad9`（Sift 1.0.2）。只改独立工作树，未触碰运行中的 dev 进程（PID 51244）或 `/Users/xiaocy/Library/Application Support/Sift`；未推送、开 PR、合并或发布。
+
+## 根因与复现
+
+- 稳定目录（普通目录、含子目录目录、带子目录建议的目录）在当前代码里本可加入：`ExplorerColumns` 的 `+` → `store.toggleExplorerCandidate` → 后端 `mark_path`（`src-tauri/src/analyze.rs:1124`）。`mark_path` 对普通目录返回 `is_dir=true` 并写入 `last_report`；`review.ts` 的 `uniqueTargets` 会合并已选的子建议。浏览器测试用合成 IPC 验证了稳定目录与含子目录目录的加入、合并、移除、重复加入幂等。
+- 实际复现到的“文件夹无法加入”来自 #333 的 live-change 安全门禁：`noteChanges` 记录 `changedDirs` 后会由 `changeAffects` 排除变更子树及其祖先目录；`store.eligible()` 把 `changeAffects` 与路径策略混在一起，而浏览页 `+` 按钮、`toggleExplorerCandidate` 与 `addManualCandidate` 都要求 `eligible()`。因此只要目录自身或任一后代变更（例如扫描根为 `/` 时 home 下任一文件变动会标记 home，进而阻断 `/Users` 及其全部后代；或文件夹内新增/改动文件），该文件夹（以及包含它的祖先目录）的 `+` 就会被禁用，提示却复用只读文案；同列表里不受变更影响的文件仍可加入。已在浏览器夹具中发送 `fs://revision` `changedDirs=['/Synthetic/Small/Folder/sub']` 复现：`Folder` 的按钮 disabled，而 `a` 可加入并只调用一次 `mark_path`。这一保守清理语义本身由 #333 测试明确要求（变更文件夹建议项仍只读），不能在清理侧放宽。
+- 另一个独立的文件夹路径缺陷：浏览器模式 mock 的 `mark_path` 把 `isDir` 硬编码为 `false`，导致文件夹在 mock 复核中被当文件（不显示“包含全部子项”，`uniqueTargets` 不按目录合并）。已修复为按已列出的目录集合判断。
+- 手工加入还会被同名自动 `keep` 结论吞掉：`toggleExplorerCandidate`/`addManualCandidate` 发现已有 finding 时只切换选中 id，但 `visible` 过滤掉 `keep`，结果行变成 `−` 却不在队列/复核中。后端 `mark_path` 本身会把 `last_report` 重写为 `Review`，前端短路与后端语义不一致；现改为对 `keep` 走 `mark_path` 并用新 finding 替换旧结论。
+
+## 修复
+
+- `src/lib/store.svelte.ts`：拆出 `queueable(path)`（范围、嵌套卷、保护路径等路径策略，不含 `changeAffects`），`eligible(path)` 保留为清理资格（路径策略且未受 live change 影响）。浏览页手动加入与 `addManualCandidate` 改用 `queueable`；`review()` 继续用 `eligible` 保持 #333 清理安全；对已有 `keep` finding 重新调用 `mark_path` 并替换。`findingForPath` 幂等与移除逻辑不变。
+- `src/lib/components/ExplorerColumns.svelte`：行内 `+` 的 disabled/title 改用 `queueable`，受变更影响的文件夹可加入待删除队列；无权限（`quality==='rejected'`）与不可清理策略仍禁用。
+- `src/views/SubPageView.svelte`：队列含变更/不可清理项时禁用底栏复核按钮并给出只读提示，避免点击后 `review()` 返回 null 的无反馈空操作；计数仍与已选清单同步。
+- `src/lib/components/CleanupReview.svelte`：复核期间（即使用户已打开复核后才收到变更）显示“文件已变化”标记与既有只读提示，并禁用执行；后端 `clean_paths` 的 `overlaps_change`/指纹/修订门禁未改。
+- `src/lib/mock/backend.ts`：`mark_path` 根据目录夹具/已列目录返回真实 `isDir`。
+- `src-tauri/src/analyze.rs`：抽出 `mark_path_in` 供测试，新增目录回归测试（普通目录含子目录可 mark，保留子树 size、`is_dir=true`、写入 `last_report`；`.app` 包目录仍按既有策略拒绝 `delete.refused.bundle`）。
+- `scripts/folder-add.cjs`：新增浏览器回归，覆盖稳定目录/含子目录合并、增删幂等、变更目录可入队但复核只读、`keep` 覆盖、计数同步。`scripts/scan-regression.cjs` 方法白名单加入 `queueable`。
+
+## 验证
+
+- `pnpm check`：0 错误、0 警告，八语各 640 键一致。
+- `pnpm build`：通过（主分块 583.10 kB，仍有超过 500 kB 提示）。
+- `CARGO_TARGET_DIR="$PWD/target" cargo test --workspace --locked`：全部通过（含新增 `mark_path_accepts_directories_and_reports_recursive_metadata`；各 crate 0 failed）。
+- 浏览器（隔离 `NODE_PATH="$PWD/target/pw/node_modules"`，本机 Chrome）：`folder-add.cjs`、`scan-feedback.cjs`、`scan-switch.cjs`、`cleanup-review.cjs`、`scan-restore.cjs`、`scan-regression.cjs`、`smart-scan-status.cjs`、`quick-view.cjs`、`ai-settings.cjs`、`window-interaction.cjs`、`rejected-summary.cjs` 全部退出码 0。
+- `git diff --check` 通过；`rustfmt --check src-tauri/src/analyze.rs` 仅剩仓库既有未改代码格式差异（本次新增段落本身符合格式）。
+
+## 行为边界与残余风险
+
+- 稳定文件夹可正常加入并在复核中确认；受 live change 影响的文件夹现在可加入待删除清单、可移除、计数/状态同步，但复核仍按 #333 保持只读，直到重新扫描后重新加入并复核；清理端的安全门禁与后端 `overlaps_change` 未放宽。这是按“仅加入清单、不实际删除”的最小一致方案。
+- 未在运行中的原生 dev 窗口、真实文件系统变更或实际清理上复验；未改动其他入口（旧列表右键上下文为死代码，仍调用已更新的 `addManualCandidate`）。已有 `/Volumes`、受保护路径、bundle、只读/拒绝目录的行为保持不变。
+- 若后续产品决定允许已变更目录直接清理，需要单独评估清理前校验与用户提示，不能仅移除 `changeAffects`。
+
+---
+
 # Sift #353 复测 · 超大目录后台读取、数据库写入和持续审计
 
 2026-12-29，macOS ARM64，基线 `2fb284c`。只读核对 PID 23010，未重启 dev 或打开用户数据库。下文区分现场旧进程与独立 worktree 的测试二进制。

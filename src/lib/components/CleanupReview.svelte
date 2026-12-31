@@ -18,6 +18,9 @@
   const success = $derived(receipt?.results.filter(r => r.ok).length ?? 0);
   const skipped = $derived(receipt?.results.filter(r => r.cancelled).length ?? 0);
   const valid = $derived(!!plan && !invalid && store.matches(plan));
+  // Live listing changes keep the cleanup scope read-only until a rescan,
+  // even when the user explicitly queued the path from Browse.
+  const changed = $derived(!receipt && !!plan && plan.items.some(item => store.changeAffects(item.path)));
 
   export async function open(from: HTMLElement, showResult = false) {
     trigger = from;
@@ -50,7 +53,7 @@
   }
 
   async function submit() {
-    if (!plan || !valid || (permanent && !authorized)) return;
+    if (!plan || !valid || changed || (permanent && !authorized)) return;
     heading?.focus();
     await store.clean(plan, permanent);
     result = store.receipt?.review === plan;
@@ -83,6 +86,7 @@
         <strong class:danger={permanent}>{method} · ≈ {formatSize(plan.items.reduce((sum, f) => sum + f.size, 0))}</strong>
         {#if plan.merged}<p>{t('batch.merged', [plan.merged])}</p>{/if}
         {#if !valid && !store.cleaning}<p role="alert">{t('batch.invalid')}</p>{/if}
+        {#if changed && !store.cleaning}<p role="alert">{t('disk.changedSuggestions')}</p>{/if}
       {/if}
       <ul>
         {#each plan.items as item (item.path)}
@@ -90,7 +94,7 @@
           <li>
             <div>
               <b>{item.source === 'user' ? t('batch.manual') : item.safety === 'review' || !recyclable(item) ? t('sub.reviewBadge') : t('dash.comp.safe')}</b>
-              · {formatSize(item.size)} {item.isDir ? '· ' + t('batch.recursive') : ''}
+              · {formatSize(item.size)} {item.isDir ? '· ' + t('batch.recursive') : ''}{store.changeAffects(item.path) ? ' · ' + t('disk.changed') : ''}
               <p dir="auto">{item.path}</p>
               {#if outcome}
                 <strong class:danger={!outcome.ok && !outcome.cancelled}>{outcome.ok ? '✓ ' + method : tr(outcome.error || (outcome.cancelled ? 'err.cleanupCancelled' : 'err.deleteNotConfirmed'))}</strong>
@@ -130,7 +134,7 @@
           <button class="btn btn-quiet" onclick={() => dialog.close()}>{receipt ? t('common.close') : t('common.cancel')}</button>
           {#if !receipt}
             <button class="btn execute" class:btn-danger={permanent} class:btn-primary={!permanent}
-              disabled={!valid || (permanent && !authorized) || (!permanent && plan.items.some(item => !recyclable(item)))}
+              disabled={!valid || changed || (permanent && !authorized) || (!permanent && plan.items.some(item => !recyclable(item)))}
               onclick={submit}>{method} · {count}</button>
           {/if}
         {/if}
