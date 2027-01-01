@@ -586,8 +586,8 @@
         <button type="button" class="status-link" onclick={deselectAllSmart}>{t('sub.deselectAll')}</button>
       </span>
     {/if}
-    <button type="button" class="sp-confirm" disabled={!store.canClean || !queue.length || queue.some(item => !store.eligible(item.path))}
-      title={queue.length && (!store.canClean || queue.some(item => !store.eligible(item.path))) ? t('batch.readonly') : undefined}
+    <button type="button" class="sp-confirm" disabled={!store.canReview || !queue.length}
+      title={queue.length && !store.canReview ? t('batch.readonly') : undefined}
       onclick={e => review.open(e.currentTarget)}>
       {queue.length ? t('batch.review', [queue.length]) + ' · ≈ ' + formatSize(queue.reduce((n, f) => n + f.size, 0)) : t('sub.noSelected')}
     </button>

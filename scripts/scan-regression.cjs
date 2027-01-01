@@ -8,12 +8,13 @@ const klass = file.statements.find(n => n.name?.text === 'AppStore');
 const methods = ['currentNode', 'parentNodeOf', 'MAX_CACHED_TREE_NODES', 'cacheNode', 'touch',
   'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries', 'sortedDirectories', 'listEntries',
   'changeAffects', 'noteChanges',
-  'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'queueable', 'canQueue', 'isProtected'];
+  'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'canManualClean', 'isManualFinding', 'canReview', 'awaitingVerification', 'partialScan', 'restricted', 'eligible', 'queueable', 'canQueue', 'isProtected'];
 const src = `${['changeIndex','changeKey','stripTrailingSlash','parentPathOf'].map(
   m=>file.statements.find(n=>n.name?.text===m).getText(file)).join('\n')}
 class Store {
   changes=changeIndex([]);findings=[];selectedIds=new Set();
   progress={}; skippedPaths=[]; permissionRequests=[]; protectedPaths=[]; scopePath='/Synthetic/Large';
+  stale=false; changeGap=false; uncertainEpoch=null;
   nodeByPath=new Map();childIds=new Map();settledChildren=new Set();
   scanEpoch=1;currentFiles=[];scanStopWaiters=new Map();generation=1;childSeq=0;
   volumes=[{id:'new',mountPoint:'/'}];refreshCurrentFiles(){} watchCurrentDir(){}
@@ -116,26 +117,54 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
     assert(!changed.cleaning && !changed.receipt);
   }
   console.log('partial, stale, unverified, changed batch and method blocked');
-  // Manual Browse queueing is allowed before/without a clean scan, while the
-  // review itself stays gated by canClean.
-  const idle = new Store();
-  Object.assign(idle, { scanPhase: 'idle', analysisPhase: 'pending', scanEpoch: 0,
-    candidates: [{ path: '/Synthetic/Large/sample.tmp', size: 4096, fingerprint: '1:10' }] });
+  // Manual Browse queueing and manual-only review are allowed before/without
+  // a clean scan, while automatic findings and rebuilding states stay gated.
+  const manual = { path: '/Synthetic/Large/sample.tmp', size: 4096, fingerprint: '1:10',
+    source: 'user', kind: 'userMarked', safety: 'review' };
+  const auto = { path: '/Synthetic/Large/cache', size: 4096, fingerprint: '1:11',
+    source: 'rule:dir.cache', kind: 'cacheDirectory', safety: 'review' };
+  const manualStore = (extra = {}) => Object.assign(new Store(), {
+    scanPhase: 'idle', analysisPhase: 'pending', scanEpoch: 0, candidates: [manual], ...extra });
+  const idle = manualStore();
   assert(idle.canQueue);
   assert(!idle.canClean);
-  assert.equal(idle.review(), null);
-  idle.cleaning = true;
-  assert(!idle.canQueue);
-  idle.cleaning = false;
-  idle.scanPhase = 'scanning';
-  assert(!idle.canQueue);
-  idle.scanPhase = 'completed';
-  idle.analysisPhase = 'ready';
-  idle.analysisBusy = true;
-  assert(!idle.canQueue);
-  idle.analysisBusy = false;
-  assert(idle.canQueue);
-  console.log('idle queueing allowed; review/cleanup and rebuilding states stay gated');
+  assert(idle.canReview);
+  const manualPlan = idle.review();
+  assert(manualPlan && manualPlan.purpose === 'manual' && manualPlan.epoch === 0);
+  assert(idle.matches(manualPlan));
+  // Automatic suggestions and mixed queues still require canClean.
+  const autoOnly = manualStore({ candidates: [auto] });
+  assert(!autoOnly.canReview && autoOnly.review() === null);
+  const mixed = manualStore({ candidates: [manual, auto] });
+  assert(!mixed.canReview && mixed.review() === null);
+  // Live changes affecting the marked path still block manual review.
+  const changed = manualStore();
+  changed.noteChanges(['/Synthetic/Large/sample.tmp/sub']);
+  assert(!changed.canReview && changed.review() === null);
+  // Scanning, cleaning, analysis replacement, stale/unknown watcher and quick
+  // view states block manual review as well as queueing.
+  const cleaning = manualStore({ cleaning: true });
+  assert(!cleaning.canQueue && !cleaning.canReview && cleaning.review() === null);
+  const scanning = manualStore({ scanPhase: 'scanning' });
+  assert(!scanning.canQueue && !scanning.canReview && scanning.review() === null);
+  const analysisBusy = manualStore({ scanPhase: 'completed', analysisPhase: 'ready', analysisBusy: true });
+  assert(!analysisBusy.canQueue && !analysisBusy.canReview && analysisBusy.review() === null);
+  const watcherStale = manualStore({ stale: true });
+  assert(!watcherStale.canReview && watcherStale.review() === null);
+  const gap = manualStore({ changeGap: true });
+  assert(!gap.canReview && gap.review() === null);
+  const uncertain = manualStore({ uncertainEpoch: 0 });
+  assert(uncertain.awaitingVerification);
+  assert(!uncertain.canReview && uncertain.review() === null);
+  // A completed scan keeps the existing formal batch shape.
+  const ready = manualStore({ scanPhase: 'completed', analysisPhase: 'ready', scanEpoch: 1 });
+  assert(ready.canClean && ready.canReview);
+  assert.equal(ready.review().purpose, 'formal');
+  // Manual cleaning requires the exact plan to still match store state.
+  const wrongPurpose = { ...manualPlan, purpose: 'preview' };
+  await idle.clean(wrongPurpose, false);
+  assert(!idle.cleaning && !idle.receipt);
+  console.log('idle manual review allowed; auto, live-change, concurrent and rebuilding states stay gated');
   const s=new Store();
   s.handleBatch(batch(rows(2)));
   const first=s.loadChildren('/',true), second=s.loadChildren('/',true);

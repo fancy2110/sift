@@ -458,8 +458,31 @@ class AppStore {
     return !this.quickView && !this.cleaning && !this.scanning && !this.analysisBusy;
   }
 
+  /**
+   * Manual-only batches do not need a completed scan: each item carries the
+   * fingerprint captured by `mark_path` and is re-verified immediately before
+   * removal. Concurrency and uncertainty states still block review, and
+   * non-manual recommendations remain gated by `canClean`.
+   */
+  get canManualClean() {
+    return this.canQueue && !this.changeGap && !this.stale &&
+      !this.awaitingVerification && !!this.scopePath;
+  }
+
   eligible(path: string) {
     return this.queueable(path) && !this.changeAffects(path);
+  }
+
+  private isManualFinding(item: Finding) {
+    return item.source === 'user' && item.kind === 'userMarked' && item.safety === 'review';
+  }
+
+  /** Whether the current queue can be opened in the review dialog. */
+  get canReview() {
+    const candidates = this.candidates;
+    if (!candidates.length || candidates.some(item => !this.eligible(item.path))) return false;
+    if (this.canClean) return true;
+    return this.canManualClean && candidates.every(item => this.isManualFinding(item));
   }
 
   get safeItems() {
@@ -468,10 +491,13 @@ class AppStore {
 
   review(): Review | null {
     const candidates = this.candidates;
-    if (!this.canClean || !candidates.length || candidates.some(item => !this.eligible(item.path))) return null;
+    if (!candidates.length || candidates.some(item => !this.eligible(item.path))) return null;
+    const manual = candidates.every(item => this.isManualFinding(item));
+    if (!this.canClean && !(this.canManualClean && manual)) return null;
     const items = uniqueTargets(candidates);
-    return { purpose: 'formal', epoch: this.scanEpoch, revision: this.revision, setting: this.cleanupMethod,
-      root: this.scopePath!, items: $state.snapshot(items), merged: candidates.length - items.length };
+    return { purpose: this.canClean ? 'formal' : 'manual', epoch: this.scanEpoch, revision: this.revision,
+      setting: this.cleanupMethod, root: this.scopePath!, items: $state.snapshot(items),
+      merged: candidates.length - items.length };
   }
 
   matches(review: Review) {
@@ -2392,7 +2418,7 @@ class AppStore {
   // ---- deletion ----
 
   async clean(review: Review, permanent: boolean) {
-    if (this.quickView || !review || review.purpose !== 'formal' || !this.matches(review) || (permanent && review.setting !== 'delete') ||
+    if (this.quickView || !review || (review.purpose !== 'formal' && review.purpose !== 'manual') || !this.matches(review) || (permanent && review.setting !== 'delete') ||
         (!permanent && review.items.some(item => !recyclable(item)))) return;
     const targets = review.items;
     const method = permanent ? 'delete' : 'trash';
@@ -2475,7 +2501,8 @@ class AppStore {
       }
       void dirSizeDebit(debits);
     }
-    this.selectedIds = new Set(this.canClean ? targets.filter(item => cancelledPaths.has(item.path))
+    const keepCancelled = this.canClean || review.purpose === 'manual';
+    this.selectedIds = new Set(keepCancelled ? targets.filter(item => cancelledPaths.has(item.path))
       .map(item => item.id) : []);
   }
 

@@ -3,7 +3,7 @@ import type { DeleteResultItem } from './ipc';
 
 export type Method = 'trash' | 'delete';
 export interface Review {
-  purpose: 'formal';
+  purpose: 'formal' | 'manual';
   epoch: number;
   revision: number;
   root: string;

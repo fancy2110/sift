@@ -98,13 +98,14 @@ function idleFixture() {
     assert.deepEqual(await act(() => ({ path: test.marked[0].path, bytes: test.marked[0].bytes })),
       { path: '/Synthetic/Small/Folder', bytes: 8361411072 });
     assert.match(await confirm.innerText(), /复核 1 项/);
-    assert.equal(await confirm.isDisabled(), true);
-    assert.match(await confirm.getAttribute('title'), /只读/);
-    assert.equal(await confirm.getAttribute('aria-disabled'), null);
+    // A manual-only queue can be reviewed without a finished scan.
+    assert.equal(await confirm.isDisabled(), false);
+    assert.equal(await confirm.getAttribute('title'), null);
 
     await addBtn('a').click();
     await row('a').locator('.fx-act-on').waitFor();
     assert.match(await confirm.innerText(), /复核 2 项/);
+    assert.equal(await confirm.isDisabled(), false);
 
     // Removing a queued path works in the same idle state, and re-adding is idempotent.
     await addBtn('a').click();
@@ -117,10 +118,14 @@ function idleFixture() {
     await row('a').locator('.fx-act-on').waitFor({ state: 'detached' });
     assert.match(await confirm.innerText(), /复核 1 项/);
 
-    // Review stays read-only: the disabled control opens no dialog or cleanup.
-    const box = await confirm.boundingBox();
-    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-    assert.equal(await page.locator('dialog[open]').count(), 0);
+    // Manual review opens without a scan; this script only inspects the plan.
+    await confirm.click();
+    const dialog = page.locator('dialog[open]');
+    await dialog.waitFor();
+    assert.match(await dialog.innerText(), /Folder/);
+    assert.equal(await dialog.locator('.execute').isDisabled(), false);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
     assert.deepEqual(await act(() => test.forbidden), []);
 
     // Refresh triggers a forced listing read and a cold verification ticket,
@@ -147,15 +152,21 @@ function idleFixture() {
     }), after.ticket);
     await meta().filter({ hasText: '待核实' }).waitFor();
 
-    // Even after a bounded failed verification refresh, queued state and adding work.
+    // Even after a bounded failed verification refresh, queued state, adding
+    // and manual review keep working.
     assert.equal(await addBtn('Other').isDisabled(), false);
     await addBtn('Other').click();
     await row('Other').locator('.fx-act-on').waitFor();
     assert.match(await confirm.innerText(), /复核 2 项/);
-    assert.equal(await confirm.isDisabled(), true);
+    assert.equal(await confirm.isDisabled(), false);
+    await confirm.click();
+    await dialog.waitFor();
+    assert.match(await dialog.innerText(), /Other/);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
 
     assert.deepEqual(errors, []);
-    console.log('idle/unverified queue add, remove, count, read-only review and refresh OK');
+    console.log('idle/unverified queue add, remove, count, manual review and refresh OK');
   } finally {
     await browser.close();
   }

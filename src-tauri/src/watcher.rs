@@ -1070,7 +1070,12 @@ fn watch_job(
                     // Draining edits queued during a scan must not discard the
                     // analysis tree before the UI even gets to analyze it.
                     // Only direct listings belong here, never ancestor sums.
-                    if access_changed || !folders.note_changed_dirs(&changed_dirs) {
+                    let recorded = if cold.is_some() && epoch == 0 {
+                        folders.note_baseline_dirs(&changed_dirs)
+                    } else {
+                        folders.note_changed_dirs(&changed_dirs)
+                    };
+                    if access_changed || !recorded {
                         folders.mark_analysis_invalid(true);
                         manager.invalidate_analysis();
                     }

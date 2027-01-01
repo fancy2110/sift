@@ -286,6 +286,12 @@ pub struct FolderIndex {
     // Direct listings changed since the scan. Never use an old verdict for
     // a changed subtree or for an ancestor which would remove it recursively.
     changed_dirs: Mutex<BTreeSet<PathBuf>>,
+    /// Diffs found by an epoch-zero cold verification against the persisted
+    /// snapshot. They block unattended cleanup (`has_changed_dirs`) but are
+    /// not live changes relative to a path the user just marked from the
+    /// current listing; explicit manual cleanup relies on the mark-time
+    /// fingerprint plus the live revision gate for those.
+    baseline_dirs: Mutex<BTreeSet<PathBuf>>,
     audit_unknown: AtomicBool,
     ack_errors: AtomicU64,
     rejected: Mutex<HashSet<String>>,
@@ -339,6 +345,7 @@ impl Default for FolderIndex {
         Self {
             analysis_invalid: AtomicBool::new(false),
             changed_dirs: Default::default(),
+            baseline_dirs: Default::default(),
             audit_unknown: AtomicBool::new(false),
             ack_errors: AtomicU64::new(0),
             listings: Mutex::new(HashMap::new()),
@@ -388,6 +395,7 @@ impl FolderIndex {
     }
     pub fn has_changed_dirs(&self) -> bool {
         !self.changed_dirs.lock().unwrap().is_empty()
+            || !self.baseline_dirs.lock().unwrap().is_empty()
     }
     pub fn review_blocked(&self) -> bool {
         self.audit_unknown.load(Ordering::Acquire) || self.analysis_invalid.load(Ordering::Acquire)
@@ -395,9 +403,12 @@ impl FolderIndex {
     pub fn reset_analysis_scope(&self) {
         self.mark_analysis_invalid(true);
         self.changed_dirs.lock().unwrap().clear();
+        self.baseline_dirs.lock().unwrap().clear();
     }
     pub fn changed_dirs(&self) -> Vec<PathBuf> {
-        self.changed_dirs.lock().unwrap().iter().cloned().collect()
+        let mut dirs: BTreeSet<PathBuf> = self.changed_dirs.lock().unwrap().clone();
+        dirs.extend(self.baseline_dirs.lock().unwrap().iter().cloned());
+        dirs.into_iter().collect()
     }
     /// The caller holds the scan generation gate. Fall back to a global
     /// invalidation if the bounded change history cannot cover every edit.
@@ -413,6 +424,23 @@ impl FolderIndex {
                 return false;
             }
             changed.insert(path.to_owned());
+        }
+        true
+    }
+    /// Record a cold epoch-zero listing diff. It still blocks unattended
+    /// cleanup, but `overlaps_change` stays reserved for live changes.
+    pub fn note_baseline_dirs(&self, dirs: &[String]) -> bool {
+        let mut baseline = self.baseline_dirs.lock().unwrap();
+        for dir in dirs {
+            let path = Path::new(dir);
+            if baseline.contains(path) {
+                continue;
+            }
+            if baseline.len() >= 4096 {
+                self.mark_analysis_invalid(true);
+                return false;
+            }
+            baseline.insert(path.to_owned());
         }
         true
     }
@@ -448,6 +476,22 @@ impl FolderIndex {
             .filter(|path| std::path::Path::new(path).starts_with(root))
             .cloned()
             .collect()
+    }
+
+    /// Whether `path` is a rejected directory, contains one, or sits inside
+    /// one. Manual cleanup is scoped to the explicitly marked target, so an
+    /// unrelated rejected branch elsewhere under the scope must not block it,
+    /// while touching any part of a rejected branch still does.
+    pub fn rejected_conflicts(&self, path: &std::path::Path) -> bool {
+        let _view = self.visibility.read().unwrap();
+        self.rejected
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|rejected| {
+                let rejected = std::path::Path::new(rejected);
+                rejected.starts_with(path) || path.starts_with(rejected)
+            })
     }
 
     /// Whether any directory under `root` is currently rejected. Does not

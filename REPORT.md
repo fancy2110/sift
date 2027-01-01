@@ -1,3 +1,39 @@
+# Sift #424 修复 · 未扫描/待核实状态下手动项无法复核与清理
+
+2027-01-01，分支 `fancy2110/cleanup-manual-review`，基线 `main 7fadd0a`（Sift 1.0.2）。只读核对了运行中的 dev 现场，未触碰 PID 38598 / cargo-tauri / vite 与 `/Users/xiaocy/Library/Application Support/Sift`；仅本地提交，未推送、开 PR、合并、打标签或发布。
+
+## 根因
+
+- 现场底栏 `复核 3 项 · ≈ 6.9 GB` 的禁用与悬停提示 `batch.readonly`（“只读，请恢复权限或完整扫描可读范围”）来自 `src/views/SubPageView.svelte`：按钮 `disabled={!store.canClean || !queue.length || queue.some(item => !store.eligible(item.path))}`。重启后未扫描：`store.scanPhase === 'idle'`、`store.scanEpoch === 0`、`analysisPhase === 'pending'`，浏览页 `focusExplorer` 在无扫描时又置 `explorerUnverified=true` 进入 `partialScan`，因此 `canClean`（`src/lib/store.svelte.ts`）恒为 false。
+- `store.review()` 第一行要求 `this.canClean`，否则返回 null；`src/lib/ipc.ts` 又只接受 `purpose === 'formal' && epoch > 0`；所以 7fadd0a 只把浏览页 `+`/移出队列拆成 `canQueue` 后，手动项仍不能复核。
+- 后端同样没有“未扫描手动清理”的路径：`src-tauri/src/analyze.rs::clean_paths` 先要求 `ReviewedBatch::admitted`（`purpose.formal(epoch)` 且 `manager.cleanup_ready(epoch)` 且 `last_root == root`，epoch 0 必失败）、`watch.stale == false && watch.revision == batch.revision`、`cleanup_scope_verified`（root `exact && verified`、无 rejected、`!review_blocked()`），再 `validate` 要求 `item.epoch == batch.epoch`；`perform_cleanup_with` 对 reviewed 批次还以整范围 `review_blocked()`/`overlaps_change` 阻断。实际 dev 启动后 `manager.epoch() == 0`、`last_root == None`、持久化索引无法证明 `exact && verified`，即使只去掉前端门禁，执行仍会被 `home.scan.outdated` 拦下。
+
+## 修复
+
+- `src/lib/store.svelte.ts`：新增 `canManualClean`（`canQueue && !changeGap && !stale && !awaitingVerification && scopePath`）与 `isManualFinding`（`source === 'user' && kind === 'userMarked' && safety === 'review'`）。`canReview` 与 `review()` 现在：所有候选项仍须通过 `eligible(path)`（路径策略 + `!changeAffects`）；`canClean` 时返回既有 `purpose: 'formal'`；否则仅当全部候选项都是手动项且 `canManualClean` 时返回 `purpose: 'manual'`（epoch 可为 0）。自动建议项或手动+自动混合队列在 `!canClean` 时保持 null/禁用。`clean()` 接受 `manual`，并在取消批次时对 manual 保留“未处理”项的选中状态（与 formal 一致）。
+- `src/views/SubPageView.svelte`：底栏复核按钮改用 `store.canReview`，非手动/受 live-change 影响/扫描中等仍显示原只读 title。`CleanupReview.svelte` 未放宽：打开、逐项展示、执行、停止/取消、失败/待核实回执沿用既有流程；`matches()` 仍校验整份复核快照（含 purpose/epoch/revision/root/setting/items）。
+- `src/lib/review.ts`、`src/lib/ipc.ts`、`src/lib/mock/backend.ts`：`Review.purpose` 增加 `'manual'`；`cleanPaths` 仅允许 formal（epoch > 0）或 manual（epoch ≥ 0）且 < 2^52；mock 同步接受 manual。
+- `src-tauri/src/quick_view.rs`：`ScanPurpose` 增加 `Manual`（serde `"manual"`），`formal()` 仍只匹配 `Formal`。
+- `src-tauri/src/analyze.rs`：`clean_paths` 为 manual 增加独立准入：`manual_admitted` 要求 `purpose == Manual`、epoch 在合法范围、root 为绝对路径且属于当前卷挂载点或 `manager.last_root()`、当前无运行中扫描/无 quick preview、`watch.stale == false` 且 `watch.revision == batch.revision`。`validate_manual` 要求每项都在 `last_report`、必须来自 `mark_path`（`kind_token == "userMarked"` 且 `Safety::Review`、reviewed safety 为 `review`）、`item.epoch == manager.epoch()`、指纹/size/isDir/identity 一致、路径在 root 内且不等于 root、无 `..`、不嵌套、不受 `protected_paths` 保护/包含保护目录；随后仍校验 `folders.overlaps_change(path)` 与新增的 `folders.rejected_conflicts(path)`。`perform_cleanup_with` 增加 `manual_review`：manual 不使用整范围 `review_blocked()` 门禁（否则未扫描冷验证不完整/持久化审计未知会永久阻断），但仍执行整批预检、`overlaps_change`、目标相关 rejected 冲突检查、`still_describes_report_item`、`object_identity`、`classify_with_permissions` 与“任一对象变化则整批不删”的既有语义；formal/automatic 分支代码语义不变。
+- `crates/sift-store/src/folders.rs`、`src-tauri/src/watcher.rs`：新增 `rejected_conflicts(path)`（目标本身/祖先/后代与 rejected 相交）；并把 epoch 0 冷验证相对持久化快照的 diff 记入 `baseline_dirs`（仍计入 `has_changed_dirs()` 以阻断无人值守/自动清理，但不进入 `overlaps_change()`），避免重启后“上次记录”与当前目录的正常差异把所有手动项因祖先变更永久判为只读；扫描 epoch ≥1 的冷/热变更与 epoch 0 的非冷实时变更仍走原 `changed_dirs`/`overlaps_change`。
+- 测试：`scripts/manual-clean-unscanned.cjs` 新增真实浏览器回归，覆盖“未扫描/待核实 + 手动加入 3 个文件夹（含子目录合并）→ 复核可用 → 弹窗 → `clean_paths` 收到 `purpose:manual/epoch:0/root/revision/指纹/路径` → 成功/失败/取消回执与计数/状态同步”，以及受保护路径、拒绝目录、bundle 限制；`scripts/folder-add-idle.cjs`、`scripts/scan-regression.cjs` 更新为新语义并断言自动项/混合队列/live-change/扫描中/cleaning/analysisBusy/stale/changeGap/待核实状态仍阻断。后端新增 manual 校验、准入、执行与 rejected 冲突单测。
+
+## 验证
+
+- `pnpm check`：0 错误、0 警告，八语各 640 键一致。
+- `pnpm build`：通过（主分块 583.91 kB，>500 kB 提示为既有）。
+- `CARGO_TARGET_DIR="$PWD/target" cargo test --workspace --locked`：通过，543 passed、0 failed、15 ignored（sift 116、sift-analyze 110、sift-apps 20、sift-core 60、sift-monitor 35+4、sift-platform 25、sift-scan 33、sift-store 137+3）；含新增 manual 批次、冷验证 baseline、rejected 冲突单测。
+- 浏览器（隔离 `NODE_PATH` 的 playwright-core）：`manual-clean-unscanned.cjs`、`folder-add-idle.cjs`、`folder-add.cjs`、`scan-regression.cjs`、`cleanup-review.cjs`、`scan-feedback.cjs`、`scan-switch.cjs`、`smart-scan-status.cjs`、`quick-view.cjs`、`rejected-summary.cjs`、`scan-restore.cjs`、`window-interaction.cjs`、`ai-settings.cjs` 全部退出码 0。
+- `git diff --check` 通过。
+
+## 安全依据、残余风险与待决策点
+
+- **安全依据**：manual 批次是独立通道，后端二次校验 `userMarked + Review` 来源，自动建议项绝不可能走 manual；formal 自动项仍完全依赖 `canClean`、`cleanup_scope_verified`、`review_blocked`、revision/overlap 与 `admitted`。manual 仍保留 live-change/overlap、revision/stale、指纹/身份/权限实时复核、受保护路径、嵌套卷/根路径、bundle（`mark_path` 既有拒绝）、拒绝目录冲突与“整批预检、任一变化整批不删”。未扫描时手动项以 `mark_path` 时刻指纹 + 删除前实时校验为准，允许整范围审计未知（冷验证不完整/无扫描）但目标本身未被变更或拒绝。
+- **残余风险**：未扫描（epoch 0）时 watcher 是针对当前浏览路径的浅层/有界验证，不是扫描后的递归持久监听；两次操作间若目录内部文件被原地改写且未改变父目录 mtime/ctime，目录指纹可能仍匹配（与既有手动目录清理一致，删除前仍会重验目录元数据与权限）。epoch 0 的冷验证 baseline diff 只阻断无人值守清理而不阻断刚标记的手动项，依赖 `mark_path` 指纹、revision/stale 与删除前实时复核；若冷验证后的实时 watcher 事件记录为 live `changed_dirs`，仍会阻断目标。持久化的 `rejected` 集合若含旧的临时拒绝项，可能保守阻止对包含它的祖先手动清理。`clean_paths` 以 `home.scan.outdated` 拒绝时前端沿用既有“结果待核实”回执（不自动重扫）；epoch 0 下按钮未订阅 live `changedDirs`，极端实时变更可能表现为执行时拒绝而非前置禁用。
+- **产品取舍**：未扫描手动删除沿用现有复核弹窗（逐项列出、体积、含全部子项、回收站/永久删除授权）而不新增额外确认层；已扫描且 `canClean` 成立时手动项仍走原 `formal` 批次；未扫描时复核的 `root` 为当前卷挂载点（scopePath）；一旦出现“结果待核实”回执或 `stale`，manual 复核保持禁用直到重新扫描/恢复稳定，与既有保守语义一致。是否需要为“目标包含拒绝子目录”提供更明确的前置文案、或把未扫描手动清理纳入可跨重启保留的队列，需 owner 决定。
+
+---
+
 # Sift #423 复测 · 重启后浏览页“加入清单”全部禁用
 
 2027-01-01，分支 `fancy2110/cleanup-folder-add-2`，基线 `main 20952c6`（Sift 1.0.2）。只读核对运行中的 dev（PID 38598 / 用户数据目录），未 kill/重启/修改或自动点击；未推送、开 PR、合并、打标签或发布。

@@ -933,7 +933,9 @@ export function createMockBackend(bus: EventBus): MockBackend {
         }
         case 'clean_paths': {
           const batch = args.batch as import('../review').Review & { permanent: boolean };
-          if (previewEpoch || batch.purpose !== 'formal' || batch.epoch >= 2 ** 52) { reject('err.deleteNotConfirmed'); break; }
+          if (previewEpoch || (batch.purpose !== 'formal' && batch.purpose !== 'manual') ||
+              batch.epoch < 0 || batch.epoch >= 2 ** 52 ||
+              (batch.purpose === 'formal' && batch.epoch === 0)) { reject('err.deleteNotConfirmed'); break; }
           const paths = batch.items.map(item => item.path);
           const results = paths.map((path) => {
             // The mock cancel flag is only true for the batch that follows a
