@@ -86,6 +86,12 @@ impl StorePaths {
     }
 
     /// Compact, compressed snapshot of the Store’s file tree/listings/sizes.
+    ///
+    /// Legacy recovery source: since the index is served from SQLite
+    /// continuously, snapshots are no longer rewritten while spilled and are
+    /// only read when the SQLite index is empty/unusable. A populated index
+    /// removes a leftover snapshot at startup because it would stay stale
+    /// forever (observed at ~175 MiB) and is not the live read model.
     pub fn tree_snapshot(&self) -> PathBuf {
         self.root.join("tree.snapshot.gz")
     }

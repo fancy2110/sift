@@ -245,6 +245,13 @@ impl Store {
                     // Live index from a previous session: serve straight from
                     // it, no snapshot decode, no memory spike.
                     store.folders.enable_spilled(db);
+                    // The SQLite index is the durable source; once it holds
+                    // the tree the pre-SQLite snapshot is never read (and
+                    // `snapshot_if_dirty` refuses to rewrite it while
+                    // spilled). Remove the stale file instead of keeping a
+                    // ~175 MiB unfreshened fallback forever.
+                    let _ = std::fs::remove_file(paths.tree_snapshot());
+                    let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
                 }
                 None => {
                     // No usable index at all: memory mode until the next
@@ -1088,5 +1095,39 @@ mod tests {
         assert_eq!(store.dismissed_findings().len(), 1);
         store.set_finding_dismissed(key, false);
         assert!(store.dismissed_findings().is_empty());
+    }
+
+    #[test]
+    fn populated_folder_index_removes_stale_tree_snapshot() {
+        let paths = temp_paths("snapshot-cleanup");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let db_path = paths.folder_index_db();
+        {
+            let db = crate::folder_db::FolderDb::open(&db_path).unwrap();
+            db.upsert_nodes(vec![crate::folder_db::NodeRow {
+                path: "/a".into(),
+                parent: Some("/".into()),
+                is_dir: true,
+                purpose: None,
+            }]);
+            db.upsert_sizes(vec![crate::folder_db::SizeRow {
+                path: "/a".into(),
+                size: 7,
+                exact: true,
+                verified: true,
+                at_ms: 1,
+                direct_files: 0,
+            }]);
+            assert!(db.commit_pending());
+        }
+        let snapshot = paths.tree_snapshot();
+        std::fs::write(&snapshot, b"stale snapshot").unwrap();
+        let (store, _) = Store::open(paths.clone());
+        assert!(
+            !snapshot.exists(),
+            "a populated SQLite index supersedes the stale snapshot"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(paths.root());
     }
 }

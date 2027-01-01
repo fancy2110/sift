@@ -2263,6 +2263,20 @@ impl FolderIndex {
         ok
     }
 
+    /// Run one synchronous maintenance pass against the SQLite runtime index:
+    /// prune stale/orphan rows + expired live listings, truncate the WAL, and
+    /// (when `force_vacuum` or the freelist thresholds are met) VACUUM.
+    /// Returns `None` when the index is still memory-only.
+    pub fn maintain(&self, force_vacuum: bool) -> Option<crate::folder_db::MaintenanceReport> {
+        let _gate = self.spill.gate.lock().unwrap();
+        if !self.is_spilled() {
+            return None;
+        }
+        self.flush_pending();
+        let db = self.db()?;
+        db.maintain(force_vacuum).into()
+    }
+
     /// Flush any buffered writes before a read or a recompute touches the
     /// store, so a just-written row is visible to a SQLite query.
     fn flush_pending(&self) {

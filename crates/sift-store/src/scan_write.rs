@@ -150,8 +150,14 @@ impl FolderIndex {
         if !self.commit_revision() && !self.commit_revision() {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // A background maintenance pass (VACUUM) holds the write lock; stop it
+        // cleanly before opening the scan's long write transaction.
+        if let Some(db) = self.db() {
+            db.preempt_maintenance();
+        }
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA synchronous=NORMAL;PRAGMA cache_size=-1024;PRAGMA temp_store=FILE;
+            PRAGMA journal_size_limit=67108864;
             BEGIN IMMEDIATE; CREATE TEMP TABLE seen(parent TEXT,child TEXT,PRIMARY KEY(parent,child)) WITHOUT ROWID;")?;
         let start = Instant::now();
         let keys = |sql: &str| -> Result<HashSet<String>> {
@@ -338,10 +344,15 @@ impl ScanWrite<'_> {
             Some(observed) if observed != root => return Err(rusqlite::Error::InvalidQuery),
             Some(_) => {}
         }
-        self.finish()
+        self.finish_with_root(Some(root.to_owned()))
     }
 
-    pub fn finish(mut self) -> Result<ScanMetrics> {
+    pub fn finish(self) -> Result<ScanMetrics> {
+        let root = self.root.clone();
+        self.finish_with_root(root)
+    }
+
+    fn finish_with_root(mut self, scope_root: Option<String>) -> Result<ScanMetrics> {
         if self.failed || !self.pending.is_empty() {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -352,6 +363,32 @@ impl ScanWrite<'_> {
             crate::folder_db::refresh_scan_ancestors(&self.conn, Path::new(root))?;
         }
         self.metrics.recompute_ns = t.elapsed().as_nanos() as u64;
+        // Record the completed scope so maintenance can prune rows left by a
+        // previous root and infer stale rows. Rejected entries under this root
+        // that this scan did not re-report are leftovers from older sessions;
+        // they must not keep blocking cleanup forever.
+        if let Some(root) = &scope_root {
+            self.conn.execute(
+                "INSERT INTO meta(key,value) VALUES('root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [root],
+            )?;
+            self.conn.execute(
+                "INSERT INTO meta(key,value) VALUES('scan_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [self.now.to_string()],
+            )?;
+            let trimmed = root.trim_end_matches(std::path::MAIN_SEPARATOR);
+            let prefix = format!("{trimmed}{}", std::path::MAIN_SEPARATOR);
+            self.conn.execute(
+                "DELETE FROM live WHERE rejected=1 AND at_ms < ?1\n\
+                 AND (path=?2 OR substr(path,1,?3)=?4)",
+                params![
+                    self.now,
+                    root,
+                    prefix.chars().count() as i64,
+                    prefix
+                ],
+            )?;
+        }
         let idx = self.index;
         let _view = idx.visibility.write().unwrap();
         let _gate = idx.spill.gate.lock().unwrap();
@@ -367,6 +404,12 @@ impl ScanWrite<'_> {
         self.conn.execute_batch("COMMIT")?;
         self.metrics.commits = 1;
         self.metrics.commit_ns = t.elapsed().as_nanos() as u64;
+        // Best effort: a long scan commits a large WAL; truncate it now when
+        // no other connection is holding the write lock. The idle worker
+        // maintenance retries if this returns busy.
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         idx.evict_scan_cache();
         for (path, rows) in self.warm.listings {
             idx.cache_listing(
@@ -726,5 +769,71 @@ mod tests {
         w.sized(root, 0, true).unwrap();
         w.finish().unwrap();
         assert_eq!(open(&path).size(&b).size, None);
+    }
+
+    #[test]
+    fn finish_records_scope_and_drops_stale_rejected_rows() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        assert!(index.commit_revision());
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/b/old',1,NULL,1,1);",
+            )
+            .unwrap();
+        }
+        let root = "/a";
+        let mut page = listing(root);
+        page.dir_count = 1;
+        page.entries.push(sift_core::DirectoryEntry::new(
+            page.key,
+            "current",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        let mut w = index.begin_scan().unwrap().unwrap();
+        w.listed(&page).unwrap();
+        w.sized(root, 0, true).unwrap();
+        w.reject("/a/current").unwrap();
+        w.finish_for_root(root).unwrap();
+
+        let c = Connection::open(&db).unwrap();
+        let meta = |key: &str| -> Option<String> {
+            c.query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        assert_eq!(meta("root").as_deref(), Some("/a"));
+        assert!(meta("scan_at").is_some());
+        let rejected = |path: &str| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [path],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rejected("/a/old"), 0, "stale rejected row under scope goes");
+        assert_eq!(
+            rejected("/a/current"),
+            1,
+            "a rejection reported by this scan stays"
+        );
+        assert_eq!(rejected("/b/old"), 1, "outside scope waits for prune");
+
+        let report = index.maintain(true).expect("spilled index");
+        assert!(report.prune_applied);
+        assert_eq!(rejected("/b/old"), 0, "out-of-scope rejected row pruned");
+        assert_eq!(rejected("/a/current"), 1);
+        assert!(index.get_node("/a/current").is_some());
     }
 }
