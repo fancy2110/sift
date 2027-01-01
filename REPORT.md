@@ -1,3 +1,40 @@
+# Sift #423 复测 · 重启后浏览页“加入清单”全部禁用
+
+2027-01-01，分支 `fancy2110/cleanup-folder-add-2`，基线 `main 20952c6`（Sift 1.0.2）。只读核对运行中的 dev（PID 38598 / 用户数据目录），未 kill/重启/修改或自动点击；未推送、开 PR、合并、打标签或发布。
+
+## 现场证据与根因
+
+- 现场：`/Users/xiaocy` 131 行与 `/Users/xiaocy/Documents/fancy2110` 15 行的所有“加入清单”按钮都是 `disabled`；底部显示“上次记录，待核实 · 131 项 · ≥ 642.5 GB”“按大小降序排列 · 尚未扫描”；切 tab 正常；坐标点击 `+` 无反应；点击刷新图标无可见变化。
+- 直接根因：`src/lib/components/ExplorerColumns.svelte:374` 的 `+` 禁用条件包含 `!store.canClean`；`store.canClean`（`src/lib/store.svelte.ts:430`）要求 `scanPhase === 'completed' && scanEpoch > 0 && analysisPhase === 'ready' && !analysisStale && !partialScan && !changeGap && ...`。应用重启后 `init()` 只订阅当前扫描；后端没有运行中扫描（epoch 0）时 `scanPhase` 保持 `'idle'`（`home.scan.idle` = “尚未扫描”），`analysisPhase` 保持 `'pending'`，因此 `canClean` 恒为 false，所有行（文件夹与文件、所有路径）同时被禁用。`toggleExplorerCandidate`、`addManualCandidate`、`toggleSelected` 也用 `canClean` 短路，即使单独去掉按钮 disabled 也无法真正加入/移出队列。
+- 与上一轮 `20952c6` 的关系：上一轮只把路径策略拆成 `queueable()`，让受 live-change 影响但已完成扫描的条目可加入；浏览页仍以 `canClean` 为总闸，新增的 `folder-add.cjs` 夹具也先启动并完成了 `fast` 扫描（`canClean=true`），没有覆盖重启后未扫描/待核实现场，所以现场仍然全部禁用。
+- “上次记录，待核实”的来源：打开浏览页 `openExplorer(live=false)` → `focusExplorer`（`store.svelte.ts:1681`）在 `!scanEpoch && !scanning && !browserMode` 时置 `explorerUnverified=true`；列表来自后端持久化 FolderIndex 的缓存（`src-tauri/src/explorer.rs` 的 `list_dir_entries`），此时 `pending=false`，footer 按 `explorer.unverified` 显示“待核实”，并非仍在读取。`explorerUnverified` 同时进入 `partialScan`，使 `canClean` 进一步为 false。
+- 刷新按钮为什么无可见效果：它没有被 guard。`ExplorerColumns` footer 刷新按钮 → `refreshExplorer(true)`（`store.svelte.ts:1865`）→ `openExplorer(live=true, force=true)`，同时触发 `list_dir_entries(force)` 与 `watch_fs(verify=ticket)`（`store.svelte.ts:1681/1693`）。后端 `watch_fs` 在 epoch 0 记录 cold 验证后返回（`src-tauri/src/watcher.rs:407`），watcher 执行有界 cold pass（`MAX_COLD_DIRS=128`、`MAX_COLD_ROWS=4096`、2 MiB / 500 ms，`watcher.rs:806-821, 919-921`）。`/Users/xiaocy` 含 Library 等大子树，128 个目录内必然 `complete=false` 并发出 `fs://revision.verification.complete=false`；前端 `applyRevision`（`store.svelte.ts:1355-1358`）置 `verifiedTicket=-1` 且保持 `explorerUnverified=true`，只有 `!pending && verifiedTicket === focusTicket`（`store.svelte.ts:1765`）才清除。因此刷新确实触发了目录重读与验证，但异步结束后仍是“待核实”；刷新不启动扫描，底部也仍是“尚未扫描”。本轮未放宽这一保守验证语义。
+
+## 修复
+
+- `src/lib/store.svelte.ts`：新增 `canQueue = !quickView && !cleaning && !scanning && !analysisBusy`，把“加入待删除清单”和“可复核/可清理”解耦。`toggleExplorerCandidate`、`addManualCandidate` 及 `markPath` 回包后的状态检查改用 `canQueue` + `queueable` + `rejected`，移除队列项 `toggleSelected` 也改用 `canQueue`；新增响应式 `analysisBusy` 在 `runAnalysis` 会替换 `findings/selectedIds` 期间阻止加入，并在 `resetScanState` 复位。`review()` 仍要求 `canClean && candidates.length && 全部 eligible`，#333 的 change/revision/指纹门禁与后端 `clean_paths` 校验未改；`queueable()` 的保护路径、嵌套卷、范围与根路径策略未改。
+- `src/lib/components/ExplorerColumns.svelte`：行内 `+` 的 disabled/title 改用 `canQueue`，保留 `explorerReading`、`queueable` 与 `quality === 'rejected'` 禁用。
+- `src/views/SubPageView.svelte`：队列非空但 `!canClean` 或含不可清理项时，底栏复核按钮仍禁用并显示只读 title，避免无反馈空操作。
+- `scripts/folder-add-idle.cjs`：新增真实浏览器 DOM 回归，复现“待核实 + 尚未扫描”（epoch 0、无扫描、listing `pending=false`，含 partial 文件夹、普通文件夹、文件与拒绝目录），覆盖加入/移除/计数/复核只读/刷新强制读取与 `verification.complete=false` 后仍可加入。
+- `scripts/scan-regression.cjs`：方法白名单加入 `canQueue`；新增 idle 可入队但 `review()` 返回 null，以及 cleaning/scanning/analysisBusy 阻断断言。
+
+## 验证
+
+- `pnpm check`：0 错误、0 警告，八语各 640 键一致。
+- `pnpm build`：通过（主分块 583.19 kB，>500 kB 提示为既有）。
+- `CARGO_TARGET_DIR="$PWD/target" cargo test --workspace --locked`：通过，539 passed、0 failed、15 ignored（sift 112、sift-analyze 110、sift-apps 20、sift-core 60、sift-monitor 35+4、sift-platform 25、sift-scan 33、sift-store 137+3）。
+- 浏览器（本机 Chrome，隔离 `NODE_PATH` 的 playwright-core）：`folder-add-idle.cjs`、`folder-add.cjs`、`scan-restore.cjs`、`scan-regression.cjs`、`scan-feedback.cjs`、`cleanup-review.cjs`、`scan-switch.cjs`、`smart-scan-status.cjs`、`quick-view.cjs`、`rejected-summary.cjs`、`window-interaction.cjs`、`ai-settings.cjs` 全部退出码 0。
+- `git diff --check` 通过。
+
+## 行为边界与残余风险
+
+- 修复后浏览页在未扫描/待核实/部分扫描/分析失败等常见状态可把文件夹与文件加入或移出待删除清单，行标记与“复核 N 项”计数同步；但复核按钮仍禁用直到 `canClean`（完整扫描、非 partial/stale/changeGap、分析 ready）满足，实际清理仍走复核与后端重叠/指纹/修订门禁，未放宽 #333。
+- 扫描进行中或 `runAnalysis` 替换列表期间仍禁用 `+`，避免手动项被 `resetScanState`/`runAnalysis` 覆盖；与旧行为一致。若用户加入后立即开始新扫描，`resetScanState` 仍会清空当前队列，手动项不跨扫描持久化（既有语义）。
+- 大目录刷新后仍会显示“待核实”：epoch 0 cold 验证有界，无法在 128 目录内验证完整子树；本轮不改该保守语义，也未为刷新按钮增加独立 loading 反馈。
+- 未触碰运行中的原生 dev（PID 38598）与用户数据；修复需由 owner 重启/部署新构建后实测确认。
+
+---
+
 # Sift #423 · 浏览列表文件夹无法加入待删除清单
 
 2026-12-31，分支 `fancy2110/cleanup-folder-add`，基线 `main 6dbacad9`（Sift 1.0.2）。只改独立工作树，未触碰运行中的 dev 进程（PID 51244）或 `/Users/xiaocy/Library/Application Support/Sift`；未推送、开 PR、合并或发布。

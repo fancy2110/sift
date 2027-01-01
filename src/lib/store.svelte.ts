@@ -447,6 +447,17 @@ class AppStore {
       !this.isProtected(path) && !this.protectedPaths.some(root => pathIsWithin(root, path));
   }
 
+  /**
+   * Queueing a path from Browse does not require a finished scan, ready
+   * analysis or a verified listing: the delete queue is not an approval, and
+   * review/cleanup still requires `canClean` plus `eligible` (change,
+   * fingerprint and revision gates). Only states that own or rebuild the
+   * findings list block manual queueing.
+   */
+  get canQueue() {
+    return !this.quickView && !this.cleaning && !this.scanning && !this.analysisBusy;
+  }
+
   eligible(path: string) {
     return this.queueable(path) && !this.changeAffects(path);
   }
@@ -1146,6 +1157,7 @@ class AppStore {
     this.explorerSelected = null;
     this.closeFilePreview();
     this.analysisRun = null;
+    this.analysisBusy = false;
     resetSizes();
     resetListings();
     this.nodeByPath = new Map();
@@ -2157,6 +2169,8 @@ class AppStore {
   /** Ask the backend to analyse the finished scan and adopt the conclusions. */
   /** One analysis at a time: many flows (scan done, schedule, cleanup) ask. */
   private analysisRun: Promise<void> | null = null;
+  /** True while `runAnalysis` may replace `findings` and `selectedIds`. */
+  private analysisBusy = $state(false);
 
   /**
    * Adopt the backend's latest analysis without starting a scan. Home totals
@@ -2168,6 +2182,7 @@ class AppStore {
     if (this.analysisRun) return this.analysisRun;
     const generation = this.generation;
     if (this.analysisPhase !== 'ready') this.analysisPhase = 'analyzing';
+    this.analysisBusy = true;
     this.analysisRun = (async () => {
       try {
         const summary = await analyzeCurrent();
@@ -2193,7 +2208,10 @@ class AppStore {
           this.toastError(t('toast.analyzeFailed', [this.scanError]));
         }
       } finally {
-        if (generation === this.generation) this.analysisRun = null;
+        if (generation === this.generation) {
+          this.analysisRun = null;
+          this.analysisBusy = false;
+        }
       }
     })();
     return this.analysisRun;
@@ -2562,7 +2580,7 @@ class AppStore {
 
   /** Add a node to the deletion queue via the backend user-mark path. */
   async addManualCandidate(node: Node) {
-    if (!this.canClean || !this.queueable(node.path)) return;
+    if (!this.canQueue || !this.queueable(node.path)) return;
     if (!node.deletable) {
       this.toastError(t('toast.noDeletePermission', [nameOf(node.path)]));
       return;
@@ -2578,7 +2596,7 @@ class AppStore {
     const generation = this.generation;
     try {
       const finding = await markPath(node.path, node.size || undefined);
-      if (generation !== this.generation || !this.canClean || !this.queueable(finding.path)) return;
+      if (generation !== this.generation || !this.canQueue || !this.queueable(finding.path)) return;
       const current = this.findings.find(f => f.path === finding.path || f.id === finding.id);
       if (current && current.safety !== 'keep') return;
       // Append the finding first; rows derive their marked state from it, so
@@ -2601,7 +2619,7 @@ class AppStore {
 
   /** One-click add/remove from the Explorer (works for files and folders). */
   async toggleExplorerCandidate(entry: DirEntry) {
-    if (!this.canClean || !this.queueable(entry.path) || entry.quality === 'rejected') return;
+    if (!this.canQueue || !this.queueable(entry.path) || entry.quality === 'rejected') return;
     const existing = this.findingForPath(entry.path);
     // A changed path can still be queued manually; cleanup stays blocked by
     // review/clean_paths until a rescan. Only an auto `keep` verdict must not
@@ -2613,7 +2631,7 @@ class AppStore {
     const generation = this.generation;
     try {
       const finding = await markPath(entry.path, entry.size || undefined);
-      if (generation !== this.generation || !this.canClean || !this.queueable(finding.path)) return;
+      if (generation !== this.generation || !this.canQueue || !this.queueable(finding.path)) return;
       const current = this.findings.find(f => f.path === finding.path || f.id === finding.id);
       if (current && current.safety !== 'keep') return;
       this.findings = [...this.findings.filter(f => f.path !== finding.path && f.id !== finding.id), finding];
@@ -2627,7 +2645,7 @@ class AppStore {
   }
 
   toggleSelected(id: string) {
-    if (!this.canClean) return;
+    if (!this.canQueue) return;
     const next = new Set(this.selectedIds);
     const wasSelected = next.has(id);
     if (wasSelected) next.delete(id);

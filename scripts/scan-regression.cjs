@@ -8,7 +8,7 @@ const klass = file.statements.find(n => n.name?.text === 'AppStore');
 const methods = ['currentNode', 'parentNodeOf', 'MAX_CACHED_TREE_NODES', 'cacheNode', 'touch',
   'dropNode', 'evictCache', 'rememberChildren', 'rebuildCurrentEntries', 'sortedDirectories', 'listEntries',
   'changeAffects', 'noteChanges',
-  'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'queueable', 'isProtected'];
+  'handleBatch', 'setProgress', 'scanning', 'syncSubscription', 'adoptSnapshot', 'loadChildren', 'grantPermission', 'handleScanDone', 'startScope', 'switchScope', 'clean', 'matches', 'review', 'canClean', 'partialScan', 'restricted', 'eligible', 'queueable', 'canQueue', 'isProtected'];
 const src = `${['changeIndex','changeKey','stripTrailingSlash','parentPathOf'].map(
   m=>file.statements.find(n=>n.name?.text===m).getText(file)).join('\n')}
 class Store {
@@ -116,6 +116,26 @@ const batch=(discovered,sized=[],epoch=1)=>({epoch,discovered,sized,permissions:
     assert(!changed.cleaning && !changed.receipt);
   }
   console.log('partial, stale, unverified, changed batch and method blocked');
+  // Manual Browse queueing is allowed before/without a clean scan, while the
+  // review itself stays gated by canClean.
+  const idle = new Store();
+  Object.assign(idle, { scanPhase: 'idle', analysisPhase: 'pending', scanEpoch: 0,
+    candidates: [{ path: '/Synthetic/Large/sample.tmp', size: 4096, fingerprint: '1:10' }] });
+  assert(idle.canQueue);
+  assert(!idle.canClean);
+  assert.equal(idle.review(), null);
+  idle.cleaning = true;
+  assert(!idle.canQueue);
+  idle.cleaning = false;
+  idle.scanPhase = 'scanning';
+  assert(!idle.canQueue);
+  idle.scanPhase = 'completed';
+  idle.analysisPhase = 'ready';
+  idle.analysisBusy = true;
+  assert(!idle.canQueue);
+  idle.analysisBusy = false;
+  assert(idle.canQueue);
+  console.log('idle queueing allowed; review/cleanup and rebuilding states stay gated');
   const s=new Store();
   s.handleBatch(batch(rows(2)));
   const first=s.loadChildren('/',true), second=s.loadChildren('/',true);
