@@ -631,10 +631,10 @@ mod tests {
         );
         assert_eq!(index.size(&child).size, Some(40), "child size was pruned");
         assert!(
-            index.node(mixed_child).is_some(),
+            index.node(&mixed_child).is_some(),
             "equivalent mixed-separator parent edge was treated as orphan"
         );
-        assert_eq!(index.size(mixed_child).size, Some(23));
+        assert_eq!(index.size(&mixed_child).size, Some(23));
 
         let c = Connection::open(&db).unwrap();
         let rejected = |path: &str| -> i64 {
