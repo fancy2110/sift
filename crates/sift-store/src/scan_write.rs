@@ -26,6 +26,7 @@ struct Page {
     direct: u64,
     signature: u64,
     more: bool,
+    node_id: Option<i64>,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -139,10 +140,15 @@ impl FolderIndex {
                     .unwrap(),
             );
         }
-        if self.db().is_some() && !self.is_spilled() {
+        let Some(db) = self.db() else {
+            return Ok(None);
+        };
+        // Wait before taking the spill gate or sending a writer barrier so
+        // ordinary reads can continue on the previous WAL snapshot.
+        if !self.is_spilled() || !db.wait_for_migration() {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let Some(path) = self.db().and_then(|d| d.path) else {
+        let Some(path) = db.path.as_ref() else {
             return Ok(None);
         };
         // Acknowledge a failed *previous* batch. Start this one only after a
@@ -150,11 +156,8 @@ impl FolderIndex {
         if !self.commit_revision() && !self.commit_revision() {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        // A background maintenance pass (VACUUM) holds the write lock; stop it
-        // cleanly before opening the scan's long write transaction.
-        if let Some(db) = self.db() {
-            db.preempt_maintenance();
-        }
+        // Stop a background maintenance VACUUM before taking the write lock.
+        db.preempt_maintenance();
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA synchronous=NORMAL;PRAGMA cache_size=-1024;PRAGMA temp_store=FILE;
             PRAGMA journal_size_limit=67108864;
@@ -167,7 +170,13 @@ impl FolderIndex {
         };
         // Indexed parent projection proves the absence of old edges for
         // leaves. Only actual parents need to fetch their previous set.
-        let parents = keys("SELECT DISTINCT parent FROM nodes WHERE parent IS NOT NULL")?;
+        let parents = keys(
+            "SELECT p.path FROM nodes p
+             JOIN (SELECT DISTINCT parent_id FROM nodes WHERE parent_id IS NOT NULL) x
+               ON x.parent_id = p.id
+             UNION ALL
+             SELECT DISTINCT parent_path FROM nodes WHERE parent_path IS NOT NULL",
+        )?;
         let live = keys("SELECT path FROM live")?;
         let metrics = ScanMetrics {
             selects: 2,
@@ -188,6 +197,7 @@ impl FolderIndex {
         }))
     }
 }
+
 impl ScanWrite<'_> {
     pub fn set_focus(&mut self, path: &Path) {
         self.warm.focus = path.to_string_lossy().into_owned();
@@ -203,18 +213,19 @@ impl ScanWrite<'_> {
         let root = self.root.get_or_insert_with(|| path.clone());
         self.warm.page(dir, page.more, root);
         let streamed = page.more || dir.more;
+        // Only the scan root lacks a parent listing to announce it. Avoid
+        // an extra point read for leaves and reuse the id across pages.
         if !page.more {
             self.metrics.directories += 1;
-            // Children were registered when their parent was listed.
             if self.metrics.directories == 1 {
+                let parent = Path::new(path).parent().and_then(Path::to_str);
                 self.conn
                     .prepare_cached(
-                        "INSERT OR IGNORE INTO nodes(path,parent,is_dir) VALUES(?1,?2,1)",
+                        "INSERT OR IGNORE INTO nodes(path,parent_id,parent_path,is_dir)
+                     SELECT ?1,id,CASE WHEN id IS NULL THEN ?2 END,1
+                     FROM (SELECT (SELECT id FROM nodes WHERE path=?2) AS id)",
                     )?
-                    .execute(params![
-                        path,
-                        Path::new(path).parent().and_then(Path::to_str)
-                    ])?;
+                    .execute(params![path, parent])?;
                 self.metrics.writes += 1;
             }
             if self.live.remove(path) {
@@ -224,12 +235,24 @@ impl ScanWrite<'_> {
                 self.metrics.writes += 1;
             }
         }
+        let mut read_ns = 0;
+        if page.node_id.is_none() && (dir.dir_count != 0 || self.parents.contains(path)) {
+            let t = Instant::now();
+            page.node_id = crate::folder_db::node_id(&self.conn, path)?;
+            if page.node_id.is_none() {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            read_ns = t.elapsed().as_nanos() as u64;
+            self.metrics.selects += 1;
+            self.metrics.select_ns += read_ns;
+        }
+        let path_id = page.node_id;
         page.signature ^= dir.signature;
         page.more = dir.more;
         let mut dirs = HashSet::new();
         if dir.dir_count != 0 {
             let mut insert = self.conn.prepare_cached(
-                "INSERT OR IGNORE INTO nodes(path,parent,is_dir) VALUES(?1,?2,1)",
+                "INSERT OR IGNORE INTO nodes(path,parent_id,parent_path,is_dir) VALUES(?1,?2,NULL,1)",
             )?;
 
             for e in &dir.entries {
@@ -249,7 +272,7 @@ impl ScanWrite<'_> {
                     if e.untracked {
                         crate::folder_db::delete_subtree(&self.conn, child)?;
                     }
-                    insert.execute(params![child, path])?;
+                    insert.execute(params![child, path_id])?;
                     self.metrics.writes += 1;
                     if streamed {
                         self.conn
@@ -268,22 +291,23 @@ impl ScanWrite<'_> {
                 page.direct = page.direct.saturating_add(e.size.contribution(cfg!(unix)));
             }
         }
-        let mut read_ns = 0;
         if !dir.more && self.parents.remove(path) {
             let t = Instant::now();
             let sql = if streamed {
-                "SELECT path FROM nodes WHERE parent=?1 AND path NOT IN (SELECT child FROM seen WHERE parent=?1)"
+                "SELECT path FROM nodes WHERE (parent_id=?1 OR parent_path=?2)\n\
+                 AND path NOT IN (SELECT child FROM seen WHERE parent=?2)"
             } else {
-                "SELECT path FROM nodes WHERE parent=?1"
+                "SELECT path FROM nodes WHERE parent_id=?1 OR parent_path=?2"
             };
             let mut stmt = self.conn.prepare_cached(sql)?;
             let gone = stmt
-                .query_map([path], |r| r.get::<_, String>(0))?
+                .query_map(params![path_id, path], |r| r.get::<_, String>(0))?
                 .filter(|p| !p.as_ref().is_ok_and(|p| dirs.contains(p)))
                 .collect::<Result<Vec<_>>>()?;
-            read_ns = t.elapsed().as_nanos() as u64;
+            let elapsed = t.elapsed().as_nanos() as u64;
+            read_ns += elapsed;
             self.metrics.selects += 1;
-            self.metrics.select_ns += read_ns;
+            self.metrics.select_ns += elapsed;
             for child in gone {
                 for removed in crate::folder_db::delete_subtree(&self.conn, &child)? {
                     self.warm.listings.remove(&removed);
@@ -381,12 +405,7 @@ impl ScanWrite<'_> {
             self.conn.execute(
                 "DELETE FROM live WHERE rejected=1 AND at_ms < ?1\n\
                  AND (path=?2 OR substr(path,1,?3)=?4)",
-                params![
-                    self.now,
-                    root,
-                    prefix.chars().count() as i64,
-                    prefix
-                ],
+                params![self.now, root, prefix.chars().count() as i64, prefix],
             )?;
         }
         let idx = self.index;
@@ -805,12 +824,8 @@ mod tests {
 
         let c = Connection::open(&db).unwrap();
         let meta = |key: &str| -> Option<String> {
-            c.query_row(
-                "SELECT value FROM meta WHERE key=?1",
-                [key],
-                |r| r.get(0),
-            )
-            .ok()
+            c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+                .ok()
         };
         assert_eq!(meta("root").as_deref(), Some("/a"));
         assert!(meta("scan_at").is_some());

@@ -90,7 +90,7 @@ fn main() {
     }
 
     if interrupt {
-        run_interrupted_resume(&root, &scratch, &folders, no_heal);
+        run_interrupted_restart(&root, &scratch, &folders, no_heal);
         drop(folders);
         let healed = {
             // Reopen the index in a fresh spilled index (like a restart).
@@ -387,9 +387,9 @@ fn join_path(parent: &str, name: &str) -> String {
     }
 }
 
-/// Cancel a scan partway, then resume from the journal (the app's interrupted
-/// scan flow) and validate the spilled index afterwards.
-fn run_interrupted_resume(root: &Path, scratch: &Path, folders: &FolderIndex, no_heal: bool) {
+/// Cancel a scan partway and reopen the journal. Without a continuity
+/// cursor the next scan starts fresh. Validate the resulting spilled index.
+fn run_interrupted_restart(root: &Path, scratch: &Path, folders: &FolderIndex, no_heal: bool) {
     let journal_path = scratch.join("scan-journal.sqlite");
     let engine = ScanEngine::new();
     let mut listed_before_cancel = 0usize;
@@ -452,7 +452,7 @@ fn run_interrupted_resume(root: &Path, scratch: &Path, folders: &FolderIndex, no
     std::thread::sleep(Duration::from_millis(300));
     println!("interrupted after {listed_before_cancel} listed dirs of ~{total_dirs}");
 
-    // Resume with the app pump.
+    // Restart with the app pump.
     let journal = Arc::new(
         SqliteScanJournal::open(&journal_path).expect("reopen scan journal"),
     );
@@ -461,18 +461,18 @@ fn run_interrupted_resume(root: &Path, scratch: &Path, folders: &FolderIndex, no
         .with_policy(ScanPolicy::thorough());
     let handle = engine
         .scan_with_journal(request, journal)
-        .expect("resume scan");
+        .expect("restart scan");
     pump_live(&handle, folders);
     std::thread::sleep(Duration::from_millis(300));
     if no_heal {
-        println!("after-resume recompute_all_sizes SKIPPED (--no-heal)");
+        println!("after-restart recompute_all_sizes SKIPPED (--no-heal)");
     } else {
         let healed = folders.recompute_all_sizes();
-        println!("after-resume recompute_all_sizes changed: {healed}");
+        println!("after-restart recompute_all_sizes changed: {healed}");
     }
     let report = folders.validate();
     println!(
-        "VALIDATE(after resume) directories={} listing_mismatches={} size_mismatches={}",
+        "VALIDATE(after restart) directories={} listing_mismatches={} size_mismatches={}",
         report.directories,
         report.listing_mismatches,
         report.size_mismatches.len()
@@ -483,8 +483,7 @@ fn run_interrupted_resume(root: &Path, scratch: &Path, folders: &FolderIndex, no
             m.path, m.stored, m.child_sum, m.children, m.missing_child_sizes
         );
     }
-    // Verify the engine-tree misparenting: restored closed children whose
-    // parent was pruned get attached to the ROOT (unwrap_or(0)).
+    // Check that nested children did not move up to the root on restart.
     {
         let mut tree = handle.tree.lock().unwrap();
         let root_ix = tree.root();

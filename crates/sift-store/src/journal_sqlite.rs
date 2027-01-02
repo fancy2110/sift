@@ -19,13 +19,18 @@ use sift_scan::{ClosedDir, DiscoveredDir, RestoredDir, RestoredScan, ScanJournal
 /// of a single commit; further messages go into the next drain immediately.
 const MAX_DRAIN: usize = 4096;
 
+/// An empty journal normally fits in six 4 KiB pages. Reclaim smaller
+/// leftovers at open too, while the writer has no active scan.
+const OPEN_RECLAIM_THRESHOLD_BYTES: u64 = 64 * 1024;
+
 /// Journals whose main database file grew past this size get a full `VACUUM`
 /// rebuild when a scan completes cleanly, dropping the free pages a finished
 /// scan left behind. Smaller journals only merge/truncate their WAL (cheap).
 const RECLAIM_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 /// A smaller journal is still rebuilt when its freelist is a meaningful
-/// fraction of the file (e.g. after pruning stale roots), so disk waste does
-/// not sit around just because the file is under the absolute threshold.
+/// fraction of the file (e.g. after clearing stale rows on open), so disk
+/// waste does not sit around just because the file is under the absolute
+/// threshold.
 const RECLAIM_MIN_FILE_BYTES: u64 = 1024 * 1024;
 const RECLAIM_FREE_RATIO: u64 = 4; // 1/4 of pages free
 
@@ -51,9 +56,6 @@ struct WriterStats {
 }
 
 enum WriterMsg {
-    /// Keep only the most recent scan session (highest dirs rowid) and drop
-    /// all older stale roots left by interrupted scans of other paths.
-    PruneStale,
     Begin(DiscoveredDir),
     Discovered {
         root: String,
@@ -91,10 +93,6 @@ impl SqliteScanJournal {
     fn with_conn(mut conn: rusqlite::Connection) -> rusqlite::Result<Self> {
         init_schema(&mut conn)?;
         let (cmd, rx) = channel::<WriterMsg>();
-        // Runs before any caller load/begin queued behind it (FIFO channel):
-        // journal rows are diagnostic/future-resume state, and rows for old
-        // roots are never cleaned by a later scan of a different root.
-        let _ = cmd.send(WriterMsg::PruneStale);
         let stats = Arc::<WriterStats>::default();
         let writer_stats = Arc::clone(&stats);
         std::thread::Builder::new()
@@ -123,6 +121,19 @@ impl SqliteScanJournal {
 /// Own the connection until every sender disconnects (or a shutdown arrives).
 /// Each pass applies all currently queued messages in one transaction.
 fn writer_loop(conn: &rusqlite::Connection, rx: &Receiver<WriterMsg>, stats: &WriterStats) {
+    // No durable continuity cursor is available after a reopen. Clear even
+    // the latest interrupted root and any orphan rows before accepting a new
+    // scan. Reclaim in a separate transaction so a queued Begin cannot be
+    // included in the VACUUM. A synchronous Load also waits for this step.
+    let clear = || -> rusqlite::Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("DELETE FROM dirs; DELETE FROM scans;")?;
+        tx.commit()
+    };
+    match clear() {
+        Ok(()) => reclaim_after_complete(conn, OPEN_RECLAIM_THRESHOLD_BYTES),
+        Err(err) => record_write_error(stats, "clear stale journal", err),
+    }
     while let Ok(first) = rx.recv() {
         let mut batch = Vec::with_capacity(MAX_DRAIN.min(64));
         batch.push(first);
@@ -154,54 +165,9 @@ fn apply_batch(conn: &rusqlite::Connection, msgs: Vec<WriterMsg>, stats: &Writer
     let mut shutdown = false;
     for msg in msgs {
         match msg {
-            WriterMsg::PruneStale => {
-                // Only one scan runs at a time; dozens of stale roots cannot
-                // legitimately accumulate. Keep the most recently written
-                // session (highest dirs rowid) for diagnostics/compatibility and
-                // drop every older root.
-                let keep: Option<String> = tx
-                    .query_row(
-                        "SELECT root FROM dirs GROUP BY root ORDER BY MAX(rowid) DESC LIMIT 1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                let deleted = match &keep {
-                    Some(root) => {
-                        let mut n = tx
-                            .execute(
-                                "DELETE FROM dirs WHERE root<>?1",
-                                rusqlite::params![root],
-                            )
-                            .unwrap_or(0);
-                        n += tx
-                            .execute(
-                                "DELETE FROM scans WHERE root<>?1",
-                                rusqlite::params![root],
-                            )
-                            .unwrap_or(0);
-                        n
-                    }
-                    None => {
-                        let mut n = tx.execute("DELETE FROM dirs", []).unwrap_or(0);
-                        n += tx.execute("DELETE FROM scans", []).unwrap_or(0);
-                        n
-                    }
-                };
-                // Orphaned dir rows whose root has no scans row are dead too.
-                let orphans = tx
-                    .execute(
-                        "DELETE FROM dirs WHERE root NOT IN (SELECT root FROM scans)",
-                        [],
-                    )
-                    .unwrap_or(0);
-                if deleted + orphans > 0 {
-                    completed = true;
-                }
-            }
             WriterMsg::Begin(root) => {
-                // Starting a new session makes every other root's stale rows
-                // dead weight; keep only rows for the root being (re)opened.
+                // A session belongs to one root; rows under any other root are
+                // leftovers from an earlier interrupted scan, so drop them.
                 let _ = tx.execute(
                     "DELETE FROM dirs WHERE root<>?1",
                     rusqlite::params![root.path],
@@ -620,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_frontier_is_restored() {
+    fn current_session_loads_frontier_without_proving_continuity() {
         let journal = SqliteScanJournal::memory().unwrap();
         let scan_root = "/root";
         let root = dir("R", "", "root", scan_root, 0);
@@ -631,6 +597,7 @@ mod tests {
         // `a` fully closed; `b` discovered but not closed.
         journal.closed(scan_root, vec![ClosedDir::new("A".into(), 100, 200, 4)]);
 
+        assert!(journal.restore_contiguous(scan_root, 1, 1).is_none());
         let restored = journal.load(scan_root);
         assert_eq!(restored.dirs.len(), 3, "root, a, b");
         let by = |k: &str| {
@@ -798,6 +765,7 @@ mod tests {
         let db = scratch.join("journal.db");
         let journal = SqliteScanJournal::open(&db).unwrap();
 
+        assert!(journal.load("/root").is_empty());
         // A second connection removes the table the writer inserts into.
         let saboteur = rusqlite::Connection::open(&db).unwrap();
         saboteur.execute_batch("DROP TABLE dirs").unwrap();
@@ -840,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_twice_migrates_idempotently_and_keeps_rows() {
+    fn opening_twice_migrates_idempotently_and_clears_previous_rows() {
         let scratch = unique_scratch("schema-reopen");
         let db = scratch.join("journal.db");
         {
@@ -850,10 +818,12 @@ mod tests {
             // begin write, so the row is durable before the writer is dropped.
             assert_eq!(journal.load("/root").dirs.len(), 1);
         }
-        // Reopening the existing v1 database must not error or duplicate.
+        // Reopening the existing database must not error, and a previous
+        // process's rows are stale residue (never restorable), so they are
+        // cleared by the open-time reclaim.
         let journal = SqliteScanJournal::open(&db).unwrap();
         let restored = journal.load("/root");
-        assert_eq!(restored.dirs.len(), 1);
+        assert!(restored.dirs.is_empty());
         assert_eq!(journal.failed_write_count(), 0);
         let _ = std::fs::remove_dir_all(&scratch);
     }
@@ -904,38 +874,67 @@ mod tests {
     }
 
     #[test]
-    fn opening_keeps_only_the_latest_stale_root_and_completion_clears_it() {
+    fn opening_clears_all_stale_roots_and_reclaims_the_file() {
         let scratch = unique_scratch("stale-roots");
         let db = scratch.join("journal.db");
         {
-            let _journal = SqliteScanJournal::open(&db).unwrap();
-        }
-        {
-            let probe = rusqlite::Connection::open(&db).unwrap();
+            let mut probe = rusqlite::Connection::open(&db).unwrap();
+            init_schema(&mut probe).unwrap();
             probe
-                .execute_batch(
-                    "INSERT INTO scans(root,running) VALUES('/one',1),('/two',1);\n\
-                     INSERT INTO dirs(root,key,parent_key,name,path,depth,mtime_ms,dev,ino,\n\
-                         is_symlink,deletable,closed)\n\
-                     VALUES('/one','A','',X'61','/one/a',1,0,1,1,0,0,1),\n\
-                            ('/two','B','',X'62','/two/b',1,0,1,1,0,0,1);",
-                )
+                .execute_batch("INSERT INTO scans(root,running) VALUES('/one',1),('/two',1);")
                 .unwrap();
+            let tx = probe.transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO dirs(root,key,parent_key,name,path,depth,mtime_ms,dev,ino,\n\
+                             is_symlink,deletable,closed)\n\
+                         VALUES(?1,?2,'',?3,?4,1,0,1,1,0,0,1)",
+                    )
+                    .unwrap();
+                let payload = vec![b'x'; 256];
+                for root in ["/one", "/two"] {
+                    for i in 0..2500 {
+                        let name = format!("{}{i:05}", "n".repeat(240));
+                        let key = format!("{i:05}");
+                        stmt.execute(rusqlite::params![
+                            root,
+                            key,
+                            payload,
+                            format!("{root}/{name}")
+                        ])
+                        .unwrap();
+                    }
+                }
+            }
+            tx.commit().unwrap();
         }
+        let before = std::fs::metadata(&db).unwrap().len();
+        assert!(
+            before > 1024 * 1024,
+            "fixture must be large enough to vacuum"
+        );
         let journal = SqliteScanJournal::open(&db).unwrap();
-        // Opening queued PruneStale ahead of these synchronous loads.
+        // The synchronous loads wait for the open-time reclaim.
         assert!(
             journal.load("/one").is_empty(),
-            "older stale root must be dropped"
+            "older stale root must be cleared"
         );
-        assert_eq!(
-            journal.load("/two").dirs.len(),
-            1,
-            "latest root stays available for diagnostics"
+        assert!(
+            journal.load("/two").is_empty(),
+            "even the most recent stale root is cleared on open"
         );
-        journal.complete("/two");
-        assert!(journal.load("/two").is_empty());
-        drop(journal);
+        let after = std::fs::metadata(&db).unwrap().len();
+        assert!(after <= 64 * 1024, "open-time reclaim: {before} -> {after}");
+        assert_eq!(journal.failed_write_count(), 0);
+        let probe = rusqlite::Connection::open(&db).unwrap();
+        let dirs: i64 = probe
+            .query_row("SELECT COUNT(*) FROM dirs", [], |r| r.get(0))
+            .unwrap();
+        let scans: i64 = probe
+            .query_row("SELECT COUNT(*) FROM scans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((dirs, scans), (0, 0));
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

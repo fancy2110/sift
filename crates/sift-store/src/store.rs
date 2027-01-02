@@ -207,10 +207,17 @@ impl Store {
                 Ok(db) => Some(db),
                 Err(error) => {
                     eprintln!("folder index open failed: {error}");
-                    // A corrupt/foreign file must not block startup; replace
-                    // it with a fresh empty index.
-                    let _ = std::fs::remove_file(&db_path);
-                    crate::folder_db::FolderDb::open(&db_path).ok()
+                    // Only replace a confirmed corrupt index. A busy database,
+                    // failed upgrade or newer schema can still hold a valid tree.
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                    ) {
+                        let _ = std::fs::remove_file(&db_path);
+                        crate::folder_db::FolderDb::open(&db_path).ok()
+                    } else {
+                        None
+                    }
                 }
             };
             match db {
@@ -902,6 +909,24 @@ mod tests {
         let suggestions = store.decisions().suggest_routines(3, 3);
         assert_eq!(suggestions.len(), 1, "four separate days is a habit");
         assert_eq!(suggestions[0].name, "node_modules");
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    #[test]
+    fn an_unsupported_folder_schema_is_not_replaced_on_open() {
+        let paths = temp_paths("future-schema");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let db = paths.folder_index_db();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=999; CREATE TABLE future(x);")
+            .unwrap();
+        let (store, _) = Store::open(paths.clone());
+        assert!(!store.folders().is_spilled());
+        drop(store);
+        let probe = rusqlite::Connection::open(&db).unwrap();
+        assert!(probe.prepare("SELECT x FROM future").is_ok());
+        drop(probe);
         let _ = std::fs::remove_dir_all(paths.root());
     }
 

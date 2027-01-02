@@ -637,6 +637,12 @@ impl FolderIndex {
         signatures: HashMap<String, u64>,
         summaries: HashMap<String, u64>,
     ) -> Option<u64> {
+        // A startup audit can race the schema rebuild. Wait outside both
+        // locks so readers keep seeing the old snapshot. The revision check
+        // below still rejects observations superseded during the wait.
+        if self.is_spilled() && !self.db()?.wait_for_migration() {
+            return None;
+        }
         let _exclusive = self.visibility.write().unwrap();
         let _gate = self.spill.gate.lock().unwrap();
         if !summaries.is_empty()
@@ -833,6 +839,9 @@ impl FolderIndex {
         first: bool,
         direct: Option<u64>,
     ) -> bool {
+        if self.db().is_some_and(|db| !db.wait_for_migration()) {
+            return false;
+        }
         let _view = self.visibility.write().unwrap();
         let _gate = self.spill.gate.lock().unwrap();
         self.flush_pending();

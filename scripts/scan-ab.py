@@ -64,8 +64,13 @@ def run(n, slow):
     assert f"lists={len(expected)} rows={9002 if wide else (101*parents if parents else 50510)}" in out, out
     assert f"idx=Some({expected[str(root)][1]})" in out, out
     db = sqlite3.connect("bench.db")
-    assert db.execute("pragma user_version").fetchone()[0] == (int(os.getenv("SCHEMA_B","5")) if n else 1), "build A and B with separate targets"
-    paths = dict(db.execute("select path,parent from nodes"))
+    version = db.execute("pragma user_version").fetchone()[0]
+    expected_version = int(os.getenv("SCHEMA_B", "6") if n else os.getenv("SCHEMA_A", "1"))
+    assert version == expected_version, "build A and B with separate targets"
+    edges = ("select n.path, coalesce(p.path, n.parent_path) from nodes n "
+             "left join nodes p on p.id=n.parent_id" if version == 6
+             else "select path,parent from nodes")
+    paths = dict(db.execute(edges))
     assert paths == {p: str(Path(p).parent) for p in expected}
     sizes = dict(db.execute("select path,size from sizes"))
     for p, (_, total) in expected.items():

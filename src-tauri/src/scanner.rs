@@ -570,9 +570,9 @@ impl ScanManager {
 ///
 /// Async and off-loaded to a blocking-task thread on purpose. The start path
 /// refreshes every disk (`free_space`, which can block on a hung network
-/// mount) and then prunes and loads the SQLite journal, adopting every
-/// restored node into the tree — a resume can carry hundreds of thousands of
-/// nodes (see the `NodesAdopted` handling in `pump_events`). Tauri runs a
+/// mount) and opens the SQLite journal on first use. Its writer clears
+/// interrupted sessions on open because no continuous event cursor is
+/// available to validate a restored tree. Tauri runs a
 /// synchronous command on the platform main thread, so starting inline froze
 /// the whole app while that work ran.
 #[tauri::command]
