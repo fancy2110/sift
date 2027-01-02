@@ -482,6 +482,165 @@ mod tests {
             vec![],
         )
     }
+
+    #[cfg(windows)]
+    fn assert_first_maintenance_keeps_scan_scope(root: &str) {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        assert!(index.commit_revision());
+
+        let child = Path::new(root).join("kept").to_string_lossy().into_owned();
+        let expired_child = Path::new(root)
+            .join("expired")
+            .to_string_lossy()
+            .into_owned();
+        let denied = Path::new(root).join("denied").to_string_lossy().into_owned();
+        let stale = Path::new(root).join("stale").to_string_lossy().into_owned();
+        let orphan = Path::new(root).join("orphan").to_string_lossy().into_owned();
+        let missing_parent = Path::new(root)
+            .join("missing-parent")
+            .to_string_lossy()
+            .into_owned();
+        let orphan_child = Path::new(&orphan)
+            .join("child")
+            .to_string_lossy()
+            .into_owned();
+        // Same textual prefix, but no separator boundary after the root.
+        let outside = format!("{root}marine");
+        let parent = Path::new(root)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap()
+            .to_owned();
+
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute(
+                "INSERT INTO entries(path,parent_path,is_dir,size,exact,verified,at_ms,direct_files)
+                 VALUES (?1,?2,1,5,1,1,1,0), (?3,?4,1,7,1,1,1,0),
+                        (?5,?6,1,3,1,1,1,0), (?7,NULL,1,11,1,1,1,0)",
+                rusqlite::params![
+                    expired_child,
+                    root,
+                    orphan,
+                    missing_parent,
+                    orphan_child,
+                    Path::new(root).join("orphan").to_string_lossy().as_ref(),
+                    outside,
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES
+                 (?1,1,NULL,1,0), (?2,1,NULL,1,1), (?3,1,NULL,1,1), (?4,1,NULL,9223372036854775807,1)",
+                rusqlite::params![expired_child, stale, outside, orphan],
+            )
+            .unwrap();
+        }
+
+        let mut root_listing = listing(root);
+        root_listing.dir_count = 2;
+        root_listing.entries.push(sift_core::DirectoryEntry::new(
+            root_listing.key,
+            "kept",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        root_listing.entries.push(sift_core::DirectoryEntry::new(
+            root_listing.key,
+            "expired",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        let mut writer = index.begin_scan().unwrap().unwrap();
+        writer.listed(&root_listing).unwrap();
+        writer.sized(root, 100, true).unwrap();
+        writer.listed(&listing(&child)).unwrap();
+        writer.sized(&child, 40, true).unwrap();
+        writer.reject(&denied).unwrap();
+        writer.finish_for_root(root).unwrap();
+
+        let before = Connection::open(&db).unwrap();
+        let edge: (Option<i64>, Option<String>) = before
+            .query_row(
+                "SELECT parent_id,parent_path FROM entries WHERE path=?1",
+                [root],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(edge, (None, Some(parent)), "scan root has no indexed parent");
+        let prune_version: i64 = before
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key='prune_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(prune_version, 0, "fixture must exercise first maintenance");
+        drop(before);
+
+        let first = index.maintain(false).expect("spilled index");
+        assert!(first.prune_applied);
+        assert!(index.node(root).is_some(), "scan root was pruned: {root:?}");
+        assert_eq!(index.size(root).size, Some(100), "root size was pruned");
+        assert!(index.node(&child).is_some(), "scan child was pruned: {child:?}");
+        assert_eq!(index.size(&child).size, Some(40), "child size was pruned");
+
+        let c = Connection::open(&db).unwrap();
+        let rejected = |path: &str| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [path],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let live = |path: &str| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM live WHERE path=?1", [path], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(rejected(&denied), 1, "current rejected path was pruned");
+        assert_eq!(rejected(&stale), 0, "stale in-scope rejection must clear");
+        assert_eq!(rejected(&outside), 0, "same-prefix out-of-scope row must clear");
+        assert_eq!(rejected(&orphan), 0, "orphan rejection must clear");
+        assert_eq!(live(&expired_child), 0, "expired listing must clear");
+        assert!(index.node(&expired_child).is_some(), "live expiry keeps node data");
+        assert!(index.node(&orphan).is_none(), "genuine orphan must clear");
+        assert!(index.node(&orphan_child).is_none(), "orphan descendants must clear");
+        assert!(index.node(&outside).is_none(), "same-prefix sibling must clear");
+
+        let second = index.maintain(false).expect("second maintenance");
+        assert!(second.prune_applied);
+        assert_eq!(
+            (second.pruned_nodes, second.pruned_sizes, second.pruned_live),
+            (0, 0, 0),
+            "first-maintenance cleanup must be idempotent"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_non_native_root_with_unindexed_parent() {
+        assert_first_maintenance_keeps_scan_scope("/a");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_native_and_mixed_roots_with_unindexed_parent() {
+        for root in [r"C:\dir\sub", "C:/dir/sub", r"C:\dir/sub"] {
+            assert_first_maintenance_keeps_scan_scope(root);
+        }
+    }
+
     #[test]
     fn bounded_priority_and_no_prefix_on_overflow() {
         let mut warm = Warm::default();
