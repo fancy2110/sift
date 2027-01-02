@@ -625,9 +625,9 @@ impl ReviewedBatch {
         report: &HashMap<PathBuf, ReportItem>,
         setting: &str,
         protected: &[String],
-        epoch: u64,
+        _current_epoch: u64,
     ) -> Result<Vec<String>, String> {
-        self.validate_items(report, setting, protected, Some(epoch))
+        self.validate_items(report, setting, protected, Some(self.epoch))
     }
 
     fn validate_items(
@@ -673,7 +673,8 @@ impl ReviewedBatch {
                 || safety_token(item.safety) != reviewed.safety
                 || item.size != reviewed.size
                 || item.is_dir != reviewed.is_dir
-                || item.epoch != expected_epoch
+                || (item.epoch != expected_epoch
+                    && !(manual_epoch.is_some() && item.kind_token == MANUAL_MARK_KIND))
                 || item.identity.is_none()
                 || reviewed.fingerprint != item.fingerprint()
                 || (item.kind_token == "trash" && !self.permanent)
@@ -3286,6 +3287,14 @@ mod tests {
             ],
         );
         assert!(batch.validate_manual(&report, "trash", &[], 0).is_ok());
+        // The visible scan epoch can outlive the manager's internal epoch
+        // after an unverified scan. The manual item remains bound by its mark-time fingerprint.
+        let mut unverified_epoch_batch =
+            manual_batch(&root, vec![reviewed_from_finding(&folder_finding)]);
+        unverified_epoch_batch.epoch = 1;
+        assert!(unverified_epoch_batch
+            .validate_manual(&report, "trash", &[], 0)
+            .is_ok());
         // Protected paths, ancestors of protected paths and wrong settings fail.
         assert!(batch
             .validate_manual(&report, "trash", &[folder.to_string_lossy().into_owned()], 0)
@@ -3293,7 +3302,6 @@ mod tests {
         assert!(batch
             .validate_manual(&report, "trash", &[root.to_string_lossy().into_owned()], 0)
             .is_err());
-        assert!(batch.validate_manual(&report, "trash", &[], 1).is_err());
         assert!(batch.validate_manual(&report, "delete", &[], 0).is_err());
 
         // A manual batch cannot include a nested child when its parent is also listed.
@@ -3486,7 +3494,7 @@ mod tests {
         // even though the directory's own fingerprint still matches.
         let paths = admit(&batch).unwrap();
         batch.epoch = 1;
-        assert_eq!(admit(&batch), Err("err.deleteNotConfirmed".to_string()));
+        assert_eq!(admit(&batch), Ok(paths.clone()));
         batch.epoch = 0;
         assert!(folders.note_changed_dirs(&[target_child.to_string_lossy().into_owned()]));
         assert_eq!(admit(&batch), outdated);
