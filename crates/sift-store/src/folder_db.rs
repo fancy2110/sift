@@ -1421,7 +1421,17 @@ struct PruneCounts {
 /// legal filename character and must remain untouched.
 pub(crate) fn normalize_scope_path(path: &str) -> String {
     if cfg!(windows) {
-        path.replace('/', "\\")
+        let normalized = path.replace('/', "\\");
+        let bytes = normalized.as_bytes();
+        let is_drive_root = bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if normalized == "\\" || is_drive_root {
+            normalized
+        } else {
+            normalized.trim_end_matches('\\').to_owned()
+        }
     } else {
         path.to_owned()
     }
@@ -1435,10 +1445,24 @@ pub(crate) fn scope_path_prefix(root: &str) -> String {
 
 fn path_key_expression(column: &str) -> String {
     if cfg!(windows) {
-        format!("replace({column},'/',char(92))")
+        let replaced = format!("replace({column},'/',char(92))");
+        format!(
+            "CASE WHEN {replaced}=char(92)\n\
+             OR (length({replaced})=3 AND substr({replaced},1,1) GLOB '[A-Za-z]'\n\
+                 AND substr({replaced},2,1)=':' AND substr({replaced},3,1)=char(92))\n\
+             THEN {replaced} ELSE rtrim({replaced},char(92)) END"
+        )
     } else {
         column.to_owned()
     }
+}
+
+fn live_dangling_sql() -> String {
+    format!(
+        "DELETE FROM live WHERE rejected=0\n\
+         AND NOT EXISTS (SELECT 1 FROM live_node_keys k WHERE k.path_key = {})",
+        path_key_expression("live.path")
+    )
 }
 
 /// Remove rows that are no longer part of the active index: paths outside the
@@ -1556,69 +1580,88 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
                 ),
                 [],
             )? as u64;
-            // Drop unreachable subtrees: nodes whose parent row is missing
-            // (plus all their descendants). Legacy scans/deletes could leave
-            // these orphaned outside any root chain.
+            // Compute reachability by row ID while using normalized path keys
+            // only for parent_path and alias edges. Deleting by path key would
+            // remove every spelling of one Windows path, including reachable
+            // rows written by a later scan.
             tx.execute_batch(
-                "CREATE TEMP TABLE IF NOT EXISTS prune_paths(path TEXT PRIMARY KEY) WITHOUT ROWID;\n\
-                 DELETE FROM prune_paths;",
+                "CREATE TEMP TABLE IF NOT EXISTS cleanup_node_keys(\n\
+                     id INTEGER PRIMARY KEY, path_key TEXT NOT NULL, parent_id INTEGER, parent_key TEXT\n\
+                 );\n\
+                 CREATE INDEX IF NOT EXISTS cleanup_node_keys_path ON cleanup_node_keys(path_key);\n\
+                 CREATE INDEX IF NOT EXISTS cleanup_node_keys_parent_id ON cleanup_node_keys(parent_id);\n\
+                 CREATE INDEX IF NOT EXISTS cleanup_node_keys_parent_path ON cleanup_node_keys(parent_key);\n\
+                 CREATE TEMP TABLE IF NOT EXISTS reachable_node_ids(id INTEGER PRIMARY KEY);\n\
+                 CREATE TEMP TABLE IF NOT EXISTS prune_node_ids(id INTEGER PRIMARY KEY);\n\
+                 DELETE FROM cleanup_node_keys;\n\
+                 DELETE FROM reachable_node_ids;\n\
+                 DELETE FROM prune_node_ids;",
             )?;
-            let node_path_key = path_key_expression("n.path");
-            let parent_path_key = path_key_expression("n.parent_path");
-            let existing_path_key = path_key_expression("p.path");
-            let recursive_path_key = path_key_expression("d.path");
-            let down_path_key = path_key_expression("down.path");
-            let orphan_cond = format!("(n.parent_id IS NOT NULL OR n.parent_path IS NOT NULL)\n\
-                 AND NOT (\n\
-                     (n.parent_id IS NOT NULL\n\
-                       AND EXISTS (SELECT 1 FROM nodes p WHERE p.id = n.parent_id))\n\
-                     OR (n.parent_path IS NOT NULL\n\
-                       AND EXISTS (SELECT 1 FROM nodes p WHERE {existing_path_key} = {parent_path_key})))");
-            let not_kept = format!("{node_path_key} NOT IN (SELECT path FROM keep_ancestors)");
-            let any_orphan: bool = tx.query_row(
+            tx.execute(
                 &format!(
-                    "SELECT EXISTS(\n\
-                         SELECT 1 FROM nodes n WHERE {orphan_cond}\n\
-                           AND {not_kept})"
+                    "INSERT INTO cleanup_node_keys(id,path_key,parent_id,parent_key)\n\
+                     SELECT n.id,{},n.parent_id,{} FROM nodes n",
+                    path_key_expression("n.path"),
+                    path_key_expression("n.parent_path")
                 ),
                 [],
-                |row| row.get::<_, i64>(0),
-            )? != 0;
-            if any_orphan {
+            )?;
+            // A row is a reachability anchor if it is on the active scan root's
+            // ancestor chain or is a legacy parentless root. Alias rows then
+            // inherit reachability in both directions so a later spelling
+            // cannot make its earlier row, subtree, or rejection look orphaned.
+            tx.execute(
+                &format!(
+                    "WITH RECURSIVE reachable(id,path_key) AS (\n\
+                         SELECT k.id,k.path_key FROM cleanup_node_keys k\n\
+                         WHERE k.path_key IN (SELECT path FROM keep_ancestors)\n\
+                            OR (k.parent_id IS NULL AND k.parent_key IS NULL)\n\
+                         UNION\n\
+                         SELECT child.id,child.path_key FROM cleanup_node_keys child\n\
+                           JOIN reachable parent ON child.parent_id=parent.id\n\
+                         UNION\n\
+                         SELECT child.id,child.path_key FROM cleanup_node_keys child\n\
+                           JOIN reachable parent ON child.parent_key=parent.path_key\n\
+                         UNION\n\
+                         SELECT alias.id,alias.path_key FROM cleanup_node_keys alias\n\
+                           JOIN reachable parent ON alias.path_key=parent.path_key\n\
+                     )\n\
+                     INSERT OR IGNORE INTO reachable_node_ids SELECT id FROM reachable"
+                ),
+                [],
+            )?;
+            let orphan_rows: u64 = tx.query_row(
+                "SELECT count(*) FROM cleanup_node_keys k\n\
+                 WHERE NOT EXISTS(SELECT 1 FROM reachable_node_ids r WHERE r.id=k.id)",
+                [],
+                |row| row.get(0),
+            )?;
+            if orphan_rows > 0 {
                 tx.execute(
-                    &format!(
-                        "WITH RECURSIVE down(id, path) AS (\n\
-                             SELECT n.id, n.path FROM nodes n WHERE {orphan_cond}\n\
-                               AND {not_kept}\n\
-                             UNION\n\
-                             SELECT n.id, n.path FROM nodes n JOIN down d ON n.parent_id = d.id\n\
-                             UNION\n\
-                             SELECT n.id, n.path FROM nodes n JOIN down d ON {parent_path_key} = {recursive_path_key}\n\
-                         )\n\
-                         INSERT OR IGNORE INTO prune_paths SELECT {down_path_key} FROM down"
-                    ),
+                    "INSERT INTO prune_node_ids\n\
+                     SELECT k.id FROM cleanup_node_keys k\n\
+                     WHERE NOT EXISTS(SELECT 1 FROM reachable_node_ids r WHERE r.id=k.id)",
                     [],
                 )?;
+                let path_key = path_key_expression("live.path");
                 let orphan_live = tx.execute(
                     &format!(
-                        "DELETE FROM live WHERE {} IN (SELECT path FROM prune_paths)",
-                        path_key_expression("live.path")
+                        "DELETE FROM live WHERE EXISTS(\n\
+                             SELECT 1 FROM cleanup_node_keys k JOIN prune_node_ids p ON p.id=k.id\n\
+                             WHERE k.path_key={path_key})\n\
+                         AND NOT EXISTS(\n\
+                             SELECT 1 FROM cleanup_node_keys k JOIN reachable_node_ids r ON r.id=k.id\n\
+                             WHERE k.path_key={path_key})"
                     ),
                     [],
                 )? as u64;
                 let orphan_sizes: u64 = tx.query_row(
-                    &format!(
-                        "SELECT count(size) FROM entries WHERE {} IN (SELECT path FROM prune_paths)",
-                        path_key_expression("entries.path")
-                    ),
+                    "SELECT count(e.size) FROM entries e JOIN prune_node_ids p ON p.id=e.id",
                     [],
-                    |r| r.get(0),
+                    |row| row.get(0),
                 )?;
                 let orphan_nodes = tx.execute(
-                    &format!(
-                        "DELETE FROM entries WHERE {} IN (SELECT path FROM prune_paths)",
-                        path_key_expression("entries.path")
-                    ),
+                    "DELETE FROM entries WHERE id IN (SELECT id FROM prune_node_ids)",
                     [],
                 )? as u64;
                 counts.live += orphan_live;
@@ -1637,15 +1680,18 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
     let live_cutoff =
         tx.execute("DELETE FROM live WHERE rejected=0 AND at_ms < ?1", [cutoff])? as u64;
     let live_dangling = if scope.is_some() {
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS live_node_keys(path_key TEXT PRIMARY KEY) WITHOUT ROWID;\n\
+             DELETE FROM live_node_keys;",
+        )?;
         tx.execute(
             &format!(
-                "DELETE FROM live WHERE rejected=0\n\
-                 AND NOT EXISTS (SELECT 1 FROM nodes n WHERE {} = {})",
-                path_key_expression("n.path"),
-                path_key_expression("live.path")
+                "INSERT OR IGNORE INTO live_node_keys SELECT {} FROM nodes n",
+                path_key_expression("n.path")
             ),
             [],
-        )? as u64
+        )?;
+        tx.execute(&live_dangling_sql(), [])? as u64
     } else {
         0
     };
@@ -2426,6 +2472,29 @@ fn stage_sizes(tx: &rusqlite::Transaction<'_>, rows: &[SizeRow]) -> rusqlite::Re
 mod tests {
     use super::*;
 
+    #[test]
+    fn live_dangling_cleanup_uses_indexed_temp_path_keys() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE live(path TEXT PRIMARY KEY, rejected INTEGER NOT NULL);\n\
+             CREATE TEMP TABLE live_node_keys(path_key TEXT PRIMARY KEY) WITHOUT ROWID;",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", live_dangling_sql()))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("SEARCH k USING PRIMARY KEY")),
+            "live dangling query must perform indexed key lookups, got {plan:?}"
+        );
+    }
+
     fn node(path: &str, parent: Option<&str>) -> NodeRow {
         NodeRow {
             path: path.to_string(),
@@ -3081,6 +3150,8 @@ mod tests {
             0,
             "same-prefix sibling is outside the scope"
         );
+        assert_eq!(normalize_scope_path(r"C:\dir\sub\"), r"C:\dir\sub");
+        assert_eq!(normalize_scope_path("C:/"), r"C:\");
         assert_eq!(scope_path_prefix(r"C:/"), r"C:\");
     }
 

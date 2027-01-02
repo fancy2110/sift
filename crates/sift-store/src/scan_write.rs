@@ -778,6 +778,15 @@ mod tests {
 
         let first_maintenance = index.maintain(false).expect("first maintenance");
         assert!(first_maintenance.prune_applied);
+        assert_eq!(
+            (
+                first_maintenance.pruned_nodes,
+                first_maintenance.pruned_sizes,
+                first_maintenance.pruned_live,
+            ),
+            (0, 0, 0),
+            "reachable aliases and their current rejection are not cleanup rows"
+        );
         assert!(index.node(root).is_some(), "trailing-separator root was pruned");
         assert!(index.node(old_root).is_some(), "reachable old alias was pruned");
         assert!(index.node(&current).is_some(), "new current node was pruned");
@@ -811,6 +820,15 @@ mod tests {
             (0, 0, 0),
             "maintenance after reopen must be idempotent"
         );
+        let reopened_db = Connection::open(&db).unwrap();
+        let rejected_after_reopen: i64 = reopened_db
+            .query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [&current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rejected_after_reopen, 1, "current rejection survived reopen");
     }
 
     #[test]
