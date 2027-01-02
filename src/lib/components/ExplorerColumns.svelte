@@ -229,8 +229,6 @@
 <div class="fx">
   <div class="fx-bar">
     <LocationPicker onselect={openDisk} {volume} />
-    <button class="btn btn-quiet btn-sm" aria-label={t('batch.up')} disabled={crumbs.length < 2}
-      onclick={() => navigate(crumbs[crumbs.length - 2].path)}><Icon name="chevronUp" size={14} /></button>
     <nav aria-label={t('disk.path')} class="fx-path" bind:this={pathBar}>
       {#each crumbs as crumb, i (crumb.path)}
         <button
@@ -238,7 +236,9 @@
           class="fx-seg"
           class:fx-seg-first={i === 0}
           class:fx-seg-on={i === crumbs.length - 1}
+          aria-label={crumb.path}
           aria-current={i === crumbs.length - 1 ? 'location' : undefined}
+          disabled={i === crumbs.length - 1}
           title={crumb.path}
           onclick={() => navigate(crumb.path)}
         >
@@ -547,6 +547,7 @@
     color: var(--color-fg);
     font-weight: 640;
   }
+  .fx-seg:disabled { cursor: default; }
   .fx-seg:focus-visible {
     text-decoration: underline 2px var(--color-accent);
     text-underline-offset: 3px;
