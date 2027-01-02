@@ -3033,7 +3033,7 @@ mod tests {
 
         let report = db.maintain(true);
         assert!(report.prune_applied);
-        assert!(db.get_node(r"C:\").is_some(), "drive root ancestor stays");
+        assert!(db.get_node("C:/").is_some(), "drive root ancestor stays");
         assert!(
             db.get_node("C:/dir").is_some(),
             "mixed-spelling ancestor stays"

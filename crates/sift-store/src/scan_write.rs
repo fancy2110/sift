@@ -891,7 +891,18 @@ mod tests {
         assert!(report.prune_applied);
         assert_eq!(rejected("/b/old"), 0, "out-of-scope rejected row pruned");
         assert_eq!(rejected("/a\\sibling"), 0);
-        assert_eq!(rejected(&current), 1);
+        let remaining_rejections: Vec<String> = c
+            .prepare("SELECT path FROM live WHERE rejected=1 ORDER BY path")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rejected(&current),
+            1,
+            "current scan path: {current:?}; remaining rejections: {remaining_rejections:?}"
+        );
         assert!(index.get_node(&current).is_some());
     }
 
