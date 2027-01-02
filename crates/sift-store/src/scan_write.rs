@@ -497,7 +497,21 @@ mod tests {
             .into_owned();
         let denied = Path::new(root).join("denied").to_string_lossy().into_owned();
         let stale = Path::new(root).join("stale").to_string_lossy().into_owned();
+        let mixed_child = Path::new(root)
+            .join("locked")
+            .to_string_lossy()
+            .into_owned();
+        let mixed_parent = if root.contains('\\') {
+            root.replace('\\', "/")
+        } else {
+            root.replace('/', "\\")
+        };
         let orphan = Path::new(root).join("orphan").to_string_lossy().into_owned();
+        let orphan_parent_alias = if orphan.contains('\\') {
+            orphan.replace('\\', "/")
+        } else {
+            orphan.replace('/', "\\")
+        };
         let missing_parent = Path::new(root)
             .join("missing-parent")
             .to_string_lossy()
@@ -526,14 +540,14 @@ mod tests {
                     orphan,
                     missing_parent,
                     orphan_child,
-                    Path::new(root).join("orphan").to_string_lossy().as_ref(),
+                    orphan_parent_alias,
                     outside,
                 ],
             )
             .unwrap();
             c.execute(
                 "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES
-                 (?1,1,NULL,1,0), (?2,1,NULL,1,1), (?3,1,NULL,1,1), (?4,1,NULL,9223372036854775807,1)",
+                 (?1,1,NULL,1,0), (?2,1,NULL,1,0), (?3,1,NULL,1,1), (?4,1,NULL,9223372036854775807,1)",
                 rusqlite::params![expired_child, stale, outside, orphan],
             )
             .unwrap();
@@ -567,6 +581,24 @@ mod tests {
         writer.reject(&denied).unwrap();
         writer.finish_for_root(root).unwrap();
 
+        // Keep a valid legacy parent_path edge whose spelling differs from
+        // the root written by this scan. Both strings are the same Windows
+        // path, just as when a previous scan mixed Path::join and packed keys.
+        let mixed_live = crate::folder_db::normalize_scope_path(&mixed_child);
+        let c = Connection::open(&db).unwrap();
+        c.execute(
+            "INSERT INTO entries(path,parent_path,is_dir,size,exact,verified,at_ms,direct_files)
+             VALUES (?1,?2,1,23,1,1,1,0)",
+            rusqlite::params![mixed_child, mixed_parent],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES (?1,1,NULL,?2,0)",
+            rusqlite::params![mixed_live, now_ms()],
+        )
+        .unwrap();
+        drop(c);
+
         let before = Connection::open(&db).unwrap();
         let edge: (Option<i64>, Option<String>) = before
             .query_row(
@@ -588,10 +620,21 @@ mod tests {
 
         let first = index.maintain(false).expect("spilled index");
         assert!(first.prune_applied);
-        assert!(index.node(root).is_some(), "scan root was pruned: {root:?}");
+        assert!(
+            index.node(root).is_some(),
+            "scan root was pruned: {root:?}"
+        );
         assert_eq!(index.size(root).size, Some(100), "root size was pruned");
-        assert!(index.node(&child).is_some(), "scan child was pruned: {child:?}");
+        assert!(
+            index.node(&child).is_some(),
+            "scan child was pruned: {child:?}"
+        );
         assert_eq!(index.size(&child).size, Some(40), "child size was pruned");
+        assert!(
+            index.node(mixed_child).is_some(),
+            "equivalent mixed-separator parent edge was treated as orphan"
+        );
+        assert_eq!(index.size(mixed_child).size, Some(23));
 
         let c = Connection::open(&db).unwrap();
         let rejected = |path: &str| -> i64 {
@@ -609,14 +652,32 @@ mod tests {
             .unwrap()
         };
         assert_eq!(rejected(&denied), 1, "current rejected path was pruned");
-        assert_eq!(rejected(&stale), 0, "stale in-scope rejection must clear");
+        assert_eq!(
+            live(&mixed_live),
+            1,
+            "equivalent live listing was treated as dangling"
+        );
+        assert_eq!(live(&stale), 0, "expired in-scope listing must clear");
         assert_eq!(rejected(&outside), 0, "same-prefix out-of-scope row must clear");
         assert_eq!(rejected(&orphan), 0, "orphan rejection must clear");
         assert_eq!(live(&expired_child), 0, "expired listing must clear");
-        assert!(index.node(&expired_child).is_some(), "live expiry keeps node data");
+        assert!(
+            index.node(&expired_child).is_some(),
+            "live expiry keeps node data"
+        );
         assert!(index.node(&orphan).is_none(), "genuine orphan must clear");
-        assert!(index.node(&orphan_child).is_none(), "orphan descendants must clear");
+        assert!(
+            index.node(&orphan_child).is_none(),
+            "orphan descendants must clear"
+        );
+        assert_eq!(index.size(&orphan).size, None, "orphan size must clear");
+        assert_eq!(
+            index.size(&orphan_child).size,
+            None,
+            "orphan descendant size must clear"
+        );
         assert!(index.node(&outside).is_none(), "same-prefix sibling must clear");
+        assert_eq!(index.size(&outside).size, None, "outside size must clear");
 
         let second = index.maintain(false).expect("second maintenance");
         assert!(second.prune_applied);
@@ -635,10 +696,20 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn first_maintenance_preserves_native_and_mixed_roots_with_unindexed_parent() {
-        for root in [r"C:\dir\sub", "C:/dir/sub", r"C:\dir/sub"] {
-            assert_first_maintenance_keeps_scan_scope(root);
-        }
+    fn first_maintenance_preserves_native_root_with_unindexed_parent() {
+        assert_first_maintenance_keeps_scan_scope(r"C:\dir\sub");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_forward_slash_root_with_unindexed_parent() {
+        assert_first_maintenance_keeps_scan_scope("C:/dir/sub");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_mixed_slash_root_with_unindexed_parent() {
+        assert_first_maintenance_keeps_scan_scope(r"C:\dir/sub");
     }
 
     #[test]

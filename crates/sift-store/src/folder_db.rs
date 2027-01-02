@@ -1433,11 +1433,11 @@ pub(crate) fn scope_path_prefix(root: &str) -> String {
     format!("{}{}", normalized.trim_end_matches(separator), separator)
 }
 
-fn scope_path_expression() -> &'static str {
+fn path_key_expression(column: &str) -> String {
     if cfg!(windows) {
-        "replace(path,'/','\\')"
+        format!("replace({column},'/',char(92))")
     } else {
-        "path"
+        column.to_owned()
     }
 }
 
@@ -1497,7 +1497,7 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
             // one component boundary. Keep the Unix comparison byte-for-byte
             // so a literal backslash filename is never treated as a child.
             let prefix = scope_path_prefix(root);
-            let path_expr = scope_path_expression();
+            let path_expr = path_key_expression("path");
             let keep = format!(
                 "({path_expr} IN (SELECT path FROM keep_ancestors)\n\
                  OR substr({path_expr},1,?1) = ?2)"
@@ -1549,8 +1549,11 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
         if full_cleanup {
             // Size rows with no node left (and not an ancestor kept for totals)
             // are stale leftovers; they cannot answer a node/children query.
+            let entry_path_key = path_key_expression("path");
             counts.sizes += tx.execute(
-                "DELETE FROM entries WHERE is_dir IS NULL AND path NOT IN (SELECT path FROM keep_ancestors)",
+                &format!(
+                    "DELETE FROM entries WHERE is_dir IS NULL AND {entry_path_key} NOT IN (SELECT path FROM keep_ancestors)"
+                ),
                 [],
             )? as u64;
             // Drop unreachable subtrees: nodes whose parent row is missing
@@ -1560,17 +1563,23 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
                 "CREATE TEMP TABLE IF NOT EXISTS prune_paths(path TEXT PRIMARY KEY) WITHOUT ROWID;\n\
                  DELETE FROM prune_paths;",
             )?;
-            let orphan_cond = "(n.parent_id IS NOT NULL OR n.parent_path IS NOT NULL)\n\
+            let node_path_key = path_key_expression("n.path");
+            let parent_path_key = path_key_expression("n.parent_path");
+            let existing_path_key = path_key_expression("p.path");
+            let recursive_path_key = path_key_expression("d.path");
+            let down_path_key = path_key_expression("down.path");
+            let orphan_cond = format!("(n.parent_id IS NOT NULL OR n.parent_path IS NOT NULL)\n\
                  AND NOT (\n\
                      (n.parent_id IS NOT NULL\n\
                        AND EXISTS (SELECT 1 FROM nodes p WHERE p.id = n.parent_id))\n\
                      OR (n.parent_path IS NOT NULL\n\
-                       AND EXISTS (SELECT 1 FROM nodes p WHERE p.path = n.parent_path)))";
+                       AND EXISTS (SELECT 1 FROM nodes p WHERE {existing_path_key} = {parent_path_key})))");
+            let not_kept = format!("{node_path_key} NOT IN (SELECT path FROM keep_ancestors)");
             let any_orphan: bool = tx.query_row(
                 &format!(
                     "SELECT EXISTS(\n\
                          SELECT 1 FROM nodes n WHERE {orphan_cond}\n\
-                           AND n.path NOT IN (SELECT path FROM keep_ancestors))"
+                           AND {not_kept})"
                 ),
                 [],
                 |row| row.get::<_, i64>(0),
@@ -1580,27 +1589,36 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
                     &format!(
                         "WITH RECURSIVE down(id, path) AS (\n\
                              SELECT n.id, n.path FROM nodes n WHERE {orphan_cond}\n\
-                               AND n.path NOT IN (SELECT path FROM keep_ancestors)\n\
+                               AND {not_kept}\n\
                              UNION\n\
                              SELECT n.id, n.path FROM nodes n JOIN down d ON n.parent_id = d.id\n\
                              UNION\n\
-                             SELECT n.id, n.path FROM nodes n JOIN down d ON n.parent_path = d.path\n\
+                             SELECT n.id, n.path FROM nodes n JOIN down d ON {parent_path_key} = {recursive_path_key}\n\
                          )\n\
-                         INSERT OR IGNORE INTO prune_paths SELECT path FROM down"
+                         INSERT OR IGNORE INTO prune_paths SELECT {down_path_key} FROM down"
                     ),
                     [],
                 )?;
                 let orphan_live = tx.execute(
-                    "DELETE FROM live WHERE path IN (SELECT path FROM prune_paths)",
+                    &format!(
+                        "DELETE FROM live WHERE {} IN (SELECT path FROM prune_paths)",
+                        path_key_expression("live.path")
+                    ),
                     [],
                 )? as u64;
                 let orphan_sizes: u64 = tx.query_row(
-                    "SELECT count(size) FROM entries WHERE path IN (SELECT path FROM prune_paths)",
+                    &format!(
+                        "SELECT count(size) FROM entries WHERE {} IN (SELECT path FROM prune_paths)",
+                        path_key_expression("entries.path")
+                    ),
                     [],
                     |r| r.get(0),
                 )?;
                 let orphan_nodes = tx.execute(
-                    "DELETE FROM entries WHERE path IN (SELECT path FROM prune_paths)",
+                    &format!(
+                        "DELETE FROM entries WHERE {} IN (SELECT path FROM prune_paths)",
+                        path_key_expression("entries.path")
+                    ),
                     [],
                 )? as u64;
                 counts.live += orphan_live;
@@ -1620,8 +1638,12 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
         tx.execute("DELETE FROM live WHERE rejected=0 AND at_ms < ?1", [cutoff])? as u64;
     let live_dangling = if scope.is_some() {
         tx.execute(
-            "DELETE FROM live WHERE rejected=0\n\
-             AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.path = live.path)",
+            &format!(
+                "DELETE FROM live WHERE rejected=0\n\
+                 AND NOT EXISTS (SELECT 1 FROM nodes n WHERE {} = {})",
+                path_key_expression("n.path"),
+                path_key_expression("live.path")
+            ),
             [],
         )? as u64
     } else {
