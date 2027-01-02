@@ -49,6 +49,12 @@
 
 ---
 
+# Sift #424 · pending Browse listings recover with backoff
+
+2027-01-02，基于 `main 4d9ff46`。`list_dir_entries` 对 Stale/Missing FolderIndex listing 返回 `pending=true` 并排入 visible refresh；Browse 会先渲染快照行，同时将 `explorerRightLoading` 保持为 true。此前最多 12 次、每 300 ms 一次的重试停止后不清 loading，导致 pending 超过约 3.6 s 仍永久禁用 row actions。现在采用 300/600/1200/2400/4800 ms capped backoff 持续重试；只有 listing ready 才清除 loading，pending 期间继续拒绝队列操作，切换 Browse 路径会取消旧 timer 并重置 retry path。
+
+回归在 `scripts/folder-add-idle.cjs`：模拟两次 pending 后 ready，验证按钮从 disabled 恢复；模拟持续 pending，验证仍 disabled；导航到新目录后验证原路径没有后续重试。验证：`pnpm check` 0 errors/warnings、`pnpm build` 通过（既有 large-chunk advisory）、定向 Playwright 脚本通过；`git diff --check` 通过。未运行后端测试（本补丁只改前端 retry 行为），未操作 live dev，也未访问或改动数据库/用户数据。
+
 # Sift #424 · 未扫描时手动复核与文件监听并发
 
 2027-01-02，分支 `fancy2110/cleanup-manual-live`，基线 `dd4e27e`。本次使用临时目录、内存 Store 和模拟 IPC，未操作运行中的 dev 窗口，未对用户文件执行清理。

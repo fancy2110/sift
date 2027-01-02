@@ -11,6 +11,8 @@ function idleFixture() {
   window.test.marked = [];
   window.test.listed = [];
   window.test.watched = [];
+  window.test.pendingRemaining = 0;
+  window.test.pendingForever = false;
   // Last-known snapshot from the persisted FolderIndex: ordinary folders and
   // files, one partial folder total, and one rejected directory.
   const entries = [
@@ -34,7 +36,9 @@ function idleFixture() {
     if (name === 'list_dir_entries') {
       window.test.listed.push({ ...args });
       const path = args.path || root;
-      return { path, pending: false, entries: path === root ? entries : [] };
+      const pending = window.test.pendingForever || window.test.pendingRemaining > 0;
+      if (window.test.pendingRemaining > 0) window.test.pendingRemaining -= 1;
+      return { path, pending, entries: path === root ? entries : [] };
     }
     if (name === 'mark_path') {
       window.test.marked.push({ ...args });
@@ -164,6 +168,34 @@ function idleFixture() {
     assert.match(await dialog.innerText(), /Other/);
     await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'detached' });
+
+    // A stale listing stays read-only until refreshes report ready, while
+    // bounded backoff eventually re-enables its row actions.
+    const beforePending = await act(() => test.listed.length);
+    await act(() => { test.pendingRemaining = 2; });
+    await meta().getByRole('button', { name: '刷新' }).click();
+    await page.waitForFunction(n => test.listed.length > n, beforePending);
+    assert.equal(await addBtn('Other').isDisabled(), true);
+    await page.waitForFunction(() =>
+      !document.querySelector('.fx-file[title="/Synthetic/Small/Other"] .fx-act')?.disabled,
+      null, { timeout: 6000 });
+    assert.equal(await act(() => test.pendingRemaining), 0);
+
+    // A permanently pending listing never becomes queueable. Moving to a
+    // fresh path cancels its scheduled retry rather than polling the old one.
+    const beforeUnresolved = await act(() => test.listed.length);
+    await act(() => { test.pendingForever = true; });
+    await meta().getByRole('button', { name: '刷新' }).click();
+    await page.waitForFunction(n => test.listed.length > n, beforeUnresolved);
+    assert.equal(await addBtn('Other').isDisabled(), true);
+    const rootRequests = await act(() =>
+      test.listed.filter(row => (row.path || '/Synthetic/Small') === '/Synthetic/Small').length);
+    await act(() => { test.pendingForever = false; });
+    await row('Other').locator('.fx-open').click();
+    await page.locator('.fx-seg-on').filter({ hasText: 'Other' }).waitFor();
+    await page.waitForTimeout(700);
+    assert.equal(await act(() =>
+      test.listed.filter(row => (row.path || '/Synthetic/Small') === '/Synthetic/Small').length), rootRequests);
 
     assert.deepEqual(errors, []);
     console.log('idle/unverified queue add, remove, count, manual review and refresh OK');

@@ -240,6 +240,7 @@ class AppStore {
   private folderChangedDuringLoad = false;
   private pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingRetries = 0;
+  private pendingRetryPath = '';
   previewNotice = $state('');
   explorerSelected = $state<DirEntry | null>(null);
   /** Recursive total of the current directory; null while it is computed. */
@@ -1740,9 +1741,17 @@ class AppStore {
 
   /** Open a directory without requiring a scan (home when no path is given). */
   async openExplorer(path?: string, live = false, force=false) {
+    const startPath = path ?? this.currentNode?.path ?? '';
+    if (this.pendingRetryTimer && (startPath !== this.pendingRetryPath || live)) {
+      clearTimeout(this.pendingRetryTimer);
+      this.pendingRetryTimer = null;
+    }
+    if (!live || startPath !== this.pendingRetryPath) {
+      this.pendingRetries = 0;
+      this.pendingRetryPath = startPath;
+    }
     const seq = ++this.explorerSeq;
     this.previewSeq++;
-    const startPath = path ?? this.currentNode?.path ?? '';
     if (startPath && (!live || force)) this.focusExplorer(startPath);
     if (live && (this.explorerAi.loading || this.explorerQuality === 'rejected')) {
       this.explorerAi = { loading: false, error: '', summary: '', items: {} };
@@ -1851,19 +1860,21 @@ class AppStore {
     const scanOwnsPath = this.scanning && this.scopePath && pathIsWithin(resolved, this.scopePath);
     if (pending && !scanOwnsPath) {
       // The fetch may finish before the listener is registered (for example
-      // when the last tab is restored during startup). Poll the Store a few
-      // times instead of leaving the spinner stuck on a missed event.
+      // when the last tab is restored during startup). Keep retrying with
+      // bounded exponential backoff; pending listings stay read-only until
+      // the index reports a fresh snapshot.
+      this.pendingRetryPath = resolved;
       if (this.pendingRetryTimer) clearTimeout(this.pendingRetryTimer);
-      if (this.pendingRetries < 12) {
-        this.pendingRetryTimer = setTimeout(() => {
-          this.pendingRetryTimer = null;
-          if (this.explorerPath !== resolved || !this.explorerRightLoading) return;
-          this.pendingRetries += 1;
-          void this.openExplorer(resolved, true);
-        }, 300);
-      }
+      const delay = Math.min(300 * 2 ** Math.min(this.pendingRetries, 4), 4800);
+      this.pendingRetries += 1;
+      this.pendingRetryTimer = setTimeout(() => {
+        this.pendingRetryTimer = null;
+        if (seq !== this.explorerSeq || this.explorerPath !== resolved || !this.explorerRightLoading) return;
+        void this.openExplorer(resolved, true);
+      }, delay);
     } else {
       this.pendingRetries = 0;
+      this.pendingRetryPath = '';
       if (this.pendingRetryTimer) {
         clearTimeout(this.pendingRetryTimer);
         this.pendingRetryTimer = null;
