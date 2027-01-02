@@ -797,17 +797,25 @@ mod tests {
         let db = t.path().join("db");
         let index = open(&db);
         assert!(index.commit_revision());
+        let root = "/a";
+        let current = Path::new(root)
+            .join("current")
+            .to_string_lossy()
+            .into_owned();
         {
             let c = Connection::open(&db).unwrap();
-            c.execute_batch(
+            c.execute(
                 "INSERT INTO entries(path,size,exact,verified,at_ms,direct_files,signature)
-                     VALUES('/a',30,1,1,1,10,123),('/a/current',20,1,1,1,20,456);
-                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
+                 VALUES(?1,30,1,1,1,10,123),(?2,20,1,1,1,20,456)",
+                rusqlite::params![root, current],
+            )
+            .unwrap();
+            c.execute_batch(
+                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
                  INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/b/old',1,NULL,1,1);",
             )
             .unwrap();
         }
-        let root = "/a";
         let mut page = listing(root);
         page.dir_count = 1;
         page.entries.push(sift_core::DirectoryEntry::new(
@@ -822,7 +830,7 @@ mod tests {
         let mut w = index.begin_scan().unwrap().unwrap();
         w.listed(&page).unwrap();
         w.sized(root, 0, true).unwrap();
-        w.reject("/a/current").unwrap();
+        w.reject(&current).unwrap();
         w.finish_for_root(root).unwrap();
 
         let c = Connection::open(&db).unwrap();
@@ -843,21 +851,21 @@ mod tests {
         // Both paths had size-only rows before the scan. A new listing
         // creates the edge, and rejection clears every piece of size proof.
         assert_eq!(index.size("/a").size, Some(0));
-        assert_eq!(index.size("/a/current").size, None);
-        assert_eq!(index.children("/a")[0].path, "/a/current");
+        assert_eq!(index.size(&current).size, None);
+        assert_eq!(index.children("/a")[0].path, current);
         let cleared: bool = c
             .query_row(
                 "SELECT size IS NULL AND exact IS NULL AND verified IS NULL
                         AND at_ms IS NULL AND direct_files=0 AND signature IS NULL
-                 FROM entries WHERE path='/a/current'",
-                [],
+                 FROM entries WHERE path=?1",
+                [current.as_str()],
                 |row| row.get(0),
             )
             .unwrap();
         assert!(cleared);
         assert_eq!(rejected("/a/old"), 0, "stale rejected row under scope goes");
         assert_eq!(
-            rejected("/a/current"),
+            rejected(&current),
             1,
             "a rejection reported by this scan stays"
         );
@@ -866,7 +874,7 @@ mod tests {
         let report = index.maintain(true).expect("spilled index");
         assert!(report.prune_applied);
         assert_eq!(rejected("/b/old"), 0, "out-of-scope rejected row pruned");
-        assert_eq!(rejected("/a/current"), 1);
-        assert!(index.get_node("/a/current").is_some());
+        assert_eq!(rejected(&current), 1);
+        assert!(index.get_node(&current).is_some());
     }
 }

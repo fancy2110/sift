@@ -1465,13 +1465,21 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
         let prior_root = meta_value(&tx, "pruned_root");
         let scope_changed = prior_root.as_deref() != Some(root.as_str());
         if !is_fs_root && scope_changed {
-            let trimmed = root.trim_end_matches(std::path::MAIN_SEPARATOR);
-            let prefix = format!("{trimmed}{}", std::path::MAIN_SEPARATOR);
-            let prefix_len = prefix.chars().count() as i64;
+            // Stored paths may come from either separator spelling: paths
+            // returned by Path::join use the platform separator, while
+            // packed listing paths use '/'. Match both when pruning so a
+            // Windows scan rooted at a slash-prefixed path keeps its children.
+            let trimmed = root.trim_end_matches(|ch| ch == '/' || ch == '\\');
+            let slash_prefix = format!("{trimmed}/");
+            let backslash_prefix = format!("{trimmed}\\");
+            let slash_prefix_len = slash_prefix.chars().count() as i64;
+            let backslash_prefix_len = backslash_prefix.chars().count() as i64;
             // A surviving in-scope node whose parent is out of scope keeps
             // its parent path as a parent_path edge before the parent row is
             // deleted (v5 kept the parent text verbatim).
-            let keep = "(path IN (SELECT path FROM keep_ancestors) OR substr(path,1,?1) = ?2)";
+            let keep = "(path IN (SELECT path FROM keep_ancestors)\n\
+                         OR substr(path,1,?1) = ?2\n\
+                         OR substr(path,1,?3) = ?4)";
             tx.execute(
                 &format!(
                     "UPDATE entries SET parent_path=(SELECT p.path FROM nodes p WHERE p.id=entries.parent_id),\n\
@@ -1479,23 +1487,43 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
                      WHERE parent_id IS NOT NULL AND {keep}\n\
                        AND parent_id IN (SELECT id FROM nodes WHERE NOT {keep})"
                 ),
-                rusqlite::params![prefix_len, prefix],
+                rusqlite::params![
+                    slash_prefix_len,
+                    slash_prefix,
+                    backslash_prefix_len,
+                    backslash_prefix
+                ],
             )?;
             let outside = format!("NOT {keep}");
             let (nodes, sizes) = tx.query_row(
                 &format!("SELECT count(is_dir),count(size) FROM entries WHERE {outside}"),
-                rusqlite::params![prefix_len, prefix],
+                rusqlite::params![
+                    slash_prefix_len,
+                    slash_prefix,
+                    backslash_prefix_len,
+                    backslash_prefix
+                ],
                 |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
             )?;
             counts.nodes += nodes;
             counts.sizes += sizes;
             counts.live += tx.execute(
                 &format!("DELETE FROM live WHERE {outside}"),
-                rusqlite::params![prefix_len, prefix],
+                rusqlite::params![
+                    slash_prefix_len,
+                    slash_prefix,
+                    backslash_prefix_len,
+                    backslash_prefix
+                ],
             )? as u64;
             tx.execute(
                 &format!("DELETE FROM entries WHERE {outside}"),
-                rusqlite::params![prefix_len, prefix],
+                rusqlite::params![
+                    slash_prefix_len,
+                    slash_prefix,
+                    backslash_prefix_len,
+                    backslash_prefix
+                ],
             )?;
         }
         if scope_changed {
@@ -2838,6 +2866,8 @@ mod tests {
             node("/", None),
             node("/a", Some("/")),
             node("/a/keep", Some("/a")),
+            // Also exercise the separator emitted by Path::join on Windows.
+            node("/a\\native-separator", Some("/a")),
             node("/a/orphan", Some("/a/missing")),
             node("/a/orphan/child", Some("/a/orphan")),
             node("/b", Some("/")),
@@ -2847,6 +2877,7 @@ mod tests {
             size("/", 1),
             size("/a", 2),
             size("/a/keep", 3),
+            size("/a\\native-separator", 8),
             size("/a/orphan", 4),
             size("/a/orphan/child", 5),
             size("/b", 6),
@@ -2882,6 +2913,11 @@ mod tests {
         );
         assert_eq!(report.pruned_live, 2, "/a/expired and /b/old");
         assert!(db.get_node("/a/keep").is_some());
+        assert!(db.get_node("/a\\native-separator").is_some());
+        assert_eq!(
+            db.get_size("/a\\native-separator").map(|row| row.size),
+            Some(8)
+        );
         assert!(db.get_node("/").is_some(), "ancestors stay for totals");
         assert!(db.get_node("/a").is_some());
         assert!(db.get_node("/a/orphan").is_none());
@@ -2920,7 +2956,7 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(db.counts(), before);
-        assert_eq!(before, (3, 3)); // "/", "/a", "/a/keep" nodes and sizes
+        assert_eq!(before, (4, 4)); // "/", "/a", and the two kept descendants
     }
 
     #[test]
