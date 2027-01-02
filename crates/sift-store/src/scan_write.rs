@@ -807,11 +807,30 @@ mod tests {
         let db = t.path().join("db");
         let index = open(&db);
         assert!(index.commit_revision());
-        let root = "/a";
+        let root = if cfg!(windows) {
+            r"C:\dir\a"
+        } else {
+            "/a"
+        };
         let current = Path::new(root)
             .join("current")
             .to_string_lossy()
             .into_owned();
+        let stale = if cfg!(windows) {
+            "C:/dir/a/old"
+        } else {
+            "/a/old"
+        };
+        let native_separator_stale = if cfg!(windows) {
+            "C:/dir/a\\sibling"
+        } else {
+            "/a\\sibling"
+        };
+        let outside = if cfg!(windows) {
+            "C:/dir/other/old"
+        } else {
+            "/b/old"
+        };
         {
             let c = Connection::open(&db).unwrap();
             c.execute(
@@ -820,10 +839,10 @@ mod tests {
                 rusqlite::params![root, current],
             )
             .unwrap();
-            c.execute_batch(
-                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
-                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a\\sibling',1,NULL,1,1);\n\
-                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/b/old',1,NULL,1,1);",
+            c.execute(
+                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES
+                 (?1,1,NULL,1,1), (?2,1,NULL,1,1), (?3,1,NULL,1,1)",
+                rusqlite::params![stale, native_separator_stale, outside],
             )
             .unwrap();
         }
@@ -849,7 +868,7 @@ mod tests {
             c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
                 .ok()
         };
-        assert_eq!(meta("root").as_deref(), Some("/a"));
+        assert_eq!(meta("root").as_deref(), Some(root));
         assert!(meta("scan_at").is_some());
         let rejected = |path: &str| -> i64 {
             c.query_row(
@@ -861,9 +880,9 @@ mod tests {
         };
         // Both paths had size-only rows before the scan. A new listing
         // creates the edge, and rejection clears every piece of size proof.
-        assert_eq!(index.size("/a").size, Some(0));
+        assert_eq!(index.size(root).size, Some(0));
         assert_eq!(index.size(&current).size, None);
-        assert_eq!(index.children("/a")[0].path, current);
+        assert_eq!(index.children(root)[0].path, current);
         let cleared: bool = c
             .query_row(
                 "SELECT size IS NULL AND exact IS NULL AND verified IS NULL
@@ -874,9 +893,9 @@ mod tests {
             )
             .unwrap();
         assert!(cleared);
-        assert_eq!(rejected("/a/old"), 0, "stale rejected row under scope goes");
+        assert_eq!(rejected(stale), 0, "stale rejected row under scope goes");
         assert_eq!(
-            rejected("/a\\sibling"),
+            rejected(native_separator_stale),
             if cfg!(windows) { 0 } else { 1 },
             "backslash is a scope separator only on Windows"
         );
@@ -885,23 +904,16 @@ mod tests {
             1,
             "a rejection reported by this scan stays"
         );
-        assert_eq!(rejected("/b/old"), 1, "outside scope waits for prune");
+        assert_eq!(rejected(outside), 1, "outside scope waits for prune");
 
         let report = index.maintain(true).expect("spilled index");
         assert!(report.prune_applied);
-        assert_eq!(rejected("/b/old"), 0, "out-of-scope rejected row pruned");
-        assert_eq!(rejected("/a\\sibling"), 0);
-        let remaining_rejections: Vec<String> = c
-            .prepare("SELECT path FROM live WHERE rejected=1 ORDER BY path")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
+        assert_eq!(rejected(outside), 0, "out-of-scope rejected row pruned");
+        assert_eq!(rejected(native_separator_stale), 0);
         assert_eq!(
             rejected(&current),
             1,
-            "current scan path: {current:?}; remaining rejections: {remaining_rejections:?}"
+            "current scan path: {current:?}; scope root: {root:?}"
         );
         assert!(index.get_node(&current).is_some());
     }
