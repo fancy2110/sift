@@ -699,6 +699,14 @@ fn watch_job(
                 again = true;
             }
             let legacy_periodic = !explicit_request && periodic_due && epoch == 0;
+            // Only a timer-only pass starting from an idle watcher can
+            // finish silently. Never swallow the completion of a stale event.
+            let silent_poll = legacy_periodic
+                && work.is_empty()
+                && pending.is_empty()
+                && !deferred_audit
+                && watched.is_some()
+                && !state.stale.load(Ordering::Acquire);
             if explicit_request || legacy_periodic || (again && audit.is_empty()) {
                 if audit.is_empty() {
                     again = false;
@@ -719,8 +727,11 @@ fn watch_job(
                 }
                 last = Instant::now();
                 stale = false;
+                // Cleanup must still wait while we read the directory.
                 state.stale.store(true, Ordering::Release);
-                emit("fs://stale", epoch.into());
+                if !silent_poll {
+                    emit("fs://stale", epoch.into());
+                }
             } else if !explicit_request
                 && periodic_due
                 && epoch != 0
@@ -946,7 +957,22 @@ fn watch_job(
                         let old = folders.signature(&path);
                         let current = folders.size(&path);
                         let same = old == Some((signature as i64, direct));
-                        if same && current.size.is_some() && (cold.is_none() || current.verified) {
+                        // Unverified listings may lack a certified signature.
+                        // Only compare full rows when no signature is available.
+                        // Never override an actual signature mismatch.
+                        let prior_same = old.is_none() && !summarized && {
+                            let mut prior = folders.list(&path);
+                            prior.state != ListingState::Missing && {
+                                prior.entries.sort_by(|a, b| a.path.cmp(&b.path));
+                                let mut sorted: Vec<_> = rows.iter().collect();
+                                sorted.sort_by(|a, b| a.path.cmp(&b.path));
+                                prior.entries.iter().eq(sorted)
+                            }
+                        };
+                        if (same || (silent_poll && prior_same && !current.verified))
+                            && current.size.is_some()
+                            && (cold.is_none() || current.verified)
+                        {
                             // An audit may visit millions of rows. Do not
                             // replace compact scan entries with full paths.
                             if focus.as_ref() == Some(&dir) {
@@ -956,23 +982,8 @@ fn watch_job(
                         }
                         if current.quality == sift_core::SizeQuality::Rejected {
                             access_changed = true;
-                        } else if old.is_some() || summarized {
+                        } else if !prior_same {
                             changed_dirs.push(path.clone());
-                        } else {
-                            let prior = folders.list(&path);
-                            if prior.state == ListingState::Missing {
-                                // A new subtree or a legacy row without a baseline
-                                // cannot authorize cleanup of this branch.
-                                changed_dirs.push(path.clone());
-                            } else {
-                                let mut previous = prior.entries;
-                                previous.sort_by(|a, b| a.path.cmp(&b.path));
-                                let mut sorted = rows.clone();
-                                sorted.sort_by(|a, b| a.path.cmp(&b.path));
-                                if previous != sorted {
-                                    changed_dirs.push(path.clone());
-                                }
-                            }
                         }
                         if epoch != 0 && dir != root && !current.verified {
                             unverified.push(path.clone());
@@ -1070,7 +1081,12 @@ fn watch_job(
                     // Draining edits queued during a scan must not discard the
                     // analysis tree before the UI even gets to analyze it.
                     // Only direct listings belong here, never ancestor sums.
-                    if access_changed || !folders.note_changed_dirs(&changed_dirs) {
+                    let recorded = if cold.is_some() && epoch == 0 {
+                        folders.note_baseline_dirs(&changed_dirs)
+                    } else {
+                        folders.note_changed_dirs(&changed_dirs)
+                    };
+                    if access_changed || !recorded {
                         folders.mark_analysis_invalid(true);
                         manager.invalidate_analysis();
                     }
@@ -1118,6 +1134,13 @@ fn watch_job(
                     folders.mark_audit_unknown(!complete);
                 }
                 explicit_pass = false;
+            }
+            if silent_poll && changed.is_empty() && pending.is_empty() && !stale && !deferred_audit
+            {
+                state.stale.store(false, Ordering::Release);
+                #[cfg(test)]
+                state.passes.fetch_add(1, Ordering::Release);
+                continue;
             }
             if !changed.is_empty() || (audit.is_empty() && !watchdog_only) {
                 if let Some((_, id)) = &cold {
@@ -2304,6 +2327,92 @@ mod tests {
         assert_eq!(event["verification"]["complete"], false);
         assert!(event["listingChanged"].as_array().unwrap().len() <= 128);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn epoch_zero_periodic_audit_skips_unchanged_unverified_listing() {
+        let tmp = std::env::temp_dir().join(format!("sift-quiet-zero-{}", std::process::id()));
+        let root = tmp.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub").join("f"), [1; 4096]).unwrap();
+        let root_key = root.to_string_lossy().into_owned();
+        let listing = read_entries(&root_key, &LinkOwners::default()).unwrap();
+        let signature = listing.signature;
+        let rows: Vec<FolderEntry> = listing.entries.into_iter().map(FolderEntry::from).collect();
+        let idx = FolderIndex::default();
+        idx.enable_spilled(sift_store::folder_db::FolderDb::open(tmp.join("db")).unwrap());
+        idx.reconcile_observed(
+            0,
+            vec![(root_key.clone(), rows)],
+            &[],
+            HashMap::from([(root_key.clone(), signature)]),
+        )
+        .unwrap();
+        // The child has no measured size yet, so the parent is unverified and
+        // has no stored signature — the real epoch-zero dev state.
+        assert!(idx.size(&root_key).size.is_some());
+        assert!(!idx.size(&root_key).verified);
+        assert_eq!(idx.signature(&root_key), None);
+        let revision = idx.live_revision();
+
+        let state = FsWatcherState::default();
+        state.no_pace.store(true, Ordering::Release);
+        state.audit_after_ms.store(1, Ordering::Release);
+        let manager = ScanManager::default();
+        let active = Arc::new(AtomicBool::new(true));
+        *state.root.lock().unwrap() = Some(root.clone());
+        *state.focus.lock().unwrap() = Some(root.clone());
+        let run = watch_job(root.clone(), 0, active.clone());
+        let events = Mutex::new(Vec::<String>::new());
+        std::thread::scope(|scope| {
+            let _stop = Stop(active.clone());
+            let handle = scope.spawn(|| {
+                run(
+                    &manager,
+                    &state,
+                    &FetchQueue::default(),
+                    &idx,
+                    None,
+                    &|name, _| events.lock().unwrap().push(name.to_string()),
+                )
+            });
+            let until = Instant::now() + Duration::from_secs(5);
+            while state.passes.load(Ordering::Acquire) < 2 {
+                assert!(Instant::now() < until, "timer polls did not settle");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                idx.live_revision(),
+                revision,
+                "unchanged epoch-zero audits must not rewrite the tree"
+            );
+            assert!(events.lock().unwrap().is_empty());
+
+            // A real change is still reconciled and published live.
+            fs::write(root.join("new.bin"), [7; 4096]).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while idx.live_revision() == revision
+                || !events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "fs://revision")
+                || !idx
+                    .list(&root_key)
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == "new.bin")
+            {
+                assert!(Instant::now() < until, "live change was not reconciled");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(idx.changed_within(&root));
+            assert!(idx.overlaps_change(&root));
+            active.store(false, Ordering::Release);
+            handle.join().unwrap();
+        });
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]

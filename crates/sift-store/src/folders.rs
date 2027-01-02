@@ -286,6 +286,13 @@ pub struct FolderIndex {
     // Direct listings changed since the scan. Never use an old verdict for
     // a changed subtree or for an ancestor which would remove it recursively.
     changed_dirs: Mutex<BTreeSet<PathBuf>>,
+    live_changes_lost: AtomicBool,
+    /// Diffs found by an epoch-zero cold verification against the persisted
+    /// snapshot. They block unattended cleanup (`has_changed_dirs`) but are
+    /// not live changes relative to a path the user just marked from the
+    /// current listing; explicit manual cleanup relies on the mark-time
+    /// fingerprint plus the live revision gate for those.
+    baseline_dirs: Mutex<BTreeSet<PathBuf>>,
     audit_unknown: AtomicBool,
     ack_errors: AtomicU64,
     rejected: Mutex<HashSet<String>>,
@@ -339,6 +346,8 @@ impl Default for FolderIndex {
         Self {
             analysis_invalid: AtomicBool::new(false),
             changed_dirs: Default::default(),
+            live_changes_lost: AtomicBool::new(false),
+            baseline_dirs: Default::default(),
             audit_unknown: AtomicBool::new(false),
             ack_errors: AtomicU64::new(0),
             listings: Mutex::new(HashMap::new()),
@@ -388,6 +397,7 @@ impl FolderIndex {
     }
     pub fn has_changed_dirs(&self) -> bool {
         !self.changed_dirs.lock().unwrap().is_empty()
+            || !self.baseline_dirs.lock().unwrap().is_empty()
     }
     pub fn review_blocked(&self) -> bool {
         self.audit_unknown.load(Ordering::Acquire) || self.analysis_invalid.load(Ordering::Acquire)
@@ -395,9 +405,13 @@ impl FolderIndex {
     pub fn reset_analysis_scope(&self) {
         self.mark_analysis_invalid(true);
         self.changed_dirs.lock().unwrap().clear();
+        self.live_changes_lost.store(false, Ordering::Release);
+        self.baseline_dirs.lock().unwrap().clear();
     }
     pub fn changed_dirs(&self) -> Vec<PathBuf> {
-        self.changed_dirs.lock().unwrap().iter().cloned().collect()
+        let mut dirs: BTreeSet<PathBuf> = self.changed_dirs.lock().unwrap().clone();
+        dirs.extend(self.baseline_dirs.lock().unwrap().iter().cloned());
+        dirs.into_iter().collect()
     }
     /// The caller holds the scan generation gate. Fall back to a global
     /// invalidation if the bounded change history cannot cover every edit.
@@ -409,6 +423,7 @@ impl FolderIndex {
                 continue;
             }
             if changed.len() >= 4096 {
+                self.live_changes_lost.store(true, Ordering::Release);
                 self.mark_analysis_invalid(true);
                 return false;
             }
@@ -416,9 +431,37 @@ impl FolderIndex {
         }
         true
     }
+    /// Record a cold epoch-zero listing diff. It still blocks unattended
+    /// cleanup, but `overlaps_change` stays reserved for live changes.
+    pub fn note_baseline_dirs(&self, dirs: &[String]) -> bool {
+        let mut baseline = self.baseline_dirs.lock().unwrap();
+        for dir in dirs {
+            let path = Path::new(dir);
+            if baseline.contains(path) {
+                continue;
+            }
+            if baseline.len() >= 4096 {
+                self.mark_analysis_invalid(true);
+                return false;
+            }
+            baseline.insert(path.to_owned());
+        }
+        true
+    }
     pub fn overlaps_change(&self, path: &Path) -> bool {
         let changed = self.changed_dirs.lock().unwrap();
         path.ancestors().any(|p| changed.contains(p))
+            || changed
+                .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+                .next()
+                .is_some_and(|p| p.starts_with(path))
+    }
+    /// Epoch-zero manual cleanup checks the target subtree, excluding
+    /// ancestor listings and cold baselines. Lost live history is unsafe
+    /// even for an otherwise unchanged manual target.
+    pub fn changed_within(&self, path: &Path) -> bool {
+        let changed = self.changed_dirs.lock().unwrap();
+        self.live_changes_lost.load(Ordering::Acquire)
             || changed
                 .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
                 .next()
@@ -448,6 +491,22 @@ impl FolderIndex {
             .filter(|path| std::path::Path::new(path).starts_with(root))
             .cloned()
             .collect()
+    }
+
+    /// Whether `path` is a rejected directory, contains one, or sits inside
+    /// one. Manual cleanup is scoped to the explicitly marked target, so an
+    /// unrelated rejected branch elsewhere under the scope must not block it,
+    /// while touching any part of a rejected branch still does.
+    pub fn rejected_conflicts(&self, path: &std::path::Path) -> bool {
+        let _view = self.visibility.read().unwrap();
+        self.rejected
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|rejected| {
+                let rejected = std::path::Path::new(rejected);
+                rejected.starts_with(path) || path.starts_with(rejected)
+            })
     }
 
     /// Whether any directory under `root` is currently rejected. Does not
@@ -2219,6 +2278,20 @@ impl FolderIndex {
         ok
     }
 
+    /// Run one synchronous maintenance pass against the SQLite runtime index:
+    /// prune stale/orphan rows + expired live listings, truncate the WAL, and
+    /// (when `force_vacuum` or the freelist thresholds are met) VACUUM.
+    /// Returns `None` when the index is still memory-only.
+    pub fn maintain(&self, force_vacuum: bool) -> Option<crate::folder_db::MaintenanceReport> {
+        let _gate = self.spill.gate.lock().unwrap();
+        if !self.is_spilled() {
+            return None;
+        }
+        self.flush_pending();
+        let db = self.db()?;
+        db.maintain(force_vacuum).into()
+    }
+
     /// Flush any buffered writes before a read or a recompute touches the
     /// store, so a just-written row is visible to a SQLite query.
     fn flush_pending(&self) {
@@ -3797,7 +3870,9 @@ mod tests {
         assert!(!index.note_changed_dirs(&["/scan/overflow".into()]));
         assert!(index.review_blocked());
         assert_eq!(index.changed_dirs().len(), dirs.len());
+        assert!(index.changed_within(Path::new("/scan/overflow")));
         index.reset_analysis_scope();
+        assert!(!index.changed_within(Path::new("/scan/overflow")));
         assert!(index.changed_dirs().is_empty());
         assert!(index.review_blocked());
     }

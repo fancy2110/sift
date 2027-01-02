@@ -96,7 +96,7 @@ impl Store {
         // A stale pre-spill dump from an older build: no code reads the
         // `.oversized` variant anymore, and on a full-volume scan it wasted
         // ~700 MiB. Remove it at startup; the live artifacts are the SQLite
-        // runtime index and the compact snapshot.
+        // runtime index and the scan journal.
         let _ = std::fs::remove_file(paths.legacy_oversized_tree());
 
         let verdicts = match read_document::<Vec<VerdictRecord>>(&paths.verdicts()) {
@@ -200,69 +200,33 @@ impl Store {
             // materializes ~2.9 GiB of HashMaps in memory (steady-state target
             // <500 MiB). A scan writes straight into the index as directories
             // are announced, so there is no one-shot dump and no allocator
-            // high-water mark after it. The compact snapshot migrates into the
-            // index on first run and remains the fallback recovery source.
+            // high-water mark after it. Rebuild stale caches by scanning again.
             let db_path = paths.folder_index_db();
             let db = match crate::folder_db::FolderDb::open(&db_path) {
                 Ok(db) => Some(db),
                 Err(error) => {
                     eprintln!("folder index open failed: {error}");
-                    // A corrupt/foreign file must not block startup; replace
-                    // it with a fresh empty index.
-                    let _ = std::fs::remove_file(&db_path);
-                    crate::folder_db::FolderDb::open(&db_path).ok()
+                    // Only replace a confirmed corrupt index. A busy database,
+                    // failed upgrade or newer schema can still hold a valid tree.
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                    ) {
+                        let _ = std::fs::remove_file(&db_path);
+                        crate::folder_db::FolderDb::open(&db_path).ok()
+                    } else {
+                        None
+                    }
                 }
             };
-            match db {
-                Some(db) if !db.has_rows() => {
-                    // Empty index: migrate the last snapshot into it, then let
-                    // the background spill move the restored tree to SQLite.
-                    store.folders.enable_spilled(db);
-                    match store.folders.restore_from(&paths.tree_snapshot()) {
-                        Ok(true) => {
-                            let report = store.folders.validate();
-                            if !report.is_consistent() {
-                                eprintln!(
-                                    "tree snapshot inconsistent: {} listing mismatch(es), {} size mismatch(es); recomputing",
-                                    report.listing_mismatches,
-                                    report.size_mismatches.len()
-                                );
-                                store.folders.recompute_all_sizes();
-                            }
-                            // The compact snapshot supersedes the legacy
-                            // monolithic JSON; remove the old file only after a
-                            // successful restore.
-                            let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
-                            let _ = store.folders.spill(&db_path);
-                        }
-                        _ => {
-                            // No snapshot either (first install): stay spilled
-                            // on the empty index; a scan fills it.
-                        }
-                    }
+            if let Some(db) = db {
+                // Never reimport pre-SQLite measurements after an index reset.
+                // A new scan supplies fresh proof and fresh rejection markers.
+                if db.has_rows() {
+                    let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
                 }
-                Some(db) => {
-                    // Live index from a previous session: serve straight from
-                    // it, no snapshot decode, no memory spike.
-                    store.folders.enable_spilled(db);
-                }
-                None => {
-                    // No usable index at all: memory mode until the next
-                    // scan's spill.
-                    if let Ok(true) = store.folders.restore_from(&paths.tree_snapshot()) {
-                        let report = store.folders.validate();
-                        if !report.is_consistent() {
-                            eprintln!(
-                                "tree snapshot inconsistent: {} listing mismatch(es), {} size mismatch(es); recomputing",
-                                report.listing_mismatches,
-                                report.size_mismatches.len()
-                            );
-                            store.folders.recompute_all_sizes();
-                        }
-                        let _ = std::fs::remove_file(paths.root().join("size-tree.json"));
-                        let _ = store.folders.spill(&db_path);
-                    }
-                }
+                store.folders.enable_spilled(db);
+                let _ = std::fs::remove_file(paths.tree_snapshot());
             }
         }
         (store, warnings)
@@ -899,6 +863,187 @@ mod tests {
     }
 
     #[test]
+    fn resetting_the_scan_cache_preserves_decisions_and_discards_old_snapshots() {
+        let paths = temp_paths("reset-boundary");
+        let (store, _) = Store::open(paths.clone());
+        store.note_kept(&item("build", Safety::Review, 700), 1);
+        store.save().unwrap();
+        drop(store);
+        let decisions = std::fs::read(paths.decisions()).unwrap();
+        let cache = FolderIndex::default();
+        cache.apply("/stale", "/stale", Vec::new());
+        cache.apply_size("/stale", 999, true);
+        cache.snapshot_if_dirty(&paths.tree_snapshot(), true).unwrap();
+        assert!(paths.tree_snapshot().exists());
+        let db = paths.folder_index_db();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP VIEW sizes; DROP VIEW nodes; DROP TABLE entries;
+             CREATE TABLE nodes(path TEXT PRIMARY KEY); INSERT INTO nodes VALUES('/stale');
+             CREATE TABLE sizes(path TEXT PRIMARY KEY); PRAGMA user_version=5;",
+        )
+        .unwrap();
+        drop(conn);
+        let (store, warnings) = Store::open(paths.clone());
+        assert!(warnings.is_empty());
+        assert!(store.folders().is_spilled());
+        assert!(!paths.tree_snapshot().exists());
+        assert!(store.folders().node("/stale").is_none());
+        assert_eq!(store.folders().size("/stale").size, None);
+        assert_eq!(store.decisions().entries[0].outcome, DecisionOutcome::Kept);
+        assert_eq!(std::fs::read(paths.decisions()).unwrap(), decisions);
+        drop(store);
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    #[test]
+    fn prototype_v6_resets_once_and_compact_v6_reopens_without_rewriting_documents() {
+        let scratch = tempfile::tempdir().unwrap();
+        let paths = StorePaths::at(scratch.path().to_owned());
+        let (store, _) = Store::open(paths.clone());
+        store.record_analysis(&report(vec![item("node_modules", Safety::Safe, 500)]), 1);
+        assert!(store.set_auto_approval(store.cleanable().entries()[0].key(), true));
+        store.note_kept(&item("build", Safety::Review, 700), 2);
+        store.save().unwrap();
+        drop(store);
+
+        let documents = || {
+            [
+                paths.decisions(),
+                paths.cleanable(),
+                paths.verdicts(),
+                paths.settings(),
+                paths.history(),
+                paths.routines(),
+                paths.environment(),
+            ]
+            .map(|p| {
+                let modified = std::fs::metadata(&p).unwrap().modified().unwrap();
+                (std::fs::read(p).unwrap(), modified)
+            })
+        };
+        let before = documents();
+        // The prototype had the same user_version, but physical nodes and
+        // sizes tables. Include a stale rejection and a completed generation.
+        let db = paths.folder_index_db();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "BEGIN;
+             DROP VIEW nodes; DROP VIEW sizes; DROP TABLE entries;
+             DROP TABLE meta; DROP TABLE live;
+             CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE live(path TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                 listing BLOB, at_ms INTEGER NOT NULL, rejected INTEGER NOT NULL);
+             CREATE TABLE nodes(id INTEGER PRIMARY KEY, path TEXT NOT NULL, parent_id INTEGER,
+                 parent_path TEXT, is_dir INTEGER NOT NULL, purpose TEXT);
+             CREATE UNIQUE INDEX nodes_path ON nodes(path);
+             CREATE INDEX nodes_parent ON nodes(parent_id);
+             CREATE INDEX nodes_parent_path ON nodes(parent_path) WHERE parent_path IS NOT NULL;
+             CREATE TABLE sizes(path TEXT PRIMARY KEY, size INTEGER NOT NULL, exact INTEGER NOT NULL,
+                 verified INTEGER NOT NULL, at_ms INTEGER NOT NULL,
+                 direct_files INTEGER NOT NULL DEFAULT 0, signature INTEGER) WITHOUT ROWID;
+             INSERT INTO nodes VALUES(1,'/old',NULL,NULL,1,NULL);
+             INSERT INTO sizes VALUES('/old',10,1,1,1,10,123);
+             INSERT INTO live VALUES('/old/blocked',42,NULL,1,1);
+             INSERT INTO meta VALUES('revision','42'),('completed','1');
+             PRAGMA user_version=6; COMMIT;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let open = || {
+            let (store, warnings) = Store::open(paths.clone());
+            assert!(warnings.is_empty());
+            assert!(store.folders().is_spilled());
+            assert!(store.cleanable().entries()[0].approved_for_auto);
+            assert_eq!(store.decisions().entries[0].outcome, DecisionOutcome::Kept);
+            assert_eq!(documents(), before);
+            store
+        };
+        let schema = || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                6
+            );
+            assert_eq!(
+                conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+            conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let store = open();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let empty: bool = conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM entries)
+                    AND NOT EXISTS(SELECT 1 FROM live) AND NOT EXISTS(SELECT 1 FROM meta)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(empty);
+        drop(conn);
+        assert_eq!(store.folders().live_revision(), 0);
+        assert!(store.folders().node("/old").is_none());
+        assert_eq!(store.folders().size("/old").size, None);
+        assert!(!store.folders().rejected_conflicts(Path::new("/old")));
+        let generation = schema();
+        drop(store);
+
+        // A restart before the first scan must also leave compact v6 alone.
+        let store = open();
+        assert_eq!(schema(), generation);
+        let index = store.folders();
+        let mut scan = index.begin_scan().unwrap().unwrap();
+        scan.listed(&sift_core::DirectorySummary::new(
+            NodeKey::from_path(Path::new("/new")),
+            "/new",
+            ByteSize::ZERO,
+            0,
+            0,
+            vec![],
+        ))
+        .unwrap();
+        scan.sized("/new", 42, true).unwrap();
+        scan.reject("/new/blocked").unwrap();
+        scan.finish_for_root("/new").unwrap();
+        let revision = index.live_revision();
+        assert!(revision > 0);
+        drop(index);
+        drop(store);
+
+        let store = open();
+        assert_eq!(schema(), generation);
+        assert_eq!(store.folders().live_revision(), revision);
+        assert_eq!(store.folders().size("/new").size, Some(42));
+        assert!(store.folders().rejected_conflicts(Path::new("/new")));
+        drop(store);
+        assert_eq!(documents(), before);
+    }
+
+    #[test]
+    fn an_unsupported_folder_schema_is_not_replaced_on_open() {
+        let paths = temp_paths("future-schema");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let db = paths.folder_index_db();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=999; CREATE TABLE future(x);")
+            .unwrap();
+        let (store, _) = Store::open(paths.clone());
+        assert!(!store.folders().is_spilled());
+        drop(store);
+        let probe = rusqlite::Connection::open(&db).unwrap();
+        assert!(probe.prepare("SELECT x FROM future").is_ok());
+        drop(probe);
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    #[test]
     fn a_store_opens_spilled_and_its_writes_survive_reopen() {
         let paths = temp_paths("runtime-index");
         {
@@ -938,8 +1083,7 @@ mod tests {
         std::fs::create_dir_all(paths.root()).unwrap();
         let legacy = paths.root().join("size-tree.json");
         std::fs::write(&legacy, b"{}").unwrap();
-        // No snapshot and no runtime index rows: the legacy file stays as a
-        // fallback (nothing reads it; it is removed once a snapshot restores).
+        // The legacy JSON stays untouched until the index has rows.
         let (store, _) = Store::open(paths.clone());
         assert!(store.folders().is_spilled());
         assert!(legacy.exists());
@@ -1088,5 +1232,39 @@ mod tests {
         assert_eq!(store.dismissed_findings().len(), 1);
         store.set_finding_dismissed(key, false);
         assert!(store.dismissed_findings().is_empty());
+    }
+
+    #[test]
+    fn populated_folder_index_removes_stale_tree_snapshot() {
+        let paths = temp_paths("snapshot-cleanup");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let db_path = paths.folder_index_db();
+        {
+            let db = crate::folder_db::FolderDb::open(&db_path).unwrap();
+            db.upsert_nodes(vec![crate::folder_db::NodeRow {
+                path: "/a".into(),
+                parent: Some("/".into()),
+                is_dir: true,
+                purpose: None,
+            }]);
+            db.upsert_sizes(vec![crate::folder_db::SizeRow {
+                path: "/a".into(),
+                size: 7,
+                exact: true,
+                verified: true,
+                at_ms: 1,
+                direct_files: 0,
+            }]);
+            assert!(db.commit_pending());
+        }
+        let snapshot = paths.tree_snapshot();
+        std::fs::write(&snapshot, b"stale snapshot").unwrap();
+        let (store, _) = Store::open(paths.clone());
+        assert!(
+            !snapshot.exists(),
+            "a populated SQLite index supersedes the stale snapshot"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(paths.root());
     }
 }

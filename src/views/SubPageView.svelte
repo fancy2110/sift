@@ -555,7 +555,7 @@
     </div>
   </div>
 
-  <footer class="sp-status">
+  <footer class="sp-status" data-bottom-action-region>
     <span class="sp-status-l">
       {#if emptyStatus && store.scopePath}
         <span class="status-scope" title={store.scopePath}>{t('home.scan.scope', [store.scopePath])}</span>
@@ -586,7 +586,8 @@
         <button type="button" class="status-link" onclick={deselectAllSmart}>{t('sub.deselectAll')}</button>
       </span>
     {/if}
-    <button type="button" class="sp-confirm" disabled={!store.canClean || !queue.length}
+    <button type="button" class="sp-confirm" disabled={!store.canReview || !queue.length}
+      title={queue.length && !store.canReview ? t('batch.readonly') : undefined}
       onclick={e => review.open(e.currentTarget)}>
       {queue.length ? t('batch.review', [queue.length]) + ' · ≈ ' + formatSize(queue.reduce((n, f) => n + f.size, 0)) : t('sub.noSelected')}
     </button>

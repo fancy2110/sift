@@ -336,7 +336,8 @@ function fixture(language, known) {
     assert(await el('.sp-confirm').isDisabled());
     assert.equal(await el('.check-box[aria-checked=true]').count(),0);
     await click('#tab-explorer');
-    await click('.fx-seg-first');
+    assert.equal(await el('.fx-seg-first').isDisabled(), true,
+      'the current root crumb is not an enabled navigation destination');
     await click('.fx-file[title$="/a"] .fx-open');
     await el('.fx-preview-text').filter({hasText:'version 0'}).waitFor();
     await act(()=>test.revise());

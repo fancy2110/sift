@@ -1,12 +1,8 @@
 //! SQLite runtime index for the [`FolderIndex`](crate::folders::FolderIndex).
 //!
-//! A full-volume scan leaves the index with ~4M directories, which stays
-//! resident as HashMaps (~2.9 GiB extrapolated). After the scan and analysis
-//! finish, [`FolderIndex::spill`] dumps those maps here and swaps the memory
-//! side for a bounded LRU cache. Reads that miss the cache go to this store;
-//! writes after the spill update it alongside the cache. The file is a
-//! runtime index, not a backup: the compact `tree.snapshot.gz` remains the
-//! startup recovery source when no complete index exists.
+//! A bounded read cache fronts the derived SQLite tree. Upgrades discard
+//! obsolete scan results. The next scan builds a new generation, while user
+//! decisions and settings remain in the store's separate documents.
 //!
 //! Concurrency follows [`journal_sqlite`]: one background thread owns the
 //! connection, an unbounded channel carries messages, and each drained batch
@@ -18,25 +14,49 @@
 //! acknowledgement, so the channel never buffers the whole tree (that would
 //! double the peak memory the spill is meant to relieve).
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rusqlite::OptionalExtension;
 
 /// Maximum rows folded into one writer transaction before a commit. A cap
 /// bounds the work of a single commit; more rows go into the next drain
 /// immediately.
 const MAX_DRAIN: usize = 4096;
 
-/// Current on-disk schema version, stored in `PRAGMA user_version`. Bump and
-/// add a step in [`migrate_schema`] whenever a table or column changes.
-const SCHEMA_VERSION: i64 = 5;
+/// How often an idle worker checks whether housekeeping is due. Reads arrive
+/// in short bursts (the watchdog polls every ~500 ms); a 250 ms timeout still
+/// finds the gaps between bursts without busy-waiting.
+const IDLE_TICK: Duration = Duration::from_millis(250);
+
+/// Cached watcher listings older than this are dropped by maintenance. They
+/// are only a read-through cache: a missing row makes the next browse/audit
+/// re-read the directory, while `sizes` + `signature` remain the durable proof.
+const LIVE_LISTING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// A full VACUUM rewrites the whole file, so only run it when the freelist is
+/// both large in absolute terms and a meaningful fraction of the file.
+const VACUUM_MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
+const VACUUM_MIN_FREE_RATIO: u64 = 5; // 1/5 (20%) of pages free
+/// Minimum spacing between automatic VACUUM rewrites.
+const VACUUM_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// Bound the write-ahead log after a checkpoint without preventing normal
+/// SQLite reuse of WAL frames (the explicit checkpoint handles the reset).
+const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+/// Idle housekeeping truncates a WAL that grew past this size even without a
+/// pending scan/prune.
+const WAL_CHECKPOINT_MIN_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The index contains no durable decisions. A new layout starts empty.
+const SCHEMA_VERSION: i64 = 6;
+
 use crate::folders::FolderEntry;
 
-/// One directory row in the runtime index. The parent column doubles as the
-/// children edge: `children(path)` is `WHERE parent=?`, so no separate
-/// children table is needed. File entries never enter this store; they live
-/// in the in-memory listing cache.
+/// One directory row. The API exposes paths even when the database stores
+/// an integer parent edge. Files live in the in-memory listing cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRow {
     pub path: String,
@@ -67,6 +87,21 @@ pub struct SizeRow {
 struct WorkerStats {
     failed_writes: AtomicU64,
     last_error: Mutex<Option<String>>,
+}
+
+/// Summary of one maintenance pass (pruning + WAL truncation + optional
+/// full VACUUM). Returned to diagnostics and regression tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    pub prune_applied: bool,
+    pub pruned_nodes: u64,
+    pub pruned_sizes: u64,
+    pub pruned_live: u64,
+    pub wal_truncated: bool,
+    pub vacuumed: bool,
+    pub page_count: u64,
+    pub freelist_count: u64,
+    pub file_bytes: u64,
 }
 
 enum Msg {
@@ -162,6 +197,13 @@ enum Msg {
     DumpDone {
         reply: Sender<()>,
     },
+    /// Run one explicit maintenance pass (prune stale rows, truncate the WAL,
+    /// and compact with VACUUM when the freelist is large). `force_vacuum`
+    /// skips the size/ratio guard and exists for tests and one-shot tools.
+    Maintain {
+        force_vacuum: bool,
+        reply: Sender<MaintenanceReport>,
+    },
 }
 
 /// A handle to the SQLite runtime index. Cheap to clone (the state is shared
@@ -171,6 +213,7 @@ pub struct FolderDb {
     pub(crate) path: Option<std::path::PathBuf>,
     cmd: Sender<Msg>,
     stats: Arc<WorkerStats>,
+    maintenance: Arc<MaintenanceState>,
 }
 
 impl std::fmt::Debug for FolderDb {
@@ -247,10 +290,8 @@ impl FolderDb {
         let _ = self.cmd.send(Msg::ForgetLive(p));
     }
 
-    /// Open (or create) the runtime index at `path`. The background worker is
-    /// started immediately; an existing incomplete (interrupted) dump is
-    /// reported by [`is_complete`](Self::is_complete) so the caller can fall
-    /// back to the snapshot.
+    /// Open the runtime index. Obsolete layouts start fresh, and a new scan
+    /// populates the cache through the normal transactional writer.
     pub fn open(path: impl Into<std::path::PathBuf>) -> rusqlite::Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {
@@ -271,11 +312,24 @@ impl FolderDb {
         let (cmd, rx) = channel::<Msg>();
         let stats = Arc::<WorkerStats>::default();
         let worker_stats = Arc::clone(&stats);
+        let maintenance = Arc::new(MaintenanceState::new());
+        let worker_maintenance = Arc::clone(&maintenance);
         std::thread::Builder::new()
             .name("sift-folder-db".into())
-            .spawn(move || worker_loop(&conn, &rx, &worker_stats))
+            .spawn(move || worker_loop(&conn, &rx, &worker_stats, &worker_maintenance))
             .expect("spawn folder db worker");
-        Ok(Self { path, cmd, stats })
+        Ok(Self {
+            path,
+            cmd,
+            stats,
+            maintenance,
+        })
+    }
+
+    /// Ask an in-flight background maintenance pass to stop so a new scan can
+    /// take the write lock immediately. Waits briefly for it to unwind.
+    pub(crate) fn preempt_maintenance(&self) {
+        self.maintenance.preempt_and_wait();
     }
 
     /// Whether the store holds a complete dumped index: the dump ran to
@@ -326,6 +380,24 @@ impl FolderDb {
     pub fn commit_pending(&self) -> bool {
         let (tx, rx) = channel();
         self.cmd.send(Msg::Barrier(tx)).is_ok() && rx.recv().unwrap_or(false)
+    }
+
+    /// Run one maintenance pass synchronously: prune stale/orphan rows and
+    /// expired live listings, truncate the WAL, and (when `force_vacuum` or
+    /// the freelist thresholds are met) rebuild the file with VACUUM.
+    pub fn maintain(&self, force_vacuum: bool) -> MaintenanceReport {
+        let (reply, rx) = channel();
+        if self
+            .cmd
+            .send(Msg::Maintain {
+                force_vacuum,
+                reply,
+            })
+            .is_err()
+        {
+            return MaintenanceReport::default();
+        }
+        rx.recv().unwrap_or_default()
     }
 
     /// Number of background write failures since opening.
@@ -503,93 +575,84 @@ impl FolderDb {
     }
 }
 
-// The worker exits on its own when every sender drops (the index is gone);
-// a per-handle Drop is intentionally absent so a short-lived clone (e.g. the
-// spill thread) does not shut the worker down under the still-alive index.
-fn init_schema(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+/// Node and size writes can arrive in either order. Each path occupies one
+/// row. NULL is_dir means no node yet, NULL size means no measurement. Views
+/// keep these semantics explicit for reads without duplicating paths on disk.
+/// The fallback edge covers a scan root outside its parent's indexed scope.
+const SCHEMA: &str = "
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE live(path TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+        listing BLOB, at_ms INTEGER NOT NULL, rejected INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE entries (
+        id INTEGER PRIMARY KEY,
+        path TEXT UNIQUE NOT NULL,
+        parent_id INTEGER,
+        parent_path TEXT,
+        is_dir INTEGER,
+        purpose TEXT,
+        size INTEGER,
+        exact INTEGER,
+        verified INTEGER,
+        at_ms INTEGER,
+        direct_files INTEGER NOT NULL DEFAULT 0,
+        signature INTEGER
+    );
+    CREATE INDEX entries_parent ON entries(parent_id);
+    CREATE INDEX entries_parent_path ON entries(parent_path) WHERE parent_path IS NOT NULL;
+    CREATE VIEW nodes AS SELECT id,path,parent_id,parent_path,is_dir,purpose,size,exact,verified
+        FROM entries WHERE is_dir IS NOT NULL;
+    CREATE VIEW sizes AS SELECT path,size,exact,verified,at_ms,direct_files,signature
+        FROM entries WHERE size IS NOT NULL;";
+
+fn current_schema(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(rusqlite::Error::ToSqlConversionFailure(
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!(
-                    "folder index schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
-                ),
-            )
-            .into(),
+                format!("folder index schema version {version} is newer than this build supports ({SCHEMA_VERSION})"),
+            ).into(),
         ));
     }
-    migrate_schema(conn, version)?;
-    Ok(())
+    // An earlier v6 prototype used separate physical tables.
+    Ok(version == SCHEMA_VERSION
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entries')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?)
 }
 
-fn migrate_schema(conn: &mut rusqlite::Connection, version: i64) -> rusqlite::Result<()> {
-    let mut current = version;
-
-    if current < 1 {
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (\n\
-                 key TEXT PRIMARY KEY,\n\
-                 value TEXT NOT NULL\n\
-             );\n\
-             CREATE TABLE IF NOT EXISTS nodes (\n\
-                 path TEXT PRIMARY KEY,\n\
-                 parent TEXT,\n\
-                 is_dir INTEGER NOT NULL,\n\
-                 purpose TEXT\n\
-             );\n\
-             CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);\n\
-             CREATE TABLE IF NOT EXISTS sizes (\n\
-                 path TEXT PRIMARY KEY,\n\
-                 size INTEGER NOT NULL,\n\
-                 exact INTEGER NOT NULL,\n\
-                 verified INTEGER NOT NULL,\n\
-                 at_ms INTEGER NOT NULL\n\
-             );",
-        )?;
-        tx.execute_batch("PRAGMA user_version=1;")?;
-        tx.commit()?;
-        current = 1;
+fn init_schema(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!(
+        "PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;
+         PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES};"
+    ))?;
+    if current_schema(conn)? {
+        return Ok(());
     }
-
-    if current < 2 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "ALTER TABLE sizes ADD COLUMN direct_files INTEGER NOT NULL DEFAULT 0; UPDATE sizes SET verified=0,at_ms=0;",
-        )?;
-        tx.execute_batch("PRAGMA user_version=2;")?;
-        tx.commit()?;
-        current = 2;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    // Serialize competing openers and publish the whole schema in one commit.
+    // A crash before commit leaves the old version eligible for another reset.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if current_schema(&tx)? {
+        return Ok(());
     }
-
-    if current < 3 {
-        let tx = conn.transaction()?;
-        tx.execute_batch("CREATE TABLE live(path TEXT PRIMARY KEY,revision INTEGER NOT NULL,listing BLOB,at_ms INTEGER NOT NULL,rejected INTEGER NOT NULL);PRAGMA user_version=3;")?;
-        tx.commit()?;
-        current = 3;
-    }
-    if current < 4 {
-        conn.execute_batch(
-            "BEGIN;ALTER TABLE sizes ADD COLUMN signature INTEGER; PRAGMA user_version=4;COMMIT;",
-        )?;
-        current = 4;
-    }
-    if current < 5 {
-        // Old signatures lacked per-file charges, old live rows lacked identity.
-        conn.execute_batch(
-            "BEGIN; UPDATE sizes SET signature=NULL;
-            UPDATE live SET listing=NULL,at_ms=0; PRAGMA user_version=5; COMMIT;",
-        )?;
-        current = 5;
-    }
-    debug_assert_eq!(current, SCHEMA_VERSION);
-    // A small page cache bounds SQLite's in-process memory: the scan writes
-    // millions of rows, and the default cache would grow with them.
-    conn.execute_batch(
-        "PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;",
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS nodes; DROP TABLE IF EXISTS sizes;
+         DROP TABLE IF EXISTS live; DROP TABLE IF EXISTS meta;",
     )?;
+    tx.execute_batch(SCHEMA)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    // Compact only the empty database. If interrupted the usual idle pass
+    // can reclaim remaining pages without resetting the new generation.
+    if conn.path().is_some_and(|p| !p.is_empty()) && page_stats(conn)?.1 > 0 {
+        if let Err(err) = conn.execute_batch("VACUUM") {
+            eprintln!("sift folder index: post-reset VACUUM failed: {err}");
+        }
+        checkpoint_truncate(conn);
+    }
     Ok(())
 }
 
@@ -617,7 +680,12 @@ macro_rules! read_answer {
 /// Writes accumulate in one transaction and commit every [`MAX_DRAIN`] rows;
 /// reads and dump chunks commit the in-flight transaction first so they
 /// observe every earlier write.
-fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerStats) {
+fn worker_loop(
+    conn: &rusqlite::Connection,
+    rx: &Receiver<Msg>,
+    stats: &WorkerStats,
+    maintenance: &Arc<MaintenanceState>,
+) {
     let mut tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
         Err(err) => {
@@ -628,12 +696,60 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
     let mut buffered = 0usize;
     let mut dump_prepared = false;
     let mut acknowledged_errors = 0;
+    let mut idle = IdleMaintenance::new();
+    let file_backed = conn.path().is_some_and(|p| !p.is_empty());
 
     loop {
-        let msg = match rx.recv() {
-            Ok(msg) => msg,
-            Err(_) => break, // every sender dropped: the index is gone
+        let msg = match rx.recv_timeout(IDLE_TICK) {
+            Ok(msg) => Some(msg),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break, // every sender dropped: the index is gone
         };
+        // Deliver any finished async maintenance before handling new work.
+        if let Some(report) = maintenance.take_result() {
+            idle.finish(report);
+        }
+        if msg.is_none() {
+            if !file_backed || dump_prepared || maintenance.is_active() {
+                continue;
+            }
+            // Commit the open (deferred) transaction before touching the DB
+            // for the due check: a read snapshot must not outlive the idle gap
+            // or it would pin the WAL against checkpoints. With no pending
+            // writes this commit is a no-op.
+            if let Err(err) = tx.commit() {
+                record_write_error(stats, "commit before maintenance", err);
+            }
+            let marker = meta_value(conn, "scan_at");
+            let do_prune = idle.prune_pending || marker != idle.last_scan_at;
+            if idle_due(conn, &idle, do_prune) {
+                idle.pending_marker = Some(marker);
+                let started = maintenance
+                    .start(conn.path().unwrap_or("").to_owned(), false, do_prune)
+                    .is_ok();
+                if !started {
+                    idle.pending_marker = None;
+                    idle.prune_pending = true;
+                }
+            }
+            tx = match conn.unchecked_transaction() {
+                Ok(tx) => tx,
+                Err(err) => {
+                    record_write_error(stats, "reopen transaction", err);
+                    return;
+                }
+            };
+            buffered = 0;
+            continue;
+        }
+        let msg = msg.unwrap();
+        let writes = is_write_msg(&msg);
+        if writes && maintenance.is_active() {
+            maintenance.preempt_and_wait();
+            if let Some(report) = maintenance.take_result() {
+                idle.finish(report);
+            }
+        }
         match msg {
             Msg::Page {
                 path,
@@ -657,13 +773,17 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
                 buffered = 0;
             }
             Msg::Signature(p, reply) => {
-                let _ = reply.send(
-                    tx.query_row(
+                read_answer!(
+                    conn,
+                    tx,
+                    stats,
+                    buffered,
+                    conn.prepare_cached(
                         "SELECT signature,direct_files FROM sizes WHERE path=?1 AND exact AND verified",
-                        [p],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
+                    .and_then(|mut stmt| stmt.query_row([p], |r| Ok((r.get(0)?, r.get(1)?))))
                     .ok(),
+                    reply
                 );
             }
             Msg::Live {
@@ -701,14 +821,19 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
                 buffered = 0;
             }
             Msg::Rejected(reply) => {
-                let paths = tx
-                    .prepare("SELECT path FROM live WHERE rejected=1")
-                    .and_then(|mut q| {
-                        q.query_map([], |r| r.get(0))?
-                            .collect::<rusqlite::Result<HashSet<String>>>()
-                    })
-                    .unwrap_or_default();
-                let _ = reply.send(paths);
+                read_answer!(
+                    conn,
+                    tx,
+                    stats,
+                    buffered,
+                    conn.prepare("SELECT path FROM live WHERE rejected=1")
+                        .and_then(|mut q| {
+                            q.query_map([], |r| r.get(0))?
+                                .collect::<rusqlite::Result<HashSet<String>>>()
+                        })
+                        .unwrap_or_default(),
+                    reply
+                );
             }
             Msg::Revision(reply) => {
                 read_answer!(
@@ -899,7 +1024,16 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
                 if let Err(err) = tx.commit() {
                     record_write_error(stats, "commit before delete_subtree", err);
                 }
-                let deleted = delete_subtree(conn, &path).unwrap_or_default();
+                let deleted = (|| -> rusqlite::Result<_> {
+                    let txn = conn.unchecked_transaction()?;
+                    let paths = delete_subtree(&txn, &path)?;
+                    txn.commit()?;
+                    Ok(paths)
+                })()
+                .unwrap_or_else(|err| {
+                    record_write_error(stats, "delete subtree", err);
+                    Vec::new()
+                });
                 let _ = reply.send(deleted);
                 tx = match conn.unchecked_transaction() {
                     Ok(tx) => tx,
@@ -968,6 +1102,30 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
                     record_write_error(stats, "finish dump", err);
                 }
                 let _ = reply.send(());
+                dump_prepared = false;
+                tx = match conn.unchecked_transaction() {
+                    Ok(tx) => tx,
+                    Err(err) => {
+                        record_write_error(stats, "reopen transaction", err);
+                        return;
+                    }
+                };
+                buffered = 0;
+            }
+            Msg::Maintain {
+                force_vacuum,
+                reply,
+            } => {
+                let marker = meta_value(&tx, "scan_at");
+                if let Err(err) = tx.commit() {
+                    record_write_error(stats, "commit before maintenance", err);
+                }
+                let report = run_maintenance(conn, force_vacuum, true, now_ms_i64(), None);
+                if report.prune_applied {
+                    idle.last_scan_at = marker;
+                }
+                idle.finish(report.clone());
+                let _ = reply.send(report);
                 tx = match conn.unchecked_transaction() {
                     Ok(tx) => tx,
                     Err(err) => {
@@ -999,6 +1157,509 @@ fn worker_loop(conn: &rusqlite::Connection, rx: &Receiver<Msg>, stats: &WorkerSt
     }
 }
 
+/// Idle-period bookkeeping for the background writer. Only timers and the last
+/// observed scan marker live here; the connection itself stays owned by the
+/// worker thread.
+struct IdleMaintenance {
+    last_scan_at: Option<String>,
+    pending_marker: Option<Option<String>>,
+    prune_pending: bool,
+    last_vacuum: Option<Instant>,
+}
+
+impl IdleMaintenance {
+    fn new() -> Self {
+        Self {
+            last_scan_at: None,
+            pending_marker: None,
+            prune_pending: true,
+            last_vacuum: None,
+        }
+    }
+
+    fn vacuum_allowed(&self) -> bool {
+        self.last_vacuum
+            .map_or(true, |last| last.elapsed() >= VACUUM_COOLDOWN)
+    }
+
+    /// Record the result of a maintenance pass (inline or async). A pass
+    /// interrupted before pruning keeps `prune_pending` and the old marker so
+    /// it is retried on the next quiet gap.
+    fn finish(&mut self, report: MaintenanceReport) {
+        if report.prune_applied {
+            self.prune_pending = false;
+            if let Some(marker) = self.pending_marker.take() {
+                self.last_scan_at = marker;
+            }
+        } else {
+            self.pending_marker = None;
+        }
+        if report.vacuumed {
+            self.last_vacuum = Some(Instant::now());
+        }
+    }
+}
+
+/// Shared state between the writer thread and a short-lived maintenance
+/// worker. Maintenance runs on its own connection so reads stay responsive
+/// during a rebuild; any write (or a new scan) interrupts it cleanly.
+struct MaintenanceState {
+    active: AtomicBool,
+    preempt: AtomicBool,
+    interrupt: Mutex<Option<rusqlite::InterruptHandle>>,
+    result: Mutex<Option<MaintenanceReport>>,
+}
+
+impl MaintenanceState {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            preempt: AtomicBool::new(false),
+            interrupt: Mutex::new(None),
+            result: Mutex::new(None),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn take_result(&self) -> Option<MaintenanceReport> {
+        if self.is_active() {
+            return None;
+        }
+        self.result.lock().unwrap().take()
+    }
+
+    /// Interrupt an in-flight pass and wait briefly for its connection to
+    /// close. Used before writes and new scans acquire the write lock.
+    fn preempt_and_wait(&self) {
+        if !self.is_active() {
+            return;
+        }
+        self.preempt.store(true, Ordering::Release);
+        if let Some(handle) = self.interrupt.lock().unwrap().as_ref() {
+            handle.interrupt();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.is_active() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        path: String,
+        force_vacuum: bool,
+        prune: bool,
+    ) -> Result<(), String> {
+        if self
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("maintenance already active".into());
+        }
+        self.preempt.store(false, Ordering::Release);
+        *self.result.lock().unwrap() = None;
+        let state = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("sift-folder-db-maint".into())
+            .spawn(move || {
+                let report = (|| {
+                    let Ok(conn) = rusqlite::Connection::open(&path) else {
+                        return MaintenanceReport::default();
+                    };
+                    let _ = conn.execute_batch(
+                        "PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024;\n\
+                         PRAGMA temp_store=FILE; PRAGMA busy_timeout=0;",
+                    );
+                    let handle = conn.get_interrupt_handle();
+                    *state.interrupt.lock().unwrap() = Some(handle);
+                    if state.preempt.load(Ordering::Acquire) {
+                        if let Some(handle) = state.interrupt.lock().unwrap().as_ref() {
+                            handle.interrupt();
+                        }
+                    }
+                    let report = run_maintenance(
+                        &conn,
+                        force_vacuum,
+                        prune,
+                        now_ms_i64(),
+                        Some(&state.preempt),
+                    );
+                    *state.interrupt.lock().unwrap() = None;
+                    report
+                })();
+                *state.result.lock().unwrap() = Some(report);
+                state.active.store(false, Ordering::Release);
+            })
+            .map(|_| ())
+            .map_err(|err| {
+                self.active.store(false, Ordering::Release);
+                err.to_string()
+            })
+    }
+}
+
+fn is_write_msg(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::Page { .. }
+            | Msg::Live { .. }
+            | Msg::ForgetLive(_)
+            | Msg::UpsertNodes { .. }
+            | Msg::UpsertSizes { .. }
+            | Msg::DeleteSizes(_)
+            | Msg::Clear { .. }
+            | Msg::RecomputeDerived { .. }
+            | Msg::ReconcileChildren { .. }
+            | Msg::DeleteSubtree { .. }
+            | Msg::DumpChunk { .. }
+            | Msg::DumpDone { .. }
+            | Msg::Maintain { .. }
+    )
+}
+
+/// Whether the worker should wake its connection for housekeeping: a pending
+/// prune/scan marker, a WAL that grew large, or a freelist that justifies a
+/// VACUUM (subject to cooldown).
+fn idle_due(conn: &rusqlite::Connection, idle: &IdleMaintenance, do_prune: bool) -> bool {
+    if do_prune {
+        return true;
+    }
+    let wal_bytes = conn
+        .path()
+        .map(|p| format!("{p}-wal"))
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if wal_bytes >= WAL_CHECKPOINT_MIN_BYTES {
+        return true;
+    }
+    let (page_count, freelist, page_size) = page_stats(conn).unwrap_or((0, 0, 0));
+    should_vacuum(page_count, freelist, page_size) && idle.vacuum_allowed()
+}
+
+fn meta_value(conn: &rusqlite::Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .ok()
+}
+
+fn page_stats(conn: &rusqlite::Connection) -> rusqlite::Result<(u64, u64, u64)> {
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok((
+        page_count.max(0) as u64,
+        freelist.max(0) as u64,
+        page_size.max(0) as u64,
+    ))
+}
+
+fn should_vacuum(page_count: u64, freelist: u64, page_size: u64) -> bool {
+    if page_count == 0 || page_size == 0 || freelist == 0 {
+        return false;
+    }
+    let free_bytes = freelist.saturating_mul(page_size);
+    free_bytes >= VACUUM_MIN_FREE_BYTES
+        && freelist.saturating_mul(VACUUM_MIN_FREE_RATIO) >= page_count
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::DatabaseBusy
+                || code.code == rusqlite::ErrorCode::DatabaseLocked
+    )
+}
+
+fn is_interrupt(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
+/// Merge the WAL into the main database and truncate the `-wal` file. Returns
+/// true only when the checkpoint was not blocked by another connection and the
+/// file is actually gone/empty afterward.
+fn checkpoint_truncate(conn: &rusqlite::Connection) -> bool {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let result = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    });
+    let Ok((busy, _log, _checkpointed)) = result else {
+        return false;
+    };
+    if busy != 0 {
+        return false;
+    }
+    let wal_path = format!("{path}-wal");
+    std::fs::metadata(wal_path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(true)
+}
+
+struct PruneCounts {
+    nodes: u64,
+    sizes: u64,
+    live: u64,
+}
+
+/// Remove rows that are no longer part of the active index: paths outside the
+/// recorded scan scope (plus its ancestors), unreachable/orphan subtrees,
+/// size rows with no node, and watcher listings older than [`LIVE_LISTING_TTL_MS`].
+/// Rejected rows under the active scope stay: they are cleanup-safety evidence.
+fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<PruneCounts> {
+    let tx = conn.unchecked_transaction()?;
+    let mut counts = PruneCounts {
+        nodes: 0,
+        sizes: 0,
+        live: 0,
+    };
+    let mut scope = meta_value(&tx, "root").filter(|root| !root.is_empty());
+    let mut inferred = false;
+    if scope.is_none() {
+        // Legacy index created before the scan root was recorded: adopt the
+        // sole root node (the common single-scope case) instead of guessing.
+        let roots: Vec<String> = tx
+            .prepare(
+                "SELECT path FROM nodes WHERE parent_id IS NULL AND parent_path IS NULL LIMIT 2",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if roots.len() == 1 && !roots[0].is_empty() {
+            scope = Some(roots[0].clone());
+            inferred = true;
+        }
+    }
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS keep_ancestors(path TEXT PRIMARY KEY) WITHOUT ROWID;\n\
+         DELETE FROM keep_ancestors;",
+    )?;
+    if let Some(root) = &scope {
+        {
+            let mut insert = tx.prepare("INSERT OR IGNORE INTO keep_ancestors VALUES(?1)")?;
+            for ancestor in std::path::Path::new(root).ancestors() {
+                if let Some(path) = ancestor.to_str() {
+                    insert.execute([path])?;
+                }
+            }
+        }
+        if inferred {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES('root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [root],
+            )?;
+        }
+        let is_fs_root = std::path::Path::new(root).parent().is_none();
+        let prior_root = meta_value(&tx, "pruned_root");
+        let scope_changed = prior_root.as_deref() != Some(root.as_str());
+        if !is_fs_root && scope_changed {
+            let trimmed = root.trim_end_matches(std::path::MAIN_SEPARATOR);
+            let prefix = format!("{trimmed}{}", std::path::MAIN_SEPARATOR);
+            let prefix_len = prefix.chars().count() as i64;
+            // A surviving in-scope node whose parent is out of scope keeps
+            // its parent path as a parent_path edge before the parent row is
+            // deleted (v5 kept the parent text verbatim).
+            let keep = "(path IN (SELECT path FROM keep_ancestors) OR substr(path,1,?1) = ?2)";
+            tx.execute(
+                &format!(
+                    "UPDATE entries SET parent_path=(SELECT p.path FROM nodes p WHERE p.id=entries.parent_id),\n\
+                         parent_id=NULL\n\
+                     WHERE parent_id IS NOT NULL AND {keep}\n\
+                       AND parent_id IN (SELECT id FROM nodes WHERE NOT {keep})"
+                ),
+                rusqlite::params![prefix_len, prefix],
+            )?;
+            let outside = format!("NOT {keep}");
+            let (nodes, sizes) = tx.query_row(
+                &format!("SELECT count(is_dir),count(size) FROM entries WHERE {outside}"),
+                rusqlite::params![prefix_len, prefix],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+            )?;
+            counts.nodes += nodes;
+            counts.sizes += sizes;
+            counts.live += tx.execute(
+                &format!("DELETE FROM live WHERE {outside}"),
+                rusqlite::params![prefix_len, prefix],
+            )? as u64;
+            tx.execute(
+                &format!("DELETE FROM entries WHERE {outside}"),
+                rusqlite::params![prefix_len, prefix],
+            )?;
+        }
+        if scope_changed {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES('pruned_root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [root],
+            )?;
+        }
+        // The full structural audit (sizes without nodes, missing-parent
+        // subtrees) scans millions of rows, so run it once for legacy/upgraded
+        // indexes rather than on every scan's maintenance pass. Normal deletes
+        // remove subtrees atomically and cannot create these leftovers.
+        let full_cleanup = meta_value(&tx, "prune_version").as_deref() != Some("1");
+        if full_cleanup {
+            // Size rows with no node left (and not an ancestor kept for totals)
+            // are stale leftovers; they cannot answer a node/children query.
+            counts.sizes += tx.execute(
+                "DELETE FROM entries WHERE is_dir IS NULL AND path NOT IN (SELECT path FROM keep_ancestors)",
+                [],
+            )? as u64;
+            // Drop unreachable subtrees: nodes whose parent row is missing
+            // (plus all their descendants). Legacy scans/deletes could leave
+            // these orphaned outside any root chain.
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS prune_paths(path TEXT PRIMARY KEY) WITHOUT ROWID;\n\
+                 DELETE FROM prune_paths;",
+            )?;
+            let orphan_cond = "(n.parent_id IS NOT NULL OR n.parent_path IS NOT NULL)\n\
+                 AND NOT (\n\
+                     (n.parent_id IS NOT NULL\n\
+                       AND EXISTS (SELECT 1 FROM nodes p WHERE p.id = n.parent_id))\n\
+                     OR (n.parent_path IS NOT NULL\n\
+                       AND EXISTS (SELECT 1 FROM nodes p WHERE p.path = n.parent_path)))";
+            let any_orphan: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS(\n\
+                         SELECT 1 FROM nodes n WHERE {orphan_cond}\n\
+                           AND n.path NOT IN (SELECT path FROM keep_ancestors))"
+                ),
+                [],
+                |row| row.get::<_, i64>(0),
+            )? != 0;
+            if any_orphan {
+                tx.execute(
+                    &format!(
+                        "WITH RECURSIVE down(id, path) AS (\n\
+                             SELECT n.id, n.path FROM nodes n WHERE {orphan_cond}\n\
+                               AND n.path NOT IN (SELECT path FROM keep_ancestors)\n\
+                             UNION\n\
+                             SELECT n.id, n.path FROM nodes n JOIN down d ON n.parent_id = d.id\n\
+                             UNION\n\
+                             SELECT n.id, n.path FROM nodes n JOIN down d ON n.parent_path = d.path\n\
+                         )\n\
+                         INSERT OR IGNORE INTO prune_paths SELECT path FROM down"
+                    ),
+                    [],
+                )?;
+                let orphan_live = tx.execute(
+                    "DELETE FROM live WHERE path IN (SELECT path FROM prune_paths)",
+                    [],
+                )? as u64;
+                let orphan_sizes: u64 = tx.query_row(
+                    "SELECT count(size) FROM entries WHERE path IN (SELECT path FROM prune_paths)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let orphan_nodes = tx.execute(
+                    "DELETE FROM entries WHERE path IN (SELECT path FROM prune_paths)",
+                    [],
+                )? as u64;
+                counts.live += orphan_live;
+                counts.sizes += orphan_sizes;
+                counts.nodes += orphan_nodes;
+            }
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES('prune_version','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )?;
+        }
+    }
+    // Live listing rows are a bounded read-through cache. Rejected rows are
+    // intentionally excluded: they carry the cleanup-safety gate.
+    let cutoff = now_ms.saturating_sub(LIVE_LISTING_TTL_MS);
+    let live_cutoff =
+        tx.execute("DELETE FROM live WHERE rejected=0 AND at_ms < ?1", [cutoff])? as u64;
+    let live_dangling = if scope.is_some() {
+        tx.execute(
+            "DELETE FROM live WHERE rejected=0\n\
+             AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.path = live.path)",
+            [],
+        )? as u64
+    } else {
+        0
+    };
+    counts.live += live_cutoff + live_dangling;
+    tx.commit()?;
+    Ok(counts)
+}
+
+/// One maintenance pass. Must be called with no open transaction on `conn`.
+/// Pruning and VACUUM are best-effort when another connection (an active scan)
+/// holds the write lock; the caller retries after the next quiet period.
+fn run_maintenance(
+    conn: &rusqlite::Connection,
+    force_vacuum: bool,
+    prune: bool,
+    now_ms: i64,
+    cancel: Option<&AtomicBool>,
+) -> MaintenanceReport {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    let mut report = MaintenanceReport::default();
+    if prune && !cancelled() {
+        match prune_stale(conn, now_ms) {
+            Ok(counts) => {
+                report.prune_applied = true;
+                report.pruned_nodes = counts.nodes;
+                report.pruned_sizes = counts.sizes;
+                report.pruned_live = counts.live;
+            }
+            Err(err) if is_busy(&err) || is_interrupt(&err) => {
+                if is_interrupt(&err) || cancelled() {
+                    return report;
+                }
+            }
+            Err(err) => eprintln!("sift folder index: prune failed: {err}"),
+        }
+    }
+    if cancelled() {
+        return report;
+    }
+    let file_backed = conn.path().is_some_and(|p| !p.is_empty());
+    if file_backed {
+        // A clean checkpoint reset becomes the WAL high-water mark; truncate
+        // it explicitly so a single huge scan transaction cannot pin 1+ GiB.
+        report.wal_truncated = checkpoint_truncate(conn);
+    }
+    if cancelled() {
+        return report;
+    }
+    let (page_count, freelist, page_size) = page_stats(conn).unwrap_or((0, 0, 4096));
+    if force_vacuum || should_vacuum(page_count, freelist, page_size) {
+        match conn.execute_batch("VACUUM") {
+            Ok(()) => {
+                report.vacuumed = true;
+                if file_backed {
+                    let _ = checkpoint_truncate(conn);
+                }
+            }
+            Err(err) if is_busy(&err) || is_interrupt(&err) => {}
+            Err(err) => eprintln!("sift folder index: VACUUM failed: {err}"),
+        }
+    }
+    let (page_count, freelist, _) = page_stats(conn).unwrap_or((page_count, freelist, page_size));
+    report.page_count = page_count;
+    report.freelist_count = freelist;
+    report.file_bytes = conn
+        .path()
+        .filter(|p| !p.is_empty())
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    report
+}
+
 /// Log and record one background write failure.
 fn record_write_error(stats: &WorkerStats, stage: &str, err: rusqlite::Error) {
     eprintln!("sift folder index: write failed during {stage}: {err}");
@@ -1008,16 +1669,40 @@ fn record_write_error(stats: &WorkerStats, stage: &str, err: rusqlite::Error) {
     }
 }
 
+pub(crate) fn node_id(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached("SELECT id FROM nodes WHERE path=?1")?
+        .query_row([path], |r| r.get(0))
+        .optional()
+}
+
 fn upsert_nodes(tx: &rusqlite::Transaction<'_>, rows: &[NodeRow]) -> rusqlite::Result<()> {
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO nodes(path, parent, is_dir, purpose) VALUES (?1,?2,?3,?4)\n\
-         ON CONFLICT(path) DO UPDATE SET parent=excluded.parent, is_dir=excluded.is_dir,\n\
-         purpose=excluded.purpose",
+        "INSERT INTO entries(path,parent_id,parent_path,is_dir,purpose)
+         VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(path) DO UPDATE SET parent_id=excluded.parent_id,
+             parent_path=excluded.parent_path, is_dir=excluded.is_dir, purpose=excluded.purpose",
     )?;
+    // Most rows in a batch are siblings. Cache only resolved ids because
+    // a missing parent can arrive later in the same batch.
+    let mut parents = HashMap::new();
     for row in rows {
+        let (parent_id, parent_path) = match row.parent.as_deref() {
+            None => (None, None),
+            Some(parent) => match parents.get(parent) {
+                Some(&id) => (Some(id), None),
+                None => match node_id(tx, parent)? {
+                    Some(id) => {
+                        parents.insert(parent, id);
+                        (Some(id), None)
+                    }
+                    None => (None, Some(parent)),
+                },
+            },
+        };
         stmt.execute(rusqlite::params![
             row.path,
-            row.parent,
+            parent_id,
+            parent_path,
             row.is_dir as i64,
             row.purpose,
         ])?;
@@ -1027,12 +1712,12 @@ fn upsert_nodes(tx: &rusqlite::Transaction<'_>, rows: &[NodeRow]) -> rusqlite::R
 
 fn upsert_sizes(tx: &rusqlite::Transaction<'_>, rows: &[SizeRow]) -> rusqlite::Result<()> {
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO sizes(path, size, exact, verified, at_ms, direct_files) VALUES (?1,?2,?3,?4,?5,?6)\n\
+        "INSERT INTO entries(path, size, exact, verified, at_ms, direct_files) VALUES (?1,?2,?3,?4,?5,?6)\n\
          ON CONFLICT(path) DO UPDATE SET size=excluded.size, exact=excluded.exact,\n\
          verified=excluded.verified, at_ms=excluded.at_ms,\n\
          direct_files=excluded.direct_files,
-         signature=CASE WHEN sizes.exact AND sizes.verified AND excluded.exact AND excluded.verified
-                        THEN sizes.signature END",
+         signature=CASE WHEN entries.exact AND entries.verified AND excluded.exact AND excluded.verified
+                        THEN entries.signature END",
     )?;
     for row in rows {
         stmt.execute(rusqlite::params![
@@ -1047,17 +1732,27 @@ fn upsert_sizes(tx: &rusqlite::Transaction<'_>, rows: &[SizeRow]) -> rusqlite::R
     Ok(())
 }
 
+/// Removing a measurement must not erase its edge or purpose.
+pub(crate) fn forget_size(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM entries WHERE path=?1 AND is_dir IS NULL")?
+        .execute([path])?;
+    conn.prepare_cached(
+        "UPDATE entries SET size=NULL,exact=NULL,verified=NULL,at_ms=NULL,direct_files=0,signature=NULL
+         WHERE path=?1 AND size IS NOT NULL",
+    )?.execute([path])?;
+    Ok(())
+}
+
 fn delete_sizes(tx: &rusqlite::Transaction<'_>, paths: &[String]) -> rusqlite::Result<()> {
-    let mut stmt = tx.prepare_cached("DELETE FROM sizes WHERE path=?1")?;
     for path in paths {
-        stmt.execute(rusqlite::params![path])?;
+        forget_size(tx, path)?;
     }
     Ok(())
 }
 
 fn clear_all(conn: &rusqlite::Connection) -> Result<(), String> {
     conn.execute_batch(
-        "DELETE FROM nodes; DELETE FROM sizes; DELETE FROM live; DELETE FROM meta WHERE key!='revision';\n\
+        "DELETE FROM entries; DELETE FROM live; DELETE FROM meta WHERE key!='revision';\n\
          DROP TABLE IF EXISTS staging_nodes; DROP TABLE IF EXISTS staging_sizes;\n\
          INSERT INTO meta(key, value) VALUES ('completed', '0');",
     )
@@ -1085,9 +1780,11 @@ fn has_rows(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
 }
 
 fn counts(conn: &rusqlite::Connection) -> rusqlite::Result<(u64, u64)> {
-    let nodes: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))?;
-    let sizes: i64 = conn.query_row("SELECT COUNT(*) FROM sizes", [], |row| row.get(0))?;
-    Ok((nodes as u64, sizes as u64))
+    conn.query_row(
+        "SELECT count(is_dir), count(size) FROM entries",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
 }
 
 fn node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
@@ -1111,31 +1808,32 @@ fn size_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SizeRow> {
 }
 
 fn get_node(conn: &rusqlite::Connection, path: &str) -> Option<NodeRow> {
-    conn.query_row(
-        "SELECT path, parent, is_dir, purpose FROM nodes WHERE path=?1",
-        rusqlite::params![path],
-        node_row,
-    )
-    .ok()
+    let sql = "SELECT n.path, COALESCE(p.path,n.parent_path), n.is_dir, n.purpose
+         FROM nodes n LEFT JOIN nodes p ON p.id=n.parent_id WHERE n.path=?1";
+    conn.prepare_cached(sql)
+        .ok()?
+        .query_row([path], node_row)
+        .ok()
 }
 
 fn get_size(conn: &rusqlite::Connection, path: &str) -> Option<SizeRow> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT path, size, exact, verified, at_ms, direct_files FROM sizes WHERE path=?1",
-        rusqlite::params![path],
-        size_row,
     )
+    .ok()?
+    .query_row([path], size_row)
     .ok()
 }
 
 fn get_children(conn: &rusqlite::Connection, path: &str) -> Vec<(NodeRow, bool)> {
-    let Ok(mut stmt) =
-        conn.prepare_cached("SELECT path, parent, is_dir, purpose, NOT EXISTS(SELECT 1 FROM nodes c WHERE c.parent=n.path) FROM nodes n WHERE parent=?1")
-    else {
+    let sql = "SELECT n.path,?1,n.is_dir,n.purpose,
+                NOT EXISTS(SELECT 1 FROM nodes c WHERE c.parent_id=n.id OR c.parent_path=n.path)
+         FROM nodes n
+         WHERE n.parent_id=(SELECT id FROM nodes WHERE path=?1) OR n.parent_path=?1";
+    let Ok(mut stmt) = conn.prepare_cached(sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map(rusqlite::params![path], |r| Ok((node_row(r)?, r.get(4)?)))
-    else {
+    let Ok(rows) = stmt.query_map([path], |r| Ok((node_row(r)?, r.get(4)?))) else {
         return Vec::new();
     };
     rows.filter_map(|row| row.ok()).collect()
@@ -1171,7 +1869,9 @@ fn get_sizes(conn: &rusqlite::Connection, paths: &[String]) -> Vec<(String, Size
 }
 
 fn all_edges(conn: &rusqlite::Connection) -> Vec<(String, Option<String>)> {
-    let Ok(mut stmt) = conn.prepare("SELECT path, parent FROM nodes") else {
+    let sql = "SELECT n.path,COALESCE(p.path,n.parent_path)
+         FROM nodes n LEFT JOIN nodes p ON p.id=n.parent_id";
+    let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |row| {
@@ -1203,31 +1903,29 @@ pub(crate) fn delete_subtree(
     conn: &rusqlite::Connection,
     path: &str,
 ) -> rusqlite::Result<Vec<String>> {
-    const CTE: &str = "WITH RECURSIVE sub(path) AS (\n\
-             SELECT ?1\n\
-             UNION\n\
-             SELECT n.path FROM nodes n JOIN sub ON n.parent = sub.path\n\
+    // A missing root can still have a size, a live row or children with
+    // fallback edges. Seed it even when its id is NULL, as v5 did.
+    const CTE: &str = "WITH RECURSIVE sub(id, path) AS (
+             SELECT (SELECT id FROM nodes WHERE path=?1), ?1
+             UNION
+             SELECT n.id, n.path FROM nodes n JOIN sub ON n.parent_id = sub.id
+             UNION
+             SELECT n.id, n.path FROM nodes n JOIN sub ON n.parent_path = sub.path
          )";
-    let mut stmt = conn.prepare(&format!("{CTE}\n SELECT path FROM sub"))?;
-    let rows = stmt.query_map(rusqlite::params![path], |row| row.get::<_, String>(0))?;
-    let mut deleted = Vec::new();
-    for row in rows {
-        deleted.push(row?);
-    }
-    // Sizes first: the CTE walks the node edges, which the node delete
+    let mut stmt = conn.prepare(&format!("{CTE} SELECT path FROM sub"))?;
+    let deleted = stmt
+        .query_map([path], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Live rows first: the CTE walks the node edges, which the entry delete
     // removes below.
     conn.execute(
         &format!("{CTE} DELETE FROM live WHERE path IN (SELECT path FROM sub)"),
         [path],
     )?;
-    let mut del_sizes = conn.prepare(&format!(
-        "{CTE}\n DELETE FROM sizes WHERE path IN (SELECT path FROM sub)"
-    ))?;
-    del_sizes.execute(rusqlite::params![path])?;
-    let mut del_nodes = conn.prepare(&format!(
-        "{CTE}\n DELETE FROM nodes WHERE path IN (SELECT path FROM sub)"
-    ))?;
-    del_nodes.execute(rusqlite::params![path])?;
+    conn.execute(
+        &format!("{CTE} DELETE FROM entries WHERE path IN (SELECT path FROM sub)"),
+        [path],
+    )?;
     Ok(deleted)
 }
 
@@ -1266,13 +1964,16 @@ pub(crate) fn refresh_scan_ancestors(
 ) -> rusqlite::Result<()> {
     for parent in root.ancestors().skip(1) {
         let path = parent.to_str().ok_or(rusqlite::Error::InvalidQuery)?;
+        let pid = node_id(conn, path)?;
         conn.prepare_cached(
-            "UPDATE sizes SET exact=0,verified=0,signature=NULL,
-                size=direct_files + (SELECT COALESCE(SUM(s.size),0)
-                    FROM nodes n JOIN sizes s ON s.path=n.path
-                    WHERE n.parent=?1 AND n.path NOT IN ('/System/Volumes/Data','/System/Volumes/Data/'))
-             WHERE path=?1",
-        )?.execute([path])?;
+            "UPDATE entries SET exact=0,verified=0,signature=NULL,
+                size=direct_files + (SELECT COALESCE(SUM(n.size),0)
+                    FROM nodes n
+                    WHERE (n.parent_id=?1 OR n.parent_path=?2)
+                      AND n.path NOT IN ('/System/Volumes/Data','/System/Volumes/Data/'))
+             WHERE path=?2 AND size IS NOT NULL",
+        )?
+        .execute(rusqlite::params![pid, path])?;
         conn.prepare_cached("DELETE FROM live WHERE path=?1 AND rejected=0")?
             .execute([path])?;
     }
@@ -1281,22 +1982,24 @@ pub(crate) fn refresh_scan_ancestors(
 
 fn recompute_in_transaction(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, u64)>> {
     const STATEMENT: &str = "WITH sums AS (\n\
-             SELECT n.parent AS p,\n\
-                    COALESCE(SUM(s.size), 0) AS total,\n\
-                    COALESCE((SELECT direct_files FROM sizes WHERE path=n.parent), 0) AS parent_direct,\n\
-                    SUM(CASE WHEN s.path IS NULL THEN 1 ELSE 0 END) AS missing\n\
-             FROM nodes n LEFT JOIN sizes s ON s.path = n.path\n\
-             WHERE n.parent IS NOT NULL\n\
+             SELECT COALESCE(p.path, n.parent_path) AS par,\n\
+                    COALESCE(SUM(n.size), 0) AS total,\n\
+                    COALESCE((SELECT direct_files FROM sizes WHERE path = COALESCE(p.path, n.parent_path)), 0) AS parent_direct,\n\
+                    COUNT(*) - COUNT(n.size) AS missing\n\
+             FROM nodes n\n\
+             LEFT JOIN nodes p ON p.id = n.parent_id\n\
+             WHERE (n.parent_id IS NOT NULL OR n.parent_path IS NOT NULL)\n\
                AND n.path NOT IN ('/System/Volumes/Data', '/System/Volumes/Data/')\n\
-             GROUP BY n.parent\n\
+             GROUP BY COALESCE(p.path, n.parent_path)\n\
          )\n\
-         SELECT sums.p, sums.total + sums.parent_direct AS computed\n\
+         SELECT sums.par, sums.total + sums.parent_direct AS computed\n\
          FROM sums\n\
-         WHERE NOT EXISTS(SELECT 1 FROM live WHERE path=sums.p AND rejected=1) AND (NOT EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.p)\n\
-            OR EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.p\n\
+         WHERE sums.par IS NOT NULL\n\
+           AND NOT EXISTS(SELECT 1 FROM live WHERE path=sums.par AND rejected=1) AND (NOT EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.par)\n\
+            OR EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.par\n\
                        AND sizes.exact = 0 AND sizes.size != sums.total + sums.parent_direct)\n\
             OR (sums.missing = 0\n\
-                AND EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.p\n\
+                AND EXISTS (SELECT 1 FROM sizes WHERE sizes.path = sums.par\n\
                             AND sizes.exact = 1\n\
                             AND sizes.size < sums.total + sums.parent_direct)))";
     let mut changed = Vec::new();
@@ -1314,7 +2017,7 @@ fn recompute_in_transaction(conn: &rusqlite::Connection) -> rusqlite::Result<Vec
             break;
         }
         let mut upsert = conn.prepare_cached(
-            "INSERT INTO sizes(path, size, exact, verified, at_ms, direct_files)\n\
+            "INSERT INTO entries(path, size, exact, verified, at_ms, direct_files)\n\
              VALUES (?1,?2,0,0,?3,0)\n\
              ON CONFLICT(path) DO UPDATE SET size=excluded.size, exact=0, verified=0, signature=NULL,\n\
              at_ms=excluded.at_ms",
@@ -1343,9 +2046,13 @@ fn reconcile_children(
     let tx = conn.unchecked_transaction()?;
     let kept: HashSet<_> = new_children.iter().collect();
     let mut removed = 0u64;
+    let pid = node_id(&tx, parent)?;
     let old = {
-        let mut stmt = tx.prepare("SELECT n.path,COALESCE(s.size,0) FROM nodes n LEFT JOIN sizes s ON s.path=n.path WHERE n.parent=?1")?;
-        let rows = stmt.query_map([parent], |r| {
+        let mut stmt = tx.prepare(
+            "SELECT n.path,COALESCE(n.size,0) FROM nodes n\n\
+             WHERE n.parent_id=?1 OR n.parent_path=?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![pid, parent], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
@@ -1393,20 +2100,35 @@ fn stage_page(
                 purpose: None,
             }],
         )?;
+        let pid = node_id(&tx, path)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         // Use an indexed SQL set for removed edges, not a vector proportional
         // to the width or size of the previous tree.
         tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS scan_removed(path TEXT PRIMARY KEY);DELETE FROM scan_removed;")?;
-        tx.execute("INSERT INTO scan_removed WITH RECURSIVE gone(path) AS (
-             SELECT path FROM nodes WHERE parent=?1 AND path NOT IN (SELECT child FROM scan_page WHERE parent=?1)
-             UNION SELECT n.path FROM nodes n JOIN gone g ON n.parent=g.path)
-             SELECT path FROM gone",[path])?;
+        tx.execute(
+            "INSERT INTO scan_removed WITH RECURSIVE gone(id, path) AS (
+                 SELECT id, path FROM nodes
+                 WHERE (parent_id=?1 OR parent_path=?2)
+                   AND path NOT IN (SELECT child FROM scan_page WHERE parent=?2)
+                 UNION
+                 SELECT n.id, n.path FROM nodes n JOIN gone g ON n.parent_id = g.id
+                 UNION
+                 SELECT n.id, n.path FROM nodes n JOIN gone g ON n.parent_path = g.path
+             )
+             SELECT path FROM gone",
+            rusqlite::params![pid, path],
+        )?;
         tx.execute_batch(
-            "DELETE FROM sizes WHERE path IN scan_removed;
-                          DELETE FROM live WHERE path IN scan_removed;
-                          DELETE FROM nodes WHERE path IN scan_removed;
+            "DELETE FROM live WHERE path IN scan_removed;
+                          DELETE FROM entries WHERE path IN scan_removed;
                           DELETE FROM scan_removed;",
         )?;
-        tx.execute("INSERT OR IGNORE INTO nodes(path,parent,is_dir) SELECT child,parent,1 FROM scan_page WHERE parent=?1",[path])?;
+        tx.execute(
+            "INSERT INTO entries(path,parent_id,is_dir)
+             SELECT child,?1,1 FROM scan_page WHERE parent=?2
+             ON CONFLICT(path) DO UPDATE SET parent_id=excluded.parent_id,is_dir=1
+             WHERE entries.is_dir IS NULL",
+            rusqlite::params![pid, path],
+        )?;
         tx.execute("DELETE FROM live WHERE path=?1", [path])?;
         upsert_sizes(
             &tx,
@@ -1452,9 +2174,10 @@ fn write_live(
             .filter(|e| e.is_dir)
             .map(|e| e.path.as_str())
             .collect();
+        let pid = node_id(tx, path)?;
         let old = tx
-            .prepare_cached("SELECT path FROM nodes WHERE parent=?1")?
-            .query_map([path], |r| r.get::<_, String>(0))?
+            .prepare_cached("SELECT path FROM nodes WHERE parent_id=?1 OR parent_path=?2")?
+            .query_map(rusqlite::params![pid, path], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         for p in old {
             if !dirs.contains(p.as_str()) {
@@ -1495,7 +2218,7 @@ fn write_live(
         tx.execute("INSERT OR REPLACE INTO live(path,revision,listing,at_ms,rejected) VALUES(?1,?2,?3,?4,0)",rusqlite::params![path,revision,json,now])?;
     }
     for p in rejected {
-        tx.execute("DELETE FROM sizes WHERE path=?1", [p])?;
+        forget_size(tx, p)?;
         tx.execute("INSERT OR REPLACE INTO live(path,revision,listing,at_ms,rejected) VALUES(?1,?2,NULL,?3,1)",rusqlite::params![p,revision,now])?;
     }
     for p in updates.iter().map(|r| &r.0).chain(rejected.iter()) {
@@ -1514,7 +2237,6 @@ fn write_live(
         let (own, baseline) = if let Some(v) = direct.get(&p) {
             (*v, true)
         } else {
-            use rusqlite::OptionalExtension;
             let Some(n) = tx
                 .query_row(
                     // A cached listing describes direct entries only. A child
@@ -1529,11 +2251,12 @@ fn write_live(
             };
             n
         };
+        let pid = node_id(tx, &p)?;
         let (sum, unknown): (u64, u64) = tx.query_row(
-            "SELECT COALESCE(SUM(s.size),0),COUNT(*)-COALESCE(SUM(s.exact AND s.verified),0)
-             FROM nodes n LEFT JOIN sizes s ON n.path=s.path
-             WHERE n.parent=?1 AND n.path!='/System/Volumes/Data'",
-            [&p],
+            "SELECT COALESCE(SUM(n.size),0),COUNT(*)-COALESCE(SUM(n.exact AND n.verified),0)
+             FROM nodes n
+             WHERE (n.parent_id=?1 OR n.parent_path=?2) AND n.path!='/System/Volumes/Data'",
+            rusqlite::params![pid, p],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let exact = baseline && unknown == 0;
@@ -1550,7 +2273,7 @@ fn write_live(
         )?;
         if exact && direct.contains_key(&p) {
             tx.execute(
-                "UPDATE sizes SET signature=?2 WHERE path=?1",
+                "UPDATE entries SET signature=?2 WHERE path=?1",
                 rusqlite::params![p, signatures.get(&p).map(|v| *v as i64)],
             )?;
         }
@@ -1570,12 +2293,10 @@ fn now_ms_i64() -> i64 {
 /// Commit the last dump chunk, truncate the WAL so the file stops growing,
 /// and stamp the index complete.
 fn finish_dump(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    // The tables were emptied by the pre-dump clear, so a plain insert is a
-    // full reload; the ORDER BY keeps the B-tree appends sequential.
+    // The ORDER BY keeps the B-tree appends sequential.
     // An empty dump (no chunks) still needs the staging tables to exist.
-    // OR REPLACE keeps the reload correct even if rows were written directly
-    // before the dump (tests do this); the real spill clears first, so
-    // conflicts are absent there.
+    // Upsert without replacing ids, then resolve the parent edges once all
+    // nodes exist. The staging order need not put parents first.
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS staging_nodes(\n\
              path TEXT, parent TEXT, is_dir INTEGER, purpose TEXT\n\
@@ -1584,15 +2305,27 @@ fn finish_dump(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
              path TEXT, size INTEGER, exact INTEGER, verified INTEGER, at_ms INTEGER,\n\
              direct_files INTEGER\n\
          );\n\
-         INSERT OR REPLACE INTO nodes SELECT path, parent, is_dir, purpose\n\
-             FROM staging_nodes ORDER BY path;\n\
-         INSERT OR REPLACE INTO sizes(path,size,exact,verified,at_ms,direct_files) SELECT path, size, exact, verified, at_ms, direct_files\n\
-             FROM staging_sizes ORDER BY path;\n\
+         INSERT INTO entries(path, is_dir, purpose)\n\
+             SELECT path, is_dir, purpose FROM staging_nodes WHERE 1 ORDER BY path\n\
+             ON CONFLICT(path) DO UPDATE SET is_dir=excluded.is_dir, purpose=excluded.purpose;\n\
+         UPDATE entries AS c\n\
+             SET parent_id = p.id,\n\
+                 parent_path = CASE WHEN p.id IS NULL AND s.parent IS NOT NULL\n\
+                                    THEN s.parent ELSE NULL END\n\
+             FROM staging_nodes s\n\
+             LEFT JOIN nodes p ON p.path = s.parent\n\
+             WHERE s.path = c.path;\n\
+         INSERT INTO entries(path,size,exact,verified,at_ms,direct_files)
+             SELECT path,size,exact,verified,at_ms,direct_files FROM staging_sizes WHERE 1 ORDER BY path
+             ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,
+                 verified=excluded.verified,at_ms=excluded.at_ms,direct_files=excluded.direct_files,signature=NULL;
          DROP TABLE IF EXISTS staging_nodes;\n\
          DROP TABLE IF EXISTS staging_sizes;\n\
          INSERT INTO meta(key, value) VALUES('completed', '1')\n\
          ON CONFLICT(key) DO UPDATE SET value='1';\n\
          PRAGMA wal_autocheckpoint=1000;\n\
+         PRAGMA cache_size=-1024;\n\
+         PRAGMA journal_size_limit=67108864;\n\
          PRAGMA wal_checkpoint(TRUNCATE);",
     )?;
     Ok(())
@@ -1654,36 +2387,166 @@ mod tests {
         }
     }
 
-    #[test]
-    fn migrate_v4_forgets_old_signatures_and_identityless_rows_once() {
-        let mut c = rusqlite::Connection::open_in_memory().unwrap();
-        init_schema(&mut c).unwrap();
-        c.execute_batch(
-            "PRAGMA user_version=4;
-            INSERT INTO sizes VALUES('/dir',4096,1,1,10,4096,123);
-            INSERT INTO live VALUES('/dir',2,X'5b5d',10,0);",
-        )
-        .unwrap();
-        init_schema(&mut c).unwrap();
-        let check = |c: &rusqlite::Connection| {
-            c.query_row(
-                "SELECT size,signature,listing IS NULL FROM sizes JOIN live USING(path)",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, u64>(0)?,
-                        r.get::<_, Option<i64>>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                },
-            )
-            .unwrap()
-        };
-        assert_eq!(check(&c), (4096, None, true));
-        c.execute_batch("UPDATE sizes SET signature=456").unwrap();
-        init_schema(&mut c).unwrap();
-        assert_eq!(check(&c), (4096, Some(456), true));
+    fn create_legacy(path: &std::path::Path, version: i64) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE nodes(path TEXT PRIMARY KEY, parent TEXT, is_dir INTEGER, purpose TEXT);
+             CREATE TABLE sizes(path TEXT PRIMARY KEY, size INTEGER);
+             CREATE TABLE live(path TEXT PRIMARY KEY, revision INTEGER, listing BLOB, at_ms INTEGER, rejected INTEGER);
+             CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO nodes VALUES('/old',NULL,1,NULL);
+             INSERT INTO sizes VALUES('/old',123);
+             INSERT INTO live VALUES('/old',42,NULL,10,1);
+             INSERT INTO meta VALUES('revision','42'),('completed','1'),('root','/old');",
+        ).unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
     }
+
+    #[test]
+    fn old_layouts_reset_once_and_rescan_survives_reopen() {
+        for version in [1, 4, 5, 6] {
+            let scratch = tempfile::tempdir().unwrap();
+            let path = scratch.path().join("index.sqlite");
+            create_legacy(&path, version);
+            let db = FolderDb::open(&path).unwrap();
+            assert_eq!(db.counts(), (0, 0));
+            assert!(!db.is_complete());
+            assert_eq!(db.revision(), 0);
+            assert!(db.rejected().is_empty());
+            let index = crate::FolderIndex::default();
+            index.enable_spilled(db.clone());
+            assert!(index.size("/old").size.is_none());
+            let mut scan = index.begin_scan().unwrap().unwrap();
+            scan.listed(&sift_core::DirectorySummary::new(
+                sift_core::NodeKey::from_path(std::path::Path::new("/new")),
+                "/new",
+                sift_core::ByteSize::ZERO,
+                0,
+                0,
+                vec![],
+            ))
+            .unwrap();
+            scan.sized("/new", 42, true).unwrap();
+            scan.reject("/new/blocked").unwrap();
+            scan.finish_for_root("/new").unwrap();
+            assert!(index.rejected_conflicts(std::path::Path::new("/new/blocked/child")));
+            assert!(!index.rejected_conflicts(std::path::Path::new("/new/blocked2")));
+            drop(index);
+            drop(db);
+            let db = FolderDb::open(&path).unwrap();
+            assert!(db.get_node("/new").is_some());
+            assert_eq!(db.get_size("/new").unwrap().size, 42);
+            assert!(db.rejected().contains("/new/blocked"));
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            assert!(current_schema(&conn).unwrap());
+            assert_eq!(
+                conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_openers_do_not_reset_a_new_generation_twice() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.sqlite");
+        create_legacy(&path, 5);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for key in ["/one", "/two"] {
+                let start = &start;
+                let path = &path;
+                scope.spawn(move || {
+                    start.wait();
+                    let db = FolderDb::open(path).unwrap();
+                    db.upsert_nodes(vec![node(key, None)]);
+                    assert!(db.commit_pending());
+                });
+            }
+        });
+        let db = FolderDb::open(&path).unwrap();
+        assert_eq!(db.counts(), (2, 0));
+        assert!(db.get_node("/one").is_some());
+        assert!(db.get_node("/two").is_some());
+    }
+
+    #[test]
+    fn failed_schema_creation_cannot_publish_a_mixed_layout() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.sqlite");
+        create_legacy(&path, 5);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE entries(x)").unwrap();
+        assert!(FolderDb::open(&path).is_err());
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+        assert!(conn.prepare("SELECT path FROM nodes").is_ok());
+        conn.execute_batch("DROP TABLE entries").unwrap();
+        assert_eq!(FolderDb::open(&path).unwrap().counts(), (0, 0));
+    }
+
+    #[test]
+    fn edges_survive_parent_updates_and_mixed_subtree_deletes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("edges.sqlite");
+        let db = FolderDb::open(&path).unwrap();
+        db.upsert_nodes(vec![
+            node("/", None),
+            node("/Users", Some("/")),
+            node("/other", Some("/")),
+            node("/Users/test", Some("/Users")),
+            node("/Users/test/a", Some("/Users/test")),
+            node("/Users/test/a/b", Some("/Users/test/a")),
+            node("/lost", Some("/missing")),
+        ]);
+        db.upsert_sizes(vec![size("/lost", 5)]);
+        db.upsert_nodes(vec![node("/ghost/kid", Some("/ghost"))]);
+        db.upsert_sizes(vec![size("/ghost", 3)]);
+        assert_eq!(db.delete_subtree("/ghost"), vec!["/ghost", "/ghost/kid"]);
+        assert!(db.get_size("/ghost").is_none());
+        let mut parent = node("/Users/test/a", Some("/Users/test"));
+        parent.purpose = Some("cache".into());
+        db.upsert_nodes(vec![
+            parent.clone(),
+            node("/missing", Some("/")),
+            node("/lost/child", Some("/lost")),
+        ]);
+        assert_eq!(db.get_node(&parent.path), Some(parent));
+        assert_eq!(db.get_children("/Users/test/a")[0].path, "/Users/test/a/b");
+        assert_eq!(db.get_children("/missing")[0].path, "/lost");
+        let removed: HashSet<_> = db.delete_subtree("/missing").into_iter().collect();
+        assert_eq!(
+            removed,
+            HashSet::from(["/missing".into(), "/lost".into(), "/lost/child".into()])
+        );
+        assert!(db.get_size("/lost").is_none());
+        assert_eq!(db.get_children("/").len(), 2);
+        assert_eq!(db.failed_write_count(), 0);
+    }
+
+    #[test]
+    fn nodes_and_measurements_share_a_row_but_have_independent_lifetimes() {
+        let db = FolderDb::memory().unwrap();
+        db.upsert_sizes(vec![size("/a", 1), size("/b", 2)]);
+        assert_eq!(db.counts(), (0, 2));
+        assert!(!db.has_rows());
+        db.upsert_nodes(vec![node("/a", None)]);
+        assert_eq!(db.get_size("/a").unwrap().size, 1);
+        db.delete_sizes(vec!["/a".into(), "/b".into()]);
+        assert_eq!(db.counts(), (1, 0));
+        assert!(db.get_node("/a").is_some());
+        assert!(db.get_size("/a").is_none());
+        db.upsert_sizes(vec![size("/a", 3)]);
+        assert_eq!(db.counts(), (1, 1));
+        assert_eq!(db.get_size("/a").unwrap().size, 3);
+    }
+
     #[test]
     fn a_fresh_index_is_not_complete_until_dumped() {
         let db = FolderDb::memory().unwrap();
@@ -1946,5 +2809,235 @@ mod tests {
         assert!(reopened.is_complete());
         assert_eq!(reopened.get_size("/a").unwrap().size, 7);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn insert_raw(db_path: &std::path::Path, sql: &str) {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
+    fn live_count(db_path: &std::path::Path, sql: &str) -> i64 {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn db_total_bytes(db_path: &std::path::Path) -> u64 {
+        let main = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+        let wal = std::fs::metadata(format!("{}-wal", db_path.display()))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        main + wal
+    }
+
+    #[test]
+    fn maintenance_prunes_stale_scope_orphans_and_expired_live_rows() {
+        let scratch = tempfile::tempdir().unwrap();
+        let db_path = scratch.path().join("index.sqlite");
+        let db = FolderDb::open(&db_path).unwrap();
+        db.upsert_nodes(vec![
+            node("/", None),
+            node("/a", Some("/")),
+            node("/a/keep", Some("/a")),
+            node("/a/orphan", Some("/a/missing")),
+            node("/a/orphan/child", Some("/a/orphan")),
+            node("/b", Some("/")),
+            node("/b/old", Some("/b")),
+        ]);
+        db.upsert_sizes(vec![
+            size("/", 1),
+            size("/a", 2),
+            size("/a/keep", 3),
+            size("/a/orphan", 4),
+            size("/a/orphan/child", 5),
+            size("/b", 6),
+            size("/b/old", 7),
+            size("/stale-no-node", 9),
+        ]);
+        assert!(db.commit_pending());
+        // Simulate an upgraded index: scope root recorded, but no structural
+        // prune stamp yet. Live rows cover kept/rejected/expired/out-of-scope.
+        let now = now_ms_i64();
+        insert_raw(
+            &db_path,
+            &format!(
+                "INSERT INTO meta(key,value) VALUES('root','/a');
+\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/keep',1,X'5b5d',{now},0);
+\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/expired',1,X'5b5d',0,0);
+\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/rejected',1,NULL,0,1);
+\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/b/old',1,X'5b5d',0,0);"
+            ),
+        );
+        let report = db.maintain(true);
+        assert!(report.prune_applied);
+        assert!(report.vacuumed);
+        assert_eq!(report.freelist_count, 0);
+        assert_eq!(report.pruned_nodes, 4, "/b, /b/old, orphan + child");
+        assert_eq!(
+            report.pruned_sizes, 5,
+            "/b, /b/old, orphan + child, size with no node"
+        );
+        assert_eq!(report.pruned_live, 2, "/a/expired and /b/old");
+        assert!(db.get_node("/a/keep").is_some());
+        assert!(db.get_node("/").is_some(), "ancestors stay for totals");
+        assert!(db.get_node("/a").is_some());
+        assert!(db.get_node("/a/orphan").is_none());
+        assert!(db.get_node("/a/orphan/child").is_none());
+        assert!(db.get_node("/b").is_none());
+        assert!(db.get_size("/stale-no-node").is_none());
+        assert!(db.get_size("/a/keep").is_some());
+        assert_eq!(
+            live_count(
+                &db_path,
+                "SELECT COUNT(*) FROM live WHERE path='/a/rejected' AND rejected=1"
+            ),
+            1,
+            "rejected rows under the active scope are safety evidence"
+        );
+        assert_eq!(
+            live_count(
+                &db_path,
+                "SELECT COUNT(*) FROM live WHERE path IN ('/a/expired','/b/old')"
+            ),
+            0
+        );
+        assert_eq!(
+            live_count(
+                &db_path,
+                "SELECT COUNT(*) FROM meta WHERE key='prune_version' AND value='1'"
+            ),
+            1
+        );
+        // Idempotent: a second pass changes nothing and keeps the rows intact.
+        let before = db.counts();
+        let second = db.maintain(true);
+        assert!(second.prune_applied);
+        assert_eq!(
+            (second.pruned_nodes, second.pruned_sizes, second.pruned_live),
+            (0, 0, 0)
+        );
+        assert_eq!(db.counts(), before);
+        assert_eq!(before, (3, 3)); // "/", "/a", "/a/keep" nodes and sizes
+    }
+
+    #[test]
+    fn maintenance_reclaims_free_pages_and_truncates_the_wal() {
+        let scratch = tempfile::tempdir().unwrap();
+        let db_path = scratch.path().join("index.sqlite");
+        let before_bytes;
+        {
+            let db = FolderDb::open(&db_path).unwrap();
+            let nodes: Vec<NodeRow> = (0..3000)
+                .map(|i| {
+                    node(
+                        &format!(
+                            "/data/{}/a-directory-name-designed-to-fill-pages-{i:05}",
+                            "x".repeat(50)
+                        ),
+                        Some("/data"),
+                    )
+                })
+                .collect();
+            let sizes: Vec<SizeRow> = (0..3000)
+                .map(|i| {
+                    size(
+                        &format!(
+                            "/data/{}/a-directory-name-designed-to-fill-pages-{i:05}",
+                            "x".repeat(50)
+                        ),
+                        i as u64,
+                    )
+                })
+                .collect();
+            db.upsert_nodes(nodes);
+            db.upsert_sizes(sizes);
+            assert!(db.commit_pending());
+            db.delete_subtree("/data");
+            assert!(db.commit_pending());
+            before_bytes = db_total_bytes(&db_path);
+            assert!(
+                before_bytes > 1_000_000,
+                "fixture must be meaningful: {before_bytes}"
+            );
+            let report = db.maintain(true);
+            assert!(report.vacuumed, "freelist must trigger compaction");
+            assert_eq!(report.freelist_count, 0);
+            assert_eq!(db.counts(), (0, 0));
+            let after_bytes = db_total_bytes(&db_path);
+            assert!(
+                after_bytes * 4 < before_bytes,
+                "VACUUM must shrink the file: {before_bytes} -> {after_bytes}"
+            );
+            let wal = std::fs::metadata(format!("{}-wal", db_path.display()))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            assert_eq!(wal, 0, "WAL must be truncated");
+        }
+        // Reopen still works and is empty.
+        let reopened = FolderDb::open(&db_path).unwrap();
+        assert_eq!(reopened.counts(), (0, 0));
+    }
+
+    #[test]
+    fn idle_maintenance_reclaims_bloat_without_requests() {
+        let scratch = tempfile::tempdir().unwrap();
+        let db_path = scratch.path().join("index.sqlite");
+        let before_bytes;
+        {
+            let db = FolderDb::open(&db_path).unwrap();
+            let mut nodes = vec![node("/keep", None)];
+            let mut sizes = vec![size("/keep", 1)];
+            // Enough rows to cross the 64 MiB auto-compaction threshold.
+            for i in 0..190_000 {
+                let path = format!("/bulk/{}/entry-with-a-long-name-{i:06}", "y".repeat(175));
+                nodes.push(node(&path, Some("/bulk")));
+                sizes.push(size(&path, i as u64));
+            }
+            db.upsert_nodes(nodes);
+            db.upsert_sizes(sizes);
+            assert!(db.commit_pending());
+            db.delete_subtree("/bulk");
+            assert!(db.commit_pending());
+            insert_raw(
+                &db_path,
+                "INSERT INTO meta(key,value) VALUES('root','/keep')\n\
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
+            );
+            before_bytes = db_total_bytes(&db_path);
+            assert!(
+                before_bytes > 64 * 1024 * 1024,
+                "fixture too small: {before_bytes}"
+            );
+        }
+        // Wait for the first worker to finish closing its connection.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let db = FolderDb::open(&db_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut shrunk = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let bytes = db_total_bytes(&db_path);
+            if bytes * 4 < before_bytes {
+                shrunk = true;
+                break;
+            }
+        }
+        assert!(
+            shrunk,
+            "idle worker should VACUUM a badly fragmented index: before={before_bytes} main={} wal={} counts={:?} pages={:?}",
+            std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0),
+            std::fs::metadata(format!("{}-wal", db_path.display())).map(|m| m.len()).unwrap_or(0),
+            db.counts(),
+            {
+                let c = rusqlite::Connection::open(&db_path).unwrap();
+                let pc: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
+                let fl: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap_or(0);
+                (pc, fl)
+            }
+        );
+        assert!(db.get_node("/keep").is_some());
     }
 }

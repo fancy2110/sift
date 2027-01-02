@@ -12,9 +12,8 @@
 //! | `routines.json` | accepted routines + dismissed suggestions | scheduled work definitions |
 //! | `environment.json` | apps, package managers, projects, maintenance hints | environment-aware analysis |
 //!
-//! The scan journal (`scan-journal.sqlite`) and the size tree
-//! (`size-tree.json`) live beside these documents but are owned by their own
-//! modules; see `docs/architecture/core-data-flow.md`.
+//! The scan journal and folder index are disposable scan data. User decisions
+//! and approvals are stored independently in the documents above.
 //!
 //! Two rules shape the implementation:
 //!

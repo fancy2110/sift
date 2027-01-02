@@ -72,6 +72,8 @@ interface MockFile {
   mtimeMs: number;
 }
 
+const mockKnownDirs = new Set<string>();
+
 /** Mock directory tree, parent-before-child. Sizes are rolled-up bytes. */
 const DIRS: Array<[string, number]> = [
   ['/', 774 * GB],
@@ -93,6 +95,8 @@ const DIRS: Array<[string, number]> = [
   ['/Applications', 46 * GB],
   ['/Library', 18 * GB]
 ];
+
+for (const [path] of DIRS) mockKnownDirs.add(path);
 
 /** Files per directory, used both by `list_dir_files` and file findings. */
 const FILES: Record<string, MockFile[]> = {
@@ -592,6 +596,7 @@ export function createMockBackend(bus: EventBus): MockBackend {
             { name: 'Downloads', path: `${base}/Downloads`, isDir: true, size: 0 },
             { name: 'readme.txt', path: `${base}/readme.txt`, isDir: false, size: 1024 }
           ];
+          for (const entry of entries) if (entry.isDir) mockKnownDirs.add(entry.path);
           resolve({ path: base, entries, pending: false } as unknown as T);
           break;
         }
@@ -928,7 +933,9 @@ export function createMockBackend(bus: EventBus): MockBackend {
         }
         case 'clean_paths': {
           const batch = args.batch as import('../review').Review & { permanent: boolean };
-          if (previewEpoch || batch.purpose !== 'formal' || batch.epoch >= 2 ** 52) { reject('err.deleteNotConfirmed'); break; }
+          if (previewEpoch || (batch.purpose !== 'formal' && batch.purpose !== 'manual') ||
+              batch.epoch < 0 || batch.epoch >= 2 ** 52 ||
+              (batch.purpose === 'formal' && batch.epoch === 0)) { reject('err.deleteNotConfirmed'); break; }
           const paths = batch.items.map(item => item.path);
           const results = paths.map((path) => {
             // The mock cancel flag is only true for the batch that follows a
@@ -1192,13 +1199,14 @@ export function createMockBackend(bus: EventBus): MockBackend {
         case 'mark_path': {
           const path = String(args.path ?? '');
           const name = basename(path);
+          const isDir = mockKnownDirs.has(path);
           const finding: Finding = {
             id: idFor(path),
             name,
             path,
             displayPath: path.replace('/Users/demo', '~'),
             size: typeof args.bytes === 'number' ? args.bytes : 4 * GB,
-            isDir: false,
+            isDir,
             safety: 'review',
             confidence: 0.5,
             reason: 'reason.userMarked',

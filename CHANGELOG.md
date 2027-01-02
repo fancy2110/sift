@@ -5,6 +5,26 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2027-01-02
+
+Sift 1.1.0 improves Browse as a manual cleanup entry point, makes pending listings recover automatically, keeps notifications clear of bottom actions, and reduces the on-disk size of the SQLite folder index.
+
+### Added
+
+- Manual items selected in Browse can be reviewed and cleaned even before a full scan has completed. The existing per-batch review, protected-path checks, target validation and live-change checks still apply.
+
+### Changed
+
+- Browse retries pending directory listings with capped backoff and keeps row actions disabled until a listing is ready; navigating to another directory resets the retry.
+- Removed the redundant parent-navigation button from Browse; breadcrumbs and the column path remain available for navigation.
+- Toasts reposition around the bottom action area so notifications do not cover cleanup controls.
+- Moved the SQLite folder index to schema v6. The first open atomically rebuilds the disposable scan index and clears stale scan-journal state; run a new scan to repopulate scan results. Preferences, saved decisions, routines and cleanup history remain in their separate files.
+
+### Fixed
+
+- Manual cleanup review now stays available across idle and stale scan epochs while target changes and other cleanup guardrails continue to block affected items.
+- Browse no longer remains indefinitely in a loading state after its earlier listing retries are exhausted.
+
 ## [1.0.2] - 2026-12-30
 
 Sift 1.0.2 is a patch release that reduces background watcher CPU and memory churn under sustained file activity and very wide directory listings, and paces sustained background audits. Cleanup safety boundaries, dependencies, build configuration and release workflows are unchanged.

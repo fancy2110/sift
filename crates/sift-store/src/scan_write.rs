@@ -26,6 +26,7 @@ struct Page {
     direct: u64,
     signature: u64,
     more: bool,
+    node_id: Option<i64>,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -139,10 +140,13 @@ impl FolderIndex {
                     .unwrap(),
             );
         }
-        if self.db().is_some() && !self.is_spilled() {
+        let Some(db) = self.db() else {
+            return Ok(None);
+        };
+        if !self.is_spilled() {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let Some(path) = self.db().and_then(|d| d.path) else {
+        let Some(path) = db.path.as_ref() else {
             return Ok(None);
         };
         // Acknowledge a failed *previous* batch. Start this one only after a
@@ -150,8 +154,11 @@ impl FolderIndex {
         if !self.commit_revision() && !self.commit_revision() {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // Stop a background maintenance VACUUM before taking the write lock.
+        db.preempt_maintenance();
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA synchronous=NORMAL;PRAGMA cache_size=-1024;PRAGMA temp_store=FILE;
+            PRAGMA journal_size_limit=67108864;
             BEGIN IMMEDIATE; CREATE TEMP TABLE seen(parent TEXT,child TEXT,PRIMARY KEY(parent,child)) WITHOUT ROWID;")?;
         let start = Instant::now();
         let keys = |sql: &str| -> Result<HashSet<String>> {
@@ -161,7 +168,13 @@ impl FolderIndex {
         };
         // Indexed parent projection proves the absence of old edges for
         // leaves. Only actual parents need to fetch their previous set.
-        let parents = keys("SELECT DISTINCT parent FROM nodes WHERE parent IS NOT NULL")?;
+        let parents = keys(
+            "SELECT p.path FROM nodes p
+             JOIN (SELECT DISTINCT parent_id FROM entries WHERE parent_id IS NOT NULL) x
+               ON x.parent_id = p.id
+             UNION ALL
+             SELECT DISTINCT parent_path FROM entries WHERE parent_path IS NOT NULL",
+        )?;
         let live = keys("SELECT path FROM live")?;
         let metrics = ScanMetrics {
             selects: 2,
@@ -182,6 +195,7 @@ impl FolderIndex {
         }))
     }
 }
+
 impl ScanWrite<'_> {
     pub fn set_focus(&mut self, path: &Path) {
         self.warm.focus = path.to_string_lossy().into_owned();
@@ -197,18 +211,21 @@ impl ScanWrite<'_> {
         let root = self.root.get_or_insert_with(|| path.clone());
         self.warm.page(dir, page.more, root);
         let streamed = page.more || dir.more;
+        // Only the scan root lacks a parent listing to announce it. Avoid
+        // an extra point read for leaves and reuse the id across pages.
         if !page.more {
             self.metrics.directories += 1;
-            // Children were registered when their parent was listed.
             if self.metrics.directories == 1 {
+                let parent = Path::new(path).parent().and_then(Path::to_str);
                 self.conn
                     .prepare_cached(
-                        "INSERT OR IGNORE INTO nodes(path,parent,is_dir) VALUES(?1,?2,1)",
+                        "INSERT INTO entries(path,parent_id,parent_path,is_dir)
+                     SELECT ?1,id,CASE WHEN id IS NULL THEN ?2 END,1
+                     FROM (SELECT (SELECT id FROM nodes WHERE path=?2) AS id) WHERE 1
+                     ON CONFLICT(path) DO UPDATE SET parent_id=excluded.parent_id,
+                       parent_path=excluded.parent_path,is_dir=1 WHERE entries.is_dir IS NULL",
                     )?
-                    .execute(params![
-                        path,
-                        Path::new(path).parent().and_then(Path::to_str)
-                    ])?;
+                    .execute(params![path, parent])?;
                 self.metrics.writes += 1;
             }
             if self.live.remove(path) {
@@ -218,12 +235,26 @@ impl ScanWrite<'_> {
                 self.metrics.writes += 1;
             }
         }
+        let mut read_ns = 0;
+        if page.node_id.is_none() && (dir.dir_count != 0 || self.parents.contains(path)) {
+            let t = Instant::now();
+            page.node_id = crate::folder_db::node_id(&self.conn, path)?;
+            if page.node_id.is_none() {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            read_ns = t.elapsed().as_nanos() as u64;
+            self.metrics.selects += 1;
+            self.metrics.select_ns += read_ns;
+        }
+        let path_id = page.node_id;
         page.signature ^= dir.signature;
         page.more = dir.more;
         let mut dirs = HashSet::new();
         if dir.dir_count != 0 {
             let mut insert = self.conn.prepare_cached(
-                "INSERT OR IGNORE INTO nodes(path,parent,is_dir) VALUES(?1,?2,1)",
+                "INSERT INTO entries(path,parent_id,parent_path,is_dir) VALUES(?1,?2,NULL,1)
+                 ON CONFLICT(path) DO UPDATE SET parent_id=excluded.parent_id,is_dir=1
+                 WHERE entries.is_dir IS NULL",
             )?;
 
             for e in &dir.entries {
@@ -243,7 +274,7 @@ impl ScanWrite<'_> {
                     if e.untracked {
                         crate::folder_db::delete_subtree(&self.conn, child)?;
                     }
-                    insert.execute(params![child, path])?;
+                    insert.execute(params![child, path_id])?;
                     self.metrics.writes += 1;
                     if streamed {
                         self.conn
@@ -262,22 +293,23 @@ impl ScanWrite<'_> {
                 page.direct = page.direct.saturating_add(e.size.contribution(cfg!(unix)));
             }
         }
-        let mut read_ns = 0;
         if !dir.more && self.parents.remove(path) {
             let t = Instant::now();
             let sql = if streamed {
-                "SELECT path FROM nodes WHERE parent=?1 AND path NOT IN (SELECT child FROM seen WHERE parent=?1)"
+                "SELECT path FROM nodes WHERE (parent_id=?1 OR parent_path=?2)\n\
+                 AND path NOT IN (SELECT child FROM seen WHERE parent=?2)"
             } else {
-                "SELECT path FROM nodes WHERE parent=?1"
+                "SELECT path FROM nodes WHERE parent_id=?1 OR parent_path=?2"
             };
             let mut stmt = self.conn.prepare_cached(sql)?;
             let gone = stmt
-                .query_map([path], |r| r.get::<_, String>(0))?
+                .query_map(params![path_id, path], |r| r.get::<_, String>(0))?
                 .filter(|p| !p.as_ref().is_ok_and(|p| dirs.contains(p)))
                 .collect::<Result<Vec<_>>>()?;
-            read_ns = t.elapsed().as_nanos() as u64;
+            let elapsed = t.elapsed().as_nanos() as u64;
+            read_ns += elapsed;
             self.metrics.selects += 1;
-            self.metrics.select_ns += read_ns;
+            self.metrics.select_ns += elapsed;
             for child in gone {
                 for removed in crate::folder_db::delete_subtree(&self.conn, &child)? {
                     self.warm.listings.remove(&removed);
@@ -299,11 +331,11 @@ impl ScanWrite<'_> {
             if page.more {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files,signature)
+            self.conn.prepare_cached("INSERT INTO entries(path,size,exact,verified,at_ms,direct_files,signature)
              VALUES(?1,?2,?3,?3,?4,?5,?6) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,direct_files=excluded.direct_files,signature=excluded.signature")?
              .execute(params![path,size,exact,self.now,page.direct,exact.then_some(page.signature as i64)])?;
         } else {
-            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,signature=NULL")?.execute(params![path,size,exact,self.now])?;
+            self.conn.prepare_cached("INSERT INTO entries(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,signature=NULL")?.execute(params![path,size,exact,self.now])?;
         }
         self.metrics.writes += 1;
         self.metrics.write_ns += start.elapsed().as_nanos() as u64;
@@ -320,8 +352,7 @@ impl ScanWrite<'_> {
         if self.pending.remove(path).is_some_and(|p| p.more) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        self.conn
-            .execute("DELETE FROM sizes WHERE path=?1", [path])?;
+        crate::folder_db::forget_size(&self.conn, path)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO live(path,revision,at_ms,rejected) VALUES(?1,?2,?3,1)",
             params![path, self.index.revision() + 1, self.now],
@@ -338,10 +369,15 @@ impl ScanWrite<'_> {
             Some(observed) if observed != root => return Err(rusqlite::Error::InvalidQuery),
             Some(_) => {}
         }
-        self.finish()
+        self.finish_with_root(Some(root.to_owned()))
     }
 
-    pub fn finish(mut self) -> Result<ScanMetrics> {
+    pub fn finish(self) -> Result<ScanMetrics> {
+        let root = self.root.clone();
+        self.finish_with_root(root)
+    }
+
+    fn finish_with_root(mut self, scope_root: Option<String>) -> Result<ScanMetrics> {
         if self.failed || !self.pending.is_empty() {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -352,6 +388,27 @@ impl ScanWrite<'_> {
             crate::folder_db::refresh_scan_ancestors(&self.conn, Path::new(root))?;
         }
         self.metrics.recompute_ns = t.elapsed().as_nanos() as u64;
+        // Record the completed scope so maintenance can prune rows left by a
+        // previous root and infer stale rows. Rejected entries under this root
+        // that this scan did not re-report are leftovers from older sessions;
+        // they must not keep blocking cleanup forever.
+        if let Some(root) = &scope_root {
+            self.conn.execute(
+                "INSERT INTO meta(key,value) VALUES('root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [root],
+            )?;
+            self.conn.execute(
+                "INSERT INTO meta(key,value) VALUES('scan_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [self.now.to_string()],
+            )?;
+            let trimmed = root.trim_end_matches(std::path::MAIN_SEPARATOR);
+            let prefix = format!("{trimmed}{}", std::path::MAIN_SEPARATOR);
+            self.conn.execute(
+                "DELETE FROM live WHERE rejected=1 AND at_ms < ?1\n\
+                 AND (path=?2 OR substr(path,1,?3)=?4)",
+                params![self.now, root, prefix.chars().count() as i64, prefix],
+            )?;
+        }
         let idx = self.index;
         let _view = idx.visibility.write().unwrap();
         let _gate = idx.spill.gate.lock().unwrap();
@@ -367,6 +424,12 @@ impl ScanWrite<'_> {
         self.conn.execute_batch("COMMIT")?;
         self.metrics.commits = 1;
         self.metrics.commit_ns = t.elapsed().as_nanos() as u64;
+        // Best effort: a long scan commits a large WAL; truncate it now when
+        // no other connection is holding the write lock. The idle worker
+        // maintenance retries if this returns busy.
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         idx.evict_scan_cache();
         for (path, rows) in self.warm.listings {
             idx.cache_listing(
@@ -496,7 +559,7 @@ mod tests {
         let i = open(&path);
         let c = Connection::open(&path).unwrap();
         let p = "/test/a";
-        c.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON sizes WHEN new.path='/test/a' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        c.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON entries WHEN new.size IS NOT NULL AND new.path='/test/a' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
         for paged in [false, true] {
             let mut w = i.begin_scan().unwrap().unwrap();
             let mut d = listing(p);
@@ -599,7 +662,7 @@ mod tests {
         // corresponding measurement was never verified.
         for exact in [false, true] {
             sql.execute(
-                "UPDATE sizes SET exact=?1,verified=0,signature=123 WHERE path='/'",
+                "UPDATE entries SET exact=?1,verified=0,signature=123 WHERE path='/'",
                 [exact],
             )
             .unwrap();
@@ -645,7 +708,7 @@ mod tests {
         }
         w.finish().unwrap();
         let sql = Connection::open(&db).unwrap();
-        sql.execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON sizes WHEN NEW.path='/' BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+        sql.execute_batch("CREATE TRIGGER fail BEFORE UPDATE OF size ON entries WHEN NEW.path='/' BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
         let leaf = |size| {
             let mut w = i.begin_scan()?.unwrap();
             w.listed(&listing("/a/b"))?;
@@ -726,5 +789,84 @@ mod tests {
         w.sized(root, 0, true).unwrap();
         w.finish().unwrap();
         assert_eq!(open(&path).size(&b).size, None);
+    }
+
+    #[test]
+    fn finish_records_scope_and_drops_stale_rejected_rows() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        assert!(index.commit_revision());
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "INSERT INTO entries(path,size,exact,verified,at_ms,direct_files,signature)
+                     VALUES('/a',30,1,1,1,10,123),('/a/current',20,1,1,1,20,456);
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/b/old',1,NULL,1,1);",
+            )
+            .unwrap();
+        }
+        let root = "/a";
+        let mut page = listing(root);
+        page.dir_count = 1;
+        page.entries.push(sift_core::DirectoryEntry::new(
+            page.key,
+            "current",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        let mut w = index.begin_scan().unwrap().unwrap();
+        w.listed(&page).unwrap();
+        w.sized(root, 0, true).unwrap();
+        w.reject("/a/current").unwrap();
+        w.finish_for_root(root).unwrap();
+
+        let c = Connection::open(&db).unwrap();
+        let meta = |key: &str| -> Option<String> {
+            c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+                .ok()
+        };
+        assert_eq!(meta("root").as_deref(), Some("/a"));
+        assert!(meta("scan_at").is_some());
+        let rejected = |path: &str| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [path],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Both paths had size-only rows before the scan. A new listing
+        // creates the edge, and rejection clears every piece of size proof.
+        assert_eq!(index.size("/a").size, Some(0));
+        assert_eq!(index.size("/a/current").size, None);
+        assert_eq!(index.children("/a")[0].path, "/a/current");
+        let cleared: bool = c
+            .query_row(
+                "SELECT size IS NULL AND exact IS NULL AND verified IS NULL
+                        AND at_ms IS NULL AND direct_files=0 AND signature IS NULL
+                 FROM entries WHERE path='/a/current'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(cleared);
+        assert_eq!(rejected("/a/old"), 0, "stale rejected row under scope goes");
+        assert_eq!(
+            rejected("/a/current"),
+            1,
+            "a rejection reported by this scan stays"
+        );
+        assert_eq!(rejected("/b/old"), 1, "outside scope waits for prune");
+
+        let report = index.maintain(true).expect("spilled index");
+        assert!(report.prune_applied);
+        assert_eq!(rejected("/b/old"), 0, "out-of-scope rejected row pruned");
+        assert_eq!(rejected("/a/current"), 1);
+        assert!(index.get_node("/a/current").is_some());
     }
 }

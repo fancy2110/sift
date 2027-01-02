@@ -1,3 +1,267 @@
+# Sift #426 · SQLite 目录索引 v6 与扫描日志回收
+
+2027-01-02，分支 `fancy2110/sqlite-schema-v6`，已变基至 `a48f1cd`。按最新决定，升级时清空可重建的扫描数据。**首次打开得到 28 KiB 的空索引，下一次正常扫描重新建立目录和大小。** 不在启动时强制扫描整卷。等量装载实验中，v6 压实后占 563.01 MiB，比 v5 节省 875.89 MiB（60.87%）。
+
+## 变基复核与开发版启动
+
+- 原提交 `7fb6901` 和 `194c0ad` 分别重放为 `bed241e` 和 `8fcd1ca`。唯一冲突是本文件顶部的报告顺序，已保留 #424 和 #426。与原基线 `dd4e27e` 对比，重放前后的代码补丁一致。`main` 的清理准入、监听与界面变更全部保留。后续只补充启动测试及本节报告。
+- `a48f1cd` 只支持目录库 v5，遇到更高版本会记录错误并尝试删除重建。仅凭该日志无法判断实际 v6 布局。**对于本次验证的两种布局，退出旧版进程并使用此分支的 v6 构建重启 GUI，预计可正常打开索引，无需手动删除文件。** 不应同时运行 v5 和 v6。未读取真实数据库，未重启开发应用或验证原生窗口。
+- 在隔离的 `HOME` 下按 `7fb6901` 建表语句构造旧版 v6。不同进程调用 GUI 服务使用的 `Store::open_default()`，均无警告并启用 SQLite。首次打开后节点、大小、监听和元数据行数由 1/1/1/2 变为 0/0/0/0，旧拒绝失效。空库重开并提交合成扫描后，再次打开保持修订号 1、大小 4,096 字节和新拒绝标记。重置后的 `schema_version` 保持 19，`user_version` 始终为 6，各次 `integrity_check` 均为 `ok`。七份 JSON 的字节和修改时间不变。新增回归测试还核对了保留决定和自动清理批准。
+- `cargo test --workspace --locked` 通过 560 项，失败 0 项，默认忽略 15 项。另跑 12 项迁移及日志相关测试、4 项监听与浏览探针，均通过。`cargo check --workspace --locked`、`cargo build --locked -p sift`、`pnpm check`、`pnpm build` 和 `git diff --check` 通过。Svelte 零错误、零警告，Vite 仍提示主分块 584.48 kB。模拟 IPC 的 `manual-clean-unscanned`、`cleanup-review`、`rejected-summary`、`scan-restore`、`scan-switch`、`scan-regression` 六项界面检查通过，覆盖空闲快照先到时仍需拦截目标子树的实时变化。
+
+## 验收标准与数据边界
+
+- 新建库和旧版重置得到相同的 v6。建表、删除旧表和写版本在同一事务内完成。重开已用的 v6 保留新扫描结果。更高版本拒绝打开，锁冲突和重建失败不得触发删库。
+- 用户选择、自动清理批准、设置、例程与忽略建议、清理历史分别保存在 `decisions.json`、`cleanable.json`、`settings.json`、`routines.json` 和 `history.json`。分析结论和环境记录另存于 `verdicts.json` 和 `environment.json`。重建不改这些文件。合成测试核对保留决定在重开后可用，决定文件逐字节一致。
+- SQLite 保存扫描树、大小、签名、扫描范围和修订号、监听列表、拒绝路径及扫描过程记录。`live.rejected` 记录扫描遇到的不可读路径，随旧扫描的验证依据一同失效。重扫后新拒绝仍阻止冲突路径清理，未知大小与已确认的零值有别。既有手动审查与自动清理准入规则不变。`nodes.purpose` 虽有写入接口，但仓库里只有测试调用 `set_purpose`，副本中非空值为 0。应用分析用的用途随结论另存。外部工具若曾只在旧索引写入用途，该值会随旧索引清除。
+- 扫描日志每次打开时清空所有旧根及孤立记录，当前会话可读。可用的目录索引即使为空也删除过时的 `tree.snapshot.gz`，避免把失效的大小重新导入。合成扫描、浏览、清理及同等数据量下的字段和体积均须验证。
+
+## 实现
+
+- `entries` 用一个整数主键和唯一的路径索引定位每个目录。节点与大小共用一行，`is_dir` 或 `size` 为空表示对应记录尚不存在。`nodes`、`sizes` 是只读视图。父子关系按 `parent_id` 索引，父目录尚未入库时用 `parent_path` 及部分索引。路径唯一索引仍存一份查找键。`live` 与 `meta` 使用 `WITHOUT ROWID`。
+- 打开旧库时用 `BEGIN IMMEDIATE` 获取写锁，再次检查版本，随后替换旧表并提交 `user_version=6`。早期试验版的分表 v6 也重置。提交后对空库回收空闲页并截断 WAL。回收中断不会混用两种布局，后续空闲维护可按阈值重试。普通扫描、分页更新、监听、祖先重算、子树删除和范围清理均写入共享表，撤销大小时同时清除旧签名和验证标记。
+- `scan-journal.sqlite` 没有支持跨启动恢复的连续事件游标。打开时在单独事务中清空 `dirs` 和 `scans`，失败则使用普通扫描。后台写入线程在处理新请求之前回收文件，超过 64 KiB 时执行 `VACUUM`。
+
+## 变基前的副本实测
+
+本轮只使用合成数据和 `/tmp/sift-425-accept-live` 的独立临时副本，未连接用户数据库或运行开发应用。下表区分实际升级和容量实验。容量实验仅在临时库中用 SQL 装入与 v5 相同的逻辑记录，便于隔离布局变化。产品不复制旧行。实际重扫后的大小会随扫描范围、路径和写入顺序变化。
+
+| 指标 | v5 副本 | 打开并重置 | v6 等量装载并压实 |
+| --- | ---: | ---: | ---: |
+| 主文件字节 | 1,508,794,368 | 28,672 | 590,360,576 |
+| 4 KiB 页数 / 空闲页 | 368,358 / 0 | 7 / 0 | 144,131 / 0 |
+| 节点 / 大小记录 | 1,770,445 / 1,752,924 | 0 / 0 | 1,770,445 / 1,752,924 |
+| live 总数 / 其中拒绝行 | 18,632 / 17,605 | 0 / 0 | 18,632 / 17,605 |
+| 修订号 | 2,061,384 | 0 | 2,061,384 |
+| 根目录字节 / 直接子目录 | 966,945,828,864 / 15 | 未知 / 0 | 966,945,828,864 / 15 |
+| 家目录字节 / 直接子目录 | 689,861,128,192 / 97 | 未知 / 0 | 689,861,128,192 / 97 |
+
+- 首次打开耗时 640 毫秒。另一份副本在 WAL 达 32,992 字节时强制结束临时进程，检查仍为 v5，四张原表完整，`quick_check` 通过。重试耗时 418 毫秒，再开约 0.56 毫秒。两次重置后 `integrity_check` 均通过，WAL 为 0。日志从 59,097,088 字节、1 个根和 164,648 条目录记录缩至 24,576 字节，两表均空，完整性检查通过。
+- 等量装载后、压实前占 642,682,880 字节（节省 57.40%）。压实后 `integrity_check` 通过，WAL 为 0。按路径对照父子边、目录标记、用途及所有大小字段，差异 0 行。`live` 和 `meta` 双向 `EXCEPT` 结果均为空。家目录后代节点 1,080,737 个，两库一致。
+- 查询计划确认子目录及叶子查询使用父键和回退路径索引，大小点查使用唯一路径索引。对高频签名和大小点查复用预编译语句。最终等量库重开耗时 2.16 毫秒，1,000 次节点读取、1,000 次大小读取和 100 次家目录子项查询共 50.19 毫秒。
+
+## 变基前的回归验证
+
+- `scripts/scan-ab.py` 用分开的 debug 构建交替运行 v5 和 v6，`SCHEMA_A=5 PARENTS=100 ROUNDS=20`，合成 5,101 个目录和 5,000 个文件。总耗时中位数分别为首扫 94.98 → 94.54 毫秒、复扫 90.31 → 91.70 毫秒、修改文件后复扫 90.18 → 91.82 毫秒。每轮检查父子边、目录总大小和 v6 直接文件字节。此结果只代表本机合成样本。
+- `cargo test --workspace --locked` 通过 556 项，失败 0 项，默认忽略 15 项。另跑 `scan_children_latency_probe`、`audit_cold_unchanged_then_same_size_replace`、`cold_browse_cost`、`deep_change_latency` 四项通过。覆盖并发打开、重建失败重试、重扫重开、拒绝时撤销大小、混合父子边、日志重置失败及旧快照清除。
+- 额外的 4,100 目录监听测试在开发过程中三次等待完成事件超时。沿用原断言与 25 秒单次等待时限，复用预编译语句后单独复测通过（共 37.05 秒），再与另外三项串行复测也通过（四项共 46.83 秒）。此测试包含真实文件系统通知和后台节流，耗时有波动。
+- `cargo check --workspace --locked`、`git diff --check`、`pnpm check`、`pnpm build` 通过。八种语言各 640 键，Svelte 零错误、零警告。Vite 提示主分块 583.94 kB。模拟 IPC 的 `scan-regression`、`scan-restore`、`rejected-summary`、`cleanup-review`、`manual-clean-unscanned` 五项界面检查通过。未做原生应用整卷重扫、物理断电、磁盘耗尽或跨平台验收。
+
+---
+
+# Sift #424 · pending Browse listings recover with backoff
+
+2027-01-02，基于 `main 4d9ff46`。`list_dir_entries` 对 Stale/Missing FolderIndex listing 返回 `pending=true` 并排入 visible refresh；Browse 会先渲染快照行，同时将 `explorerRightLoading` 保持为 true。此前最多 12 次、每 300 ms 一次的重试停止后不清 loading，导致 pending 超过约 3.6 s 仍永久禁用 row actions。现在采用 300/600/1200/2400/4800 ms capped backoff 持续重试；只有 listing ready 才清除 loading，pending 期间继续拒绝队列操作，切换 Browse 路径会取消旧 timer 并重置 retry path。
+
+回归在 `scripts/folder-add-idle.cjs`：模拟两次 pending 后 ready，验证按钮从 disabled 恢复；模拟持续 pending，验证仍 disabled；导航到新目录后验证原路径没有后续重试。验证：`pnpm check` 0 errors/warnings、`pnpm build` 通过（既有 large-chunk advisory）、定向 Playwright 脚本通过；`git diff --check` 通过。未运行后端测试（本补丁只改前端 retry 行为），未操作 live dev，也未访问或改动数据库/用户数据。
+
+# Sift #424 · 未扫描时手动复核与文件监听并发
+
+2027-01-02，分支 `fancy2110/cleanup-manual-live`，基线 `dd4e27e`。本次使用临时目录、内存 Store 和模拟 IPC，未操作运行中的 dev 窗口，未对用户文件执行清理。
+
+## 复现与错误定位
+
+- 在基线构建上运行扩展后的 `scripts/manual-clean-unscanned.cjs`。未扫描时打开三项复核，仅让父目录的监听版本从 0 推进到 2，执行按钮即被禁用。旧版 `store.matches` 比较完整快照，`CleanupReview` 会锁定失效状态。
+- 重新打开后，旧版 `clean_paths` 的两处拒绝都返回 `home.scan.outdated`。第一处是 `manual_admitted` 检查到版本不匹配或监听仍在更新。第二处是 `overlaps_change` 把父目录的直接列表变化也算作冲突。临时夹具确认创建同级目录后，目标仍未变，旧的祖先判定为真。冷验证的基线差异单独存放，不会直接命中该判定。
+- 现场“结果待核实”来自前端统一异常处理，缺少原请求的内部日志，无法唯一确定当次错误码或分支。隔离测试直接调用当前准入函数 `ReviewedBatch::manual_paths`，验证了版本不匹配、监听未稳定和目标子树变化均返回 `home.scan.outdated`。复核字段不符返回 `err.deleteNotConfirmed`，执行阶段的已知冲突返回 `err.scanNotReady`，指纹变化返回 `err.fingerprintChanged`。
+
+## 修复与安全边界
+
+- `store.svelte.ts` 和 `CleanupReview.svelte` 仅在扫描代次为 0 且全部项目为手动标记时允许版本更新。监听繁忙期间禁用执行并清除永久删除授权。提交前再次比对清单、设置和范围，并提交最新已观测版本。冷验证的过期导航票据不能认证当前目录。
+- 订阅快照和实时事件分别记录版本。在 `fb47a6f` 上，快照先到会吞掉随后同版本的目标子目录变更，新增测试在等待按钮禁用处超时。补丁保留实时事件的处理机会，已验证整批被拦截且没有调用清理接口。
+- `watcher.rs` 的空闲定时检查仍设置后端忙碌标记。缺少签名时仅对完整列表进行比较，未变化时不重写索引、不推进版本。真正的变更照常发布。`analyze.rs` 在锁外最多轮询等待 1.2 秒，随后在扫描锁内严格核对版本、代次和范围。提交后发生版本竞态仍拒绝。
+- `folders.rs` 在未扫描手动模式下检查目标自身和子树，历史溢出时拒绝。受保护路径、拒绝分支、嵌套目标、应用包、对象身份、权限和指纹仍受检查。已有扫描的清理保留祖先冲突检查，自动建议仍受原有准入限制。
+- 未扫描时的目录指纹仅描述目录对象，深层内容变化仍依赖监听覆盖。未做深层内容全量校验。回收站成功回执由模拟 IPC 验证，实际移除只发生在隔离的临时夹具中。
+
+## 验证
+
+- 在本工作树独立的 `target` 下运行 `cargo test --workspace --locked`，552 通过、15 忽略、0 失败。`pnpm check`、`pnpm build`、`git diff --check` 通过，构建仍有已有的大分块提示。
+- Chrome 运行 15 个 Playwright 脚本，涵盖手动清理、已扫描复核、浏览、扫描恢复与切换、权限、设置、布局、性能和回放。录制回放时在临时副本中将旧的 `app.emit` 插桩位置对齐到现有的 `crate::events::emit`，并为录制进程提供隔离的 HOME 和三个模拟下载项。保留原回放脚本全部断言，未提交录制文件和工具副本。
+
+# Sift #425 · 长期运行后 SQLite 数据库与表体积膨胀根因与修复
+
+2027-01-01，分支 `fancy2110/sqlite-bloat`，基线 `main 7fadd0a`（Sift 1.0.2）。只读核对运行中 dev（PID 38598 / cargo-tauri 50947）与用户数据目录 `/Users/xiaocy/Library/Application Support/Sift`，未 kill、重启、修改、写入或触发 dev；所有查询/实验均在 `/tmp` 副本上进行。只本地提交，未 push、开 PR、合并、打标签或发布。
+
+## 现场证据与根因（量化）
+
+### 1. `folder-index.sqlite`：4.5 GiB 主文件 + 1.5 GiB WAL = 6.0 GiB
+
+副本只读查询（`/tmp` 副本，2027-01-01 10:53 复制）：
+
+- `page_count=1,188,636`、`page_size=4096`、`freelist_count=766,538`、`journal_mode=wal`、`auto_vacuum=0`、`user_version=5`、`meta`: `completed=1`、`revision=2061057`。`dbstat` 活跃页 422,097（约 1.6 GiB）：`nodes` 463 MB、`sizes` 331 MB、`sqlite_autoindex_nodes_1` 289 MB、`sqlite_autoindex_sizes_1` 281 MB、`nodes_parent` 258 MB、`live` 21 MB + 索引 2 MB。
+- 行数：`nodes=1,771,286`（全部 `is_dir=1`、`purpose` 全空）、`sizes=1,754,443`、`live=23,374`（`rejected=1` 17,605；非拒绝且 `listing` 非空 5,576；`listing IS NULL` 的祖先占位 193）。
+- **`nodes`/`sizes` 到 177 万/175 万行是“整卷 `/` 扫描”的当前范围数据，不是 watcher/多次扫描按路径累积**。路径分布：`/Users/*` 1,086,722、`/private/*` 365,410、`/System/*` 192,434、`/Applications/*` 83,320、`/Library/*` 27,697、`/opt/*` 13,330、`/usr/*` 2,350；根节点只有 `/` 一个。`sizes.at_ms` 有 1,744,461 行集中在 2026-12-31（上次完整 `/` 扫描），其余 8,952 行为更早（2026-12-30 4,105、12-23 2,797、`at_ms=0` 的迁移遗留 1,501 等，样本多为 `.Trash` 与旧工作树）。`nodes` 以 `path` 为主键 upsert，同一路径不会重复计数；`live` 只有 2.3 万行，且 5,576 条列表缓存平均约 2.9 KB（最大 450 KB，来自 `.Trash`/target/deps），不是 177 万行来源。
+- 设计文档 `docs/perf/steady-state-memory.md` 明确按整卷 1.29M 目录实测索引约 1.2 GiB。当前 1.77M 目录活跃数据约 1.4 GiB（约 850 B/目录）与此一致，但比“只占很少空间”的预期大，原因是 schema 冗余：`nodes` 为 rowid 表 + `path TEXT PRIMARY KEY` 自动索引 + `parent` 全文 + `nodes_parent` 索引（同一路径/父路径存 4 份），`sizes` 又存 2 份 path；`nodes` 1010 MB + `sizes` 612 MB。
+- **过期/孤儿/残留行**：从 `/` 递归可达节点 1,770,445，**841 个节点不可达**（438 个直接父缺失 + 后代；样本为 CMake `.cxx` 深层路径）；**678 条 `sizes` 无对应 node**；**17,605 条拒绝行**中约 1.67 万条来自 2026-12-24/25/30 的旧扫描（12-31 扫描只重报了 925 条，旧根/旧会话的拒绝路径从未清理）；5,576 条 `live` 列表缓存无 TTL/上限（`live` 表 21 MB）。
+- **3.0 GB 空闲页（精准 2.92 GiB = 766,538 × 4 KiB，占主文件 64.5%）**：`folder_db` 只有写入/删除路径，**没有任何 VACUUM/回收**（`journal_sqlite` 有 `reclaim_after_complete`，`folder_db` 未移植）。历史删除来源包括：旧版本 `register_listing` 把文件条目也写入 `nodes/sizes`（`4a5414b` 2026-12-08 起改为只存目录；后续完整扫描按 `gone`/`delete_subtree` 删除旧文件行）、扫描/监听对消失或 untracked 子树执行 `delete_subtree`、`FolderIndex::clear()`，以及长期工作区/缓存目录大量增删。SQLite 把这些页留在 freelist，文件保持历史高水位 4.5 GiB。
+- **WAL 1.5 GiB（1,579,331,992 B = 383,333 帧）**：解析副本 WAL 帧头，文件头当前 salt 仅对应最前面 88 帧（8 个提交），其后是以前周期的残留帧，其中两段大事务分别 104,787 帧（约 432 MB）与 277,380 帧（约 1.14 GB）。`ScanWrite::begin_scan` 用独立连接 `BEGIN IMMEDIATE` 后整次扫描只提交一次，`cache_size=-1024` 让脏页在提交前写入 WAL，因此一次 177 万目录整卷扫描就会产生约 1.1 GB 的 WAL；而 `folder_db` 正常路径从不执行 `wal_checkpoint(TRUNCATE)`/`journal_size_limit`（仅旧 dump 路径 `finish_dump` 有），autocheckpoint 只重置逻辑 WAL 不复位文件大小，所以物理 `-wal` 长期停在 1.5 GiB。另发现 `Msg::Signature`/`Msg::Rejected` 直接在 worker 的 `tx` 中查询后不提交，会留下长读快照，阻碍其他连接 checkpoint（已一并修复）。
+
+### 2. `scan-journal.sqlite`：86 MB（实际 90,050,560 B）
+
+- 现场 PM 记录“`dirs` 16,152 行占 63 MB”实为 `dbstat` **16,152 页**；实际 `dirs` 行数是 **263,914**（`/System/Volumes/Data` 164,648 + `/Users/xiaocy` 98,266），`scans` 2 行（两者 `running=1`，closed 各 47,494 / 31,016），WAL 0 B，freelist 0；主文件 86 MB 中 63 MB 是 `dirs` + 22 MB 索引。
+- 根因：只有 `complete(root)` 删除**对应 root** 的行；开始新扫描/切换 root 不清理其它 root；`prune_open` 从未被调用；当前 `ScanJournal::restore_contiguous` 默认返回 `None`（SQLite 未实现连续事件游标），这些行实际不可恢复，只是残留。回收函数仅在 `complete` 后且主文件 > 100 MB 时 VACUUM，本文件 86 MB 未达阈值，也永远不会触发。
+
+### 3. `tree.snapshot.gz`：175 MB（2026-12-06 05:38）
+
+自 `6a696ac`（2026-12-10，索引始终 spilled）后，`snapshot_if_dirty` 在 spilled 时直接返回 `Ok(false)`，从未再写；`Store::open` 仅在 `folder-index` 没有任何行（首次迁移/索引损坏）时读取它。当前索引有 177 万行，启动不会读它，175 MB 是旧版本遗留的过期回退文件。
+
+## 修复（最小、可迁移；schema 保持 v5，无需重建）
+
+1. **`crates/sift-store/src/folder_db.rs`**
+   - 后台空闲维护：worker 每 250 ms 检查一次空闲间隙，将回收放到独立连接线程（`sift-folder-db-maint`），读请求可继续（WAL 下并发读不受 VACUUM 阻塞）；写请求或新扫描通过 `InterruptHandle` 中断并等待维护退出（`preempt_and_wait`，最多 5 s），不阻塞扫描启动或普通写入。维护包括：
+     - **范围清理**：记录扫描完成时的 `meta.root`/`scan_at`（`ScanWrite` 写入）；`root` 变化时删除不在 `root`、`root/` 子树及其祖先链中的 `nodes/sizes/live`；文件系统根 `/` 跳过范围删除。历史库无 `root` 时只在有唯一 parent-NULL 根节点时推断并持久化，避免误删。
+     - **一次性结构清理（`prune_version=1`）**：删除无 node 的 `sizes`、父节点缺失的不可达子树（递归 CTE，先 `EXISTS` 检查跳过健康库）；后续扫描不再重复全表扫描。首次升级在当前大库删除 841 node / 1,519 size。
+     - **缓存过期**：`live` 中非拒绝列表行按 24 h TTL 清理（列表是不可信缓存，过期后下次浏览/审计重读 OS）；`rejected=1` 行保留作为 #333 清理安全证据，只在扫描完成时删除本 root 下本次扫描未重报的旧拒绝行。
+     - **WAL 回收**：`PRAGMA wal_checkpoint(TRUNCATE)`；`migrate_schema`、`begin_scan`、`finish_dump` 设置 `journal_size_limit=64 MiB`；同时修复 `Msg::Signature`/`Msg::Rejected` 走 `read_answer!`（提交后查询），不再留下长读快照。
+     - **受控 VACUUM**：仅当 freelist ≥ 64 MiB 且 ≥ 20% 页、冷却 10 分钟，或显式 `maintain(true)` 时执行；执行时不持有 worker 事务。`MaintenanceReport` 暴露前后页数/字节/删除数；新增 `FolderDb::maintain` 与 `FolderIndex::maintain` 供诊断/测试/显式触发。
+   - `ScanWrite::begin_scan` 在打开扫描写连接前调用 `preempt_maintenance`，避免与后台 VACUUM 抢写锁。
+2. **`crates/sift-store/src/scan_write.rs`**：扫描成功完成时写入 `meta.root`/`meta.scan_at`，删除该 root 下 `at_ms < scan_start` 的旧拒绝行（本次扫描新拒绝的保留），提交后 best-effort `wal_checkpoint(TRUNCATE)`。
+3. **`crates/sift-store/src/journal_sqlite.rs`**：`open` 排队 `PruneStale`（按 `MAX(dirs.rowid)` 只保留最近一个 root，清理旧 root）；`Begin` 清理其它 root；`Complete` 清理全部 root；回收条件增加“主文件 ≥ 1 MiB 且 freelist ≥ 25% 页即 VACUUM”。保留最新 root 以兼容现有诊断/后续恢复语义与既有测试。
+4. **`crates/sift-store/src/store.rs` / `paths.rs`**：`folder-index` 已有行时删除过期 `tree.snapshot.gz`（及旧 `size-tree.json`）；`tree_snapshot` 注释说明其仅为冷回退。
+
+## 迁移/压缩效果（真实副本，`/tmp`）
+
+- **`folder-index` 副本** `/tmp/sift-verify-final`（`maintain(false)`，自动阈值触发，debug 构建）：
+  - 磁盘：主文件 4,868,653,056 B + WAL 1,579,331,992 B = **6,447,985,048 B（约 6.0 GiB）** → 主文件 **1,508,794,368 B（1.405 GiB）** + WAL **0 B**；总占用减少 **76.6%**，主文件减少 **69.0%**。
+  - 页：`page_count` 1,188,636 → 368,358；`freelist_count` 766,538 → 0。
+  - 行：`nodes` 1,771,286 → 1,770,445（-841 不可达）；`sizes` 1,754,443 → 1,752,924（-1,519）；`live` 23,374 → 18,634（-4,740 过期列表，`rejected=1` 17,605 完整保留）。
+  - 语义抽查：`/Users/xiaocy` size 689,861,128,192 与 1,080,737 个后代节点保留；`/` 根及当前范围节点保留。
+  - 耗时：首次 debug 维护（打开 + 清理 + checkpoint 1.5 GB WAL + VACUUM 4.5 GiB）约 **28.3 s**（其中 VACUUM 约 16 s）；同一 DB 再次运行 0.6 s、删除数为 0、不再 VACUUM（幂等）。应用内为后台线程，不阻塞启动与读请求。
+- **`scan-journal` 副本** `/tmp/sift-verify-journal.sqlite`：打开后清理旧 root（98,266 行）并 VACUUM：**90,050,560 B → 59,097,088 B**（约 86 → 56 MiB，WAL 0）；`/Users/xiaocy` load 为空，最新 `/System/Volumes/Data` 164,648 行保留。
+- **`tree.snapshot.gz`**：`Store::open` 检测到有行的 `folder-index` 时删除；175 MB 不再长期保留。
+- 合并磁盘回收：真实数据目录原 4.5G + 1.5G + 86M + 175M ≈ **6.4 GB** → 约 **1.47 GB**（其中 1.4 GB 是当前整卷目录索引本身）。
+
+## 测试与验证
+
+- `CARGO_TARGET_DIR="$PWD/target" cargo test --workspace --locked`：**545 passed、0 failed、15 ignored**（sift 112、sift-analyze 110、sift-apps 20、sift-core 60、sift-monitor 35+4、sift-platform 25、sift-scan 33、sift-store 143+3）。新增回归：`maintenance_prunes_stale_scope_orphans_and_expired_live_rows`、`maintenance_reclaims_free_pages_and_truncates_the_wal`、`idle_maintenance_reclaims_bloat_without_requests`（190k 行合成大库，>64 MiB freelist，无显式请求自动回收）、`finish_records_scope_and_drops_stale_rejected_rows`、`opening_keeps_only_the_latest_stale_root_and_completion_clears_it`、`populated_folder_index_removes_stale_tree_snapshot`。
+- `pnpm check`：0 错误、0 警告，八语各 640 键一致。
+- `pnpm build`：通过（主分块 583.37 kB，>500 kB 提示为既有）。
+- `git diff --check`：通过。
+- 真实副本验证脚本为临时 example，仅用于 `/tmp` 复制库，已删除不提交；测试不依赖真实用户目录。
+
+## 残余风险与需 owner 决策点
+
+- **剩余约 1.4 GiB 是当前整卷 `/` 扫描的有效目录索引**（177 万目录，约 850 B/目录，schema v5 路径重复存储）。这与原设计文档 1.29M 目录约 1.2 GiB 的量级一致。若 owner 希望进一步“很小”，需做 schema v6 重建：`/tmp` 原型中 `nodes` 改自增 id + `parent_id`、`sizes` 改 `WITHOUT ROWID` 后总文件约 862 MB（-38%），但需要一次性重建/迁移（启动或后台重写 4.5 GB），本轮未采用以控制风险；需要 owner 决策是否值得。
+- **VACUUM 是一次性整文件重写**：大库首次升级在后台执行（约 10–30 s debug），期间读请求可继续但会排队；写请求与新扫描会中断维护并延后到下一个 250 ms 空闲间隙，若长期持续写入可能延后回收。已用 64 MiB / 20% / 10 min 冷却与一次性 `prune_version` 避免频繁重写。
+- **整卷扫描峰值 WAL**：扫描仍是单个长事务，峰值 WAL 约等于触碰页数（当前 1.77M 目录约 1.1 GB），现在在提交后/idle 立即 TRUNCATE，不再长期占用 1.5 GB，但扫描期间瞬时磁盘峰值未消除。
+- **旧拒绝行**：现有库中 1.67 万条 12-24/25/30 的旧拒绝行在本次维护后仍保留（无 `scan_at` 可安全比较），下一次完成扫描会按新 `scan_at` 清理；它们只造成保守的“禁止清理”，不会误删。
+- **scan-journal 仍保留最近一个 root 的 164,648 行（56 MiB）**以维持现有 `load` 诊断/未来恢复兼容；若要降到几十 KB，可在打开时清空全部行，但会改变既有“重开保留行”语义/测试，需 owner 确认。
+- **`tree.snapshot.gz` 删除后**，若 SQLite 索引损坏或丢失，冷恢复将回退为重新扫描而非读取 12-06 过期快照；这与“SQLite 是主索引”的设计一致，但属于行为变化。
+- 未触碰运行中 dev 与用户数据目录；需 owner 重启新构建后由后台空闲维护自动完成首次瘦身（或等待下一次扫描完成）。
+
+---
+
+# Sift #424 修复 · 未扫描/待核实状态下手动项无法复核与清理
+
+2027-01-01，分支 `fancy2110/cleanup-manual-review`，基线 `main 7fadd0a`（Sift 1.0.2）。只读核对了运行中的 dev 现场，未触碰 PID 38598 / cargo-tauri / vite 与 `/Users/xiaocy/Library/Application Support/Sift`；仅本地提交，未推送、开 PR、合并、打标签或发布。
+
+## 根因
+
+- 现场底栏 `复核 3 项 · ≈ 6.9 GB` 的禁用与悬停提示 `batch.readonly`（“只读，请恢复权限或完整扫描可读范围”）来自 `src/views/SubPageView.svelte`：按钮 `disabled={!store.canClean || !queue.length || queue.some(item => !store.eligible(item.path))}`。重启后未扫描：`store.scanPhase === 'idle'`、`store.scanEpoch === 0`、`analysisPhase === 'pending'`，浏览页 `focusExplorer` 在无扫描时又置 `explorerUnverified=true` 进入 `partialScan`，因此 `canClean`（`src/lib/store.svelte.ts`）恒为 false。
+- `store.review()` 第一行要求 `this.canClean`，否则返回 null；`src/lib/ipc.ts` 又只接受 `purpose === 'formal' && epoch > 0`；所以 7fadd0a 只把浏览页 `+`/移出队列拆成 `canQueue` 后，手动项仍不能复核。
+- 后端同样没有“未扫描手动清理”的路径：`src-tauri/src/analyze.rs::clean_paths` 先要求 `ReviewedBatch::admitted`（`purpose.formal(epoch)` 且 `manager.cleanup_ready(epoch)` 且 `last_root == root`，epoch 0 必失败）、`watch.stale == false && watch.revision == batch.revision`、`cleanup_scope_verified`（root `exact && verified`、无 rejected、`!review_blocked()`），再 `validate` 要求 `item.epoch == batch.epoch`；`perform_cleanup_with` 对 reviewed 批次还以整范围 `review_blocked()`/`overlaps_change` 阻断。实际 dev 启动后 `manager.epoch() == 0`、`last_root == None`、持久化索引无法证明 `exact && verified`，即使只去掉前端门禁，执行仍会被 `home.scan.outdated` 拦下。
+
+## 修复
+
+- `src/lib/store.svelte.ts`：新增 `canManualClean`（`canQueue && !changeGap && !stale && !awaitingVerification && scopePath`）与 `isManualFinding`（`source === 'user' && kind === 'userMarked' && safety === 'review'`）。`canReview` 与 `review()` 现在：所有候选项仍须通过 `eligible(path)`（路径策略 + `!changeAffects`）；`canClean` 时返回既有 `purpose: 'formal'`；否则仅当全部候选项都是手动项且 `canManualClean` 时返回 `purpose: 'manual'`（epoch 可为 0）。自动建议项或手动+自动混合队列在 `!canClean` 时保持 null/禁用。`clean()` 接受 `manual`，并在取消批次时对 manual 保留“未处理”项的选中状态（与 formal 一致）。
+- `src/views/SubPageView.svelte`：底栏复核按钮改用 `store.canReview`，非手动/受 live-change 影响/扫描中等仍显示原只读 title。`CleanupReview.svelte` 未放宽：打开、逐项展示、执行、停止/取消、失败/待核实回执沿用既有流程；`matches()` 仍校验整份复核快照（含 purpose/epoch/revision/root/setting/items）。
+- `src/lib/review.ts`、`src/lib/ipc.ts`、`src/lib/mock/backend.ts`：`Review.purpose` 增加 `'manual'`；`cleanPaths` 仅允许 formal（epoch > 0）或 manual（epoch ≥ 0）且 < 2^52；mock 同步接受 manual。
+- `src-tauri/src/quick_view.rs`：`ScanPurpose` 增加 `Manual`（serde `"manual"`），`formal()` 仍只匹配 `Formal`。
+- `src-tauri/src/analyze.rs`：`clean_paths` 为 manual 增加独立准入：`manual_admitted` 要求 `purpose == Manual`、epoch 在合法范围、root 为绝对路径且属于当前卷挂载点或 `manager.last_root()`、当前无运行中扫描/无 quick preview、`watch.stale == false` 且 `watch.revision == batch.revision`。`validate_manual` 要求每项都在 `last_report`、必须来自 `mark_path`（`kind_token == "userMarked"` 且 `Safety::Review`、reviewed safety 为 `review`）、`item.epoch == manager.epoch()`、指纹/size/isDir/identity 一致、路径在 root 内且不等于 root、无 `..`、不嵌套、不受 `protected_paths` 保护/包含保护目录；随后仍校验 `folders.overlaps_change(path)` 与新增的 `folders.rejected_conflicts(path)`。`perform_cleanup_with` 增加 `manual_review`：manual 不使用整范围 `review_blocked()` 门禁（否则未扫描冷验证不完整/持久化审计未知会永久阻断），但仍执行整批预检、`overlaps_change`、目标相关 rejected 冲突检查、`still_describes_report_item`、`object_identity`、`classify_with_permissions` 与“任一对象变化则整批不删”的既有语义；formal/automatic 分支代码语义不变。
+- `crates/sift-store/src/folders.rs`、`src-tauri/src/watcher.rs`：新增 `rejected_conflicts(path)`（目标本身/祖先/后代与 rejected 相交）；并把 epoch 0 冷验证相对持久化快照的 diff 记入 `baseline_dirs`（仍计入 `has_changed_dirs()` 以阻断无人值守/自动清理，但不进入 `overlaps_change()`），避免重启后“上次记录”与当前目录的正常差异把所有手动项因祖先变更永久判为只读；扫描 epoch ≥1 的冷/热变更与 epoch 0 的非冷实时变更仍走原 `changed_dirs`/`overlaps_change`。
+- 测试：`scripts/manual-clean-unscanned.cjs` 新增真实浏览器回归，覆盖“未扫描/待核实 + 手动加入 3 个文件夹（含子目录合并）→ 复核可用 → 弹窗 → `clean_paths` 收到 `purpose:manual/epoch:0/root/revision/指纹/路径` → 成功/失败/取消回执与计数/状态同步”，以及受保护路径、拒绝目录、bundle 限制；`scripts/folder-add-idle.cjs`、`scripts/scan-regression.cjs` 更新为新语义并断言自动项/混合队列/live-change/扫描中/cleaning/analysisBusy/stale/changeGap/待核实状态仍阻断。后端新增 manual 校验、准入、执行与 rejected 冲突单测。
+
+## 验证
+
+- `pnpm check`：0 错误、0 警告，八语各 640 键一致。
+- `pnpm build`：通过（主分块 583.91 kB，>500 kB 提示为既有）。
+- `CARGO_TARGET_DIR="$PWD/target" cargo test --workspace --locked`：通过，543 passed、0 failed、15 ignored（sift 116、sift-analyze 110、sift-apps 20、sift-core 60、sift-monitor 35+4、sift-platform 25、sift-scan 33、sift-store 137+3）；含新增 manual 批次、冷验证 baseline、rejected 冲突单测。
+- 浏览器（隔离 `NODE_PATH` 的 playwright-core）：`manual-clean-unscanned.cjs`、`folder-add-idle.cjs`、`folder-add.cjs`、`scan-regression.cjs`、`cleanup-review.cjs`、`scan-feedback.cjs`、`scan-switch.cjs`、`smart-scan-status.cjs`、`quick-view.cjs`、`rejected-summary.cjs`、`scan-restore.cjs`、`window-interaction.cjs`、`ai-settings.cjs` 全部退出码 0。
+- `git diff --check` 通过。
+
+## 安全依据、残余风险与待决策点
+
+- **安全依据**：manual 批次是独立通道，后端二次校验 `userMarked + Review` 来源，自动建议项绝不可能走 manual；formal 自动项仍完全依赖 `canClean`、`cleanup_scope_verified`、`review_blocked`、revision/overlap 与 `admitted`。manual 仍保留 live-change/overlap、revision/stale、指纹/身份/权限实时复核、受保护路径、嵌套卷/根路径、bundle（`mark_path` 既有拒绝）、拒绝目录冲突与“整批预检、任一变化整批不删”。未扫描时手动项以 `mark_path` 时刻指纹 + 删除前实时校验为准，允许整范围审计未知（冷验证不完整/无扫描）但目标本身未被变更或拒绝。
+- **残余风险**：未扫描（epoch 0）时 watcher 是针对当前浏览路径的浅层/有界验证，不是扫描后的递归持久监听；两次操作间若目录内部文件被原地改写且未改变父目录 mtime/ctime，目录指纹可能仍匹配（与既有手动目录清理一致，删除前仍会重验目录元数据与权限）。epoch 0 的冷验证 baseline diff 只阻断无人值守清理而不阻断刚标记的手动项，依赖 `mark_path` 指纹、revision/stale 与删除前实时复核；若冷验证后的实时 watcher 事件记录为 live `changed_dirs`，仍会阻断目标。持久化的 `rejected` 集合若含旧的临时拒绝项，可能保守阻止对包含它的祖先手动清理。`clean_paths` 以 `home.scan.outdated` 拒绝时前端沿用既有“结果待核实”回执（不自动重扫）；epoch 0 下按钮未订阅 live `changedDirs`，极端实时变更可能表现为执行时拒绝而非前置禁用。
+- **产品取舍**：未扫描手动删除沿用现有复核弹窗（逐项列出、体积、含全部子项、回收站/永久删除授权）而不新增额外确认层；已扫描且 `canClean` 成立时手动项仍走原 `formal` 批次；未扫描时复核的 `root` 为当前卷挂载点（scopePath）；一旦出现“结果待核实”回执或 `stale`，manual 复核保持禁用直到重新扫描/恢复稳定，与既有保守语义一致。是否需要为“目标包含拒绝子目录”提供更明确的前置文案、或把未扫描手动清理纳入可跨重启保留的队列，需 owner 决定。
+
+
+---
+
+# Sift #423 复测 · 重启后浏览页“加入清单”全部禁用
+
+2027-01-01，分支 `fancy2110/cleanup-folder-add-2`，基线 `main 20952c6`（Sift 1.0.2）。只读核对运行中的 dev（PID 38598 / 用户数据目录），未 kill/重启/修改或自动点击；未推送、开 PR、合并、打标签或发布。
+
+## 现场证据与根因
+
+- 现场：`/Users/xiaocy` 131 行与 `/Users/xiaocy/Documents/fancy2110` 15 行的所有“加入清单”按钮都是 `disabled`；底部显示“上次记录，待核实 · 131 项 · ≥ 642.5 GB”“按大小降序排列 · 尚未扫描”；切 tab 正常；坐标点击 `+` 无反应；点击刷新图标无可见变化。
+- 直接根因：`src/lib/components/ExplorerColumns.svelte:374` 的 `+` 禁用条件包含 `!store.canClean`；`store.canClean`（`src/lib/store.svelte.ts:430`）要求 `scanPhase === 'completed' && scanEpoch > 0 && analysisPhase === 'ready' && !analysisStale && !partialScan && !changeGap && ...`。应用重启后 `init()` 只订阅当前扫描；后端没有运行中扫描（epoch 0）时 `scanPhase` 保持 `'idle'`（`home.scan.idle` = “尚未扫描”），`analysisPhase` 保持 `'pending'`，因此 `canClean` 恒为 false，所有行（文件夹与文件、所有路径）同时被禁用。`toggleExplorerCandidate`、`addManualCandidate`、`toggleSelected` 也用 `canClean` 短路，即使单独去掉按钮 disabled 也无法真正加入/移出队列。
+- 与上一轮 `20952c6` 的关系：上一轮只把路径策略拆成 `queueable()`，让受 live-change 影响但已完成扫描的条目可加入；浏览页仍以 `canClean` 为总闸，新增的 `folder-add.cjs` 夹具也先启动并完成了 `fast` 扫描（`canClean=true`），没有覆盖重启后未扫描/待核实现场，所以现场仍然全部禁用。
+- “上次记录，待核实”的来源：打开浏览页 `openExplorer(live=false)` → `focusExplorer`（`store.svelte.ts:1681`）在 `!scanEpoch && !scanning && !browserMode` 时置 `explorerUnverified=true`；列表来自后端持久化 FolderIndex 的缓存（`src-tauri/src/explorer.rs` 的 `list_dir_entries`），此时 `pending=false`，footer 按 `explorer.unverified` 显示“待核实”，并非仍在读取。`explorerUnverified` 同时进入 `partialScan`，使 `canClean` 进一步为 false。
+- 刷新按钮为什么无可见效果：它没有被 guard。`ExplorerColumns` footer 刷新按钮 → `refreshExplorer(true)`（`store.svelte.ts:1865`）→ `openExplorer(live=true, force=true)`，同时触发 `list_dir_entries(force)` 与 `watch_fs(verify=ticket)`（`store.svelte.ts:1681/1693`）。后端 `watch_fs` 在 epoch 0 记录 cold 验证后返回（`src-tauri/src/watcher.rs:407`），watcher 执行有界 cold pass（`MAX_COLD_DIRS=128`、`MAX_COLD_ROWS=4096`、2 MiB / 500 ms，`watcher.rs:806-821, 919-921`）。`/Users/xiaocy` 含 Library 等大子树，128 个目录内必然 `complete=false` 并发出 `fs://revision.verification.complete=false`；前端 `applyRevision`（`store.svelte.ts:1355-1358`）置 `verifiedTicket=-1` 且保持 `explorerUnverified=true`，只有 `!pending && verifiedTicket === focusTicket`（`store.svelte.ts:1765`）才清除。因此刷新确实触发了目录重读与验证，但异步结束后仍是“待核实”；刷新不启动扫描，底部也仍是“尚未扫描”。本轮未放宽这一保守验证语义。
+
+## 修复
+
+- `src/lib/store.svelte.ts`：新增 `canQueue = !quickView && !cleaning && !scanning && !analysisBusy`，把“加入待删除清单”和“可复核/可清理”解耦。`toggleExplorerCandidate`、`addManualCandidate` 及 `markPath` 回包后的状态检查改用 `canQueue` + `queueable` + `rejected`，移除队列项 `toggleSelected` 也改用 `canQueue`；新增响应式 `analysisBusy` 在 `runAnalysis` 会替换 `findings/selectedIds` 期间阻止加入，并在 `resetScanState` 复位。`review()` 仍要求 `canClean && candidates.length && 全部 eligible`，#333 的 change/revision/指纹门禁与后端 `clean_paths` 校验未改；`queueable()` 的保护路径、嵌套卷、范围与根路径策略未改。
+- `src/lib/components/ExplorerColumns.svelte`：行内 `+` 的 disabled/title 改用 `canQueue`，保留 `explorerReading`、`queueable` 与 `quality === 'rejected'` 禁用。
+- `src/views/SubPageView.svelte`：队列非空但 `!canClean` 或含不可清理项时，底栏复核按钮仍禁用并显示只读 title，避免无反馈空操作。
+- `scripts/folder-add-idle.cjs`：新增真实浏览器 DOM 回归，复现“待核实 + 尚未扫描”（epoch 0、无扫描、listing `pending=false`，含 partial 文件夹、普通文件夹、文件与拒绝目录），覆盖加入/移除/计数/复核只读/刷新强制读取与 `verification.complete=false` 后仍可加入。
+- `scripts/scan-regression.cjs`：方法白名单加入 `canQueue`；新增 idle 可入队但 `review()` 返回 null，以及 cleaning/scanning/analysisBusy 阻断断言。
+
+## 验证
+
+- `pnpm check`：0 错误、0 警告，八语各 640 键一致。
+- `pnpm build`：通过（主分块 583.19 kB，>500 kB 提示为既有）。
+- `CARGO_TARGET_DIR="$PWD/target" cargo test --workspace --locked`：通过，539 passed、0 failed、15 ignored（sift 112、sift-analyze 110、sift-apps 20、sift-core 60、sift-monitor 35+4、sift-platform 25、sift-scan 33、sift-store 137+3）。
+- 浏览器（本机 Chrome，隔离 `NODE_PATH` 的 playwright-core）：`folder-add-idle.cjs`、`folder-add.cjs`、`scan-restore.cjs`、`scan-regression.cjs`、`scan-feedback.cjs`、`cleanup-review.cjs`、`scan-switch.cjs`、`smart-scan-status.cjs`、`quick-view.cjs`、`rejected-summary.cjs`、`window-interaction.cjs`、`ai-settings.cjs` 全部退出码 0。
+- `git diff --check` 通过。
+
+## 行为边界与残余风险
+
+- 修复后浏览页在未扫描/待核实/部分扫描/分析失败等常见状态可把文件夹与文件加入或移出待删除清单，行标记与“复核 N 项”计数同步；但复核按钮仍禁用直到 `canClean`（完整扫描、非 partial/stale/changeGap、分析 ready）满足，实际清理仍走复核与后端重叠/指纹/修订门禁，未放宽 #333。
+- 扫描进行中或 `runAnalysis` 替换列表期间仍禁用 `+`，避免手动项被 `resetScanState`/`runAnalysis` 覆盖；与旧行为一致。若用户加入后立即开始新扫描，`resetScanState` 仍会清空当前队列，手动项不跨扫描持久化（既有语义）。
+- 大目录刷新后仍会显示“待核实”：epoch 0 cold 验证有界，无法在 128 目录内验证完整子树；本轮不改该保守语义，也未为刷新按钮增加独立 loading 反馈。
+- 未触碰运行中的原生 dev（PID 38598）与用户数据；修复需由 owner 重启/部署新构建后实测确认。
+
+---
+
+# Sift #423 · 浏览列表文件夹无法加入待删除清单
+
+2026-12-31，分支 `fancy2110/cleanup-folder-add`，基线 `main 6dbacad9`（Sift 1.0.2）。只改独立工作树，未触碰运行中的 dev 进程（PID 51244）或 `/Users/xiaocy/Library/Application Support/Sift`；未推送、开 PR、合并或发布。
+
+## 根因与复现
+
+- 稳定目录（普通目录、含子目录目录、带子目录建议的目录）在当前代码里本可加入：`ExplorerColumns` 的 `+` → `store.toggleExplorerCandidate` → 后端 `mark_path`（`src-tauri/src/analyze.rs:1124`）。`mark_path` 对普通目录返回 `is_dir=true` 并写入 `last_report`；`review.ts` 的 `uniqueTargets` 会合并已选的子建议。浏览器测试用合成 IPC 验证了稳定目录与含子目录目录的加入、合并、移除、重复加入幂等。
+- 实际复现到的“文件夹无法加入”来自 #333 的 live-change 安全门禁：`noteChanges` 记录 `changedDirs` 后会由 `changeAffects` 排除变更子树及其祖先目录；`store.eligible()` 把 `changeAffects` 与路径策略混在一起，而浏览页 `+` 按钮、`toggleExplorerCandidate` 与 `addManualCandidate` 都要求 `eligible()`。因此只要目录自身或任一后代变更（例如扫描根为 `/` 时 home 下任一文件变动会标记 home，进而阻断 `/Users` 及其全部后代；或文件夹内新增/改动文件），该文件夹（以及包含它的祖先目录）的 `+` 就会被禁用，提示却复用只读文案；同列表里不受变更影响的文件仍可加入。已在浏览器夹具中发送 `fs://revision` `changedDirs=['/Synthetic/Small/Folder/sub']` 复现：`Folder` 的按钮 disabled，而 `a` 可加入并只调用一次 `mark_path`。这一保守清理语义本身由 #333 测试明确要求（变更文件夹建议项仍只读），不能在清理侧放宽。
+- 另一个独立的文件夹路径缺陷：浏览器模式 mock 的 `mark_path` 把 `isDir` 硬编码为 `false`，导致文件夹在 mock 复核中被当文件（不显示“包含全部子项”，`uniqueTargets` 不按目录合并）。已修复为按已列出的目录集合判断。
+- 手工加入还会被同名自动 `keep` 结论吞掉：`toggleExplorerCandidate`/`addManualCandidate` 发现已有 finding 时只切换选中 id，但 `visible` 过滤掉 `keep`，结果行变成 `−` 却不在队列/复核中。后端 `mark_path` 本身会把 `last_report` 重写为 `Review`，前端短路与后端语义不一致；现改为对 `keep` 走 `mark_path` 并用新 finding 替换旧结论。
+
+## 修复
+
+- `src/lib/store.svelte.ts`：拆出 `queueable(path)`（范围、嵌套卷、保护路径等路径策略，不含 `changeAffects`），`eligible(path)` 保留为清理资格（路径策略且未受 live change 影响）。浏览页手动加入与 `addManualCandidate` 改用 `queueable`；`review()` 继续用 `eligible` 保持 #333 清理安全；对已有 `keep` finding 重新调用 `mark_path` 并替换。`findingForPath` 幂等与移除逻辑不变。
+- `src/lib/components/ExplorerColumns.svelte`：行内 `+` 的 disabled/title 改用 `queueable`，受变更影响的文件夹可加入待删除队列；无权限（`quality==='rejected'`）与不可清理策略仍禁用。
+- `src/views/SubPageView.svelte`：队列含变更/不可清理项时禁用底栏复核按钮并给出只读提示，避免点击后 `review()` 返回 null 的无反馈空操作；计数仍与已选清单同步。
+- `src/lib/components/CleanupReview.svelte`：复核期间（即使用户已打开复核后才收到变更）显示“文件已变化”标记与既有只读提示，并禁用执行；后端 `clean_paths` 的 `overlaps_change`/指纹/修订门禁未改。
+- `src/lib/mock/backend.ts`：`mark_path` 根据目录夹具/已列目录返回真实 `isDir`。
+- `src-tauri/src/analyze.rs`：抽出 `mark_path_in` 供测试，新增目录回归测试（普通目录含子目录可 mark，保留子树 size、`is_dir=true`、写入 `last_report`；`.app` 包目录仍按既有策略拒绝 `delete.refused.bundle`）。
+- `scripts/folder-add.cjs`：新增浏览器回归，覆盖稳定目录/含子目录合并、增删幂等、变更目录可入队但复核只读、`keep` 覆盖、计数同步。`scripts/scan-regression.cjs` 方法白名单加入 `queueable`。
+
+## 验证
+
+- `pnpm check`：0 错误、0 警告，八语各 640 键一致。
+- `pnpm build`：通过（主分块 583.10 kB，仍有超过 500 kB 提示）。
+- `CARGO_TARGET_DIR="$PWD/target" cargo test --workspace --locked`：全部通过（含新增 `mark_path_accepts_directories_and_reports_recursive_metadata`；各 crate 0 failed）。
+- 浏览器（隔离 `NODE_PATH="$PWD/target/pw/node_modules"`，本机 Chrome）：`folder-add.cjs`、`scan-feedback.cjs`、`scan-switch.cjs`、`cleanup-review.cjs`、`scan-restore.cjs`、`scan-regression.cjs`、`smart-scan-status.cjs`、`quick-view.cjs`、`ai-settings.cjs`、`window-interaction.cjs`、`rejected-summary.cjs` 全部退出码 0。
+- `git diff --check` 通过；`rustfmt --check src-tauri/src/analyze.rs` 仅剩仓库既有未改代码格式差异（本次新增段落本身符合格式）。
+
+## 行为边界与残余风险
+
+- 稳定文件夹可正常加入并在复核中确认；受 live change 影响的文件夹现在可加入待删除清单、可移除、计数/状态同步，但复核仍按 #333 保持只读，直到重新扫描后重新加入并复核；清理端的安全门禁与后端 `overlaps_change` 未放宽。这是按“仅加入清单、不实际删除”的最小一致方案。
+- 未在运行中的原生 dev 窗口、真实文件系统变更或实际清理上复验；未改动其他入口（旧列表右键上下文为死代码，仍调用已更新的 `addManualCandidate`）。已有 `/Volumes`、受保护路径、bundle、只读/拒绝目录的行为保持不变。
+- 若后续产品决定允许已变更目录直接清理，需要单独评估清理前校验与用户提示，不能仅移除 `changeAffects`。
+
+---
+
 # Sift #353 复测 · 超大目录后台读取、数据库写入和持续审计
 
 2026-12-29，macOS ARM64，基线 `2fb284c`。只读核对 PID 23010，未重启 dev 或打开用户数据库。下文区分现场旧进程与独立 worktree 的测试二进制。

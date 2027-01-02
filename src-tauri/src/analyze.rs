@@ -561,6 +561,8 @@ pub struct CleanupReceipt {
     results: Vec<crate::cleanup::DeleteResultItem>,
 }
 
+const MANUAL_MARK_KIND: &str = "userMarked";
+
 impl ReviewedBatch {
     fn admitted(&self, manager: &ScanManager) -> bool {
         self.purpose.formal(self.epoch)
@@ -574,13 +576,85 @@ impl ReviewedBatch {
         setting: &str,
         protected: &[String],
     ) -> Result<Vec<String>, String> {
-        if !self.purpose.formal(self.epoch)
-            || self.items.is_empty()
-            || setting != self.setting
-            || (self.permanent && setting != "delete")
+        self.validate_items(report, setting, protected, None)
+    }
+
+    /// Called under start_gate, with the watcher cursor captured at submit.
+    fn manual_paths(
+        &self,
+        manager: &ScanManager,
+        watch: &crate::watcher::FsWatcherState,
+        roots: &[PathBuf],
+        report: &HashMap<PathBuf, ReportItem>,
+        settings: &sift_store::MonitorSettings,
+        folders: &sift_store::FolderIndex,
+    ) -> Result<Vec<String>, String> {
+        if !manual_admitted(
+            self.purpose,
+            self.epoch,
+            &self.root,
+            manager.is_running(),
+            manager.quick.active(),
+            watch.revision.load(Ordering::Acquire),
+            watch.stale.load(Ordering::Acquire),
+            self.revision,
+            roots,
+        ) {
+            return Err("home.scan.outdated".into());
+        }
+        let paths = self.validate_manual(
+            report,
+            &settings.cleanup_method,
+            &settings.protected_paths,
+            manager.epoch(),
+        )?;
+        if paths
+            .iter()
+            .any(|p| manual_change_conflict(folders, p.as_ref(), manager.epoch()))
+        {
+            return Err("home.scan.outdated".into());
+        }
+        Ok(paths)
+    }
+
+    /// Validate a manual batch against the mark-time fingerprints. Every item
+    /// must have been registered by `mark_path`; its live fingerprint and
+    /// identity remain authoritative across scan epochs.
+    fn validate_manual(
+        &self,
+        report: &HashMap<PathBuf, ReportItem>,
+        setting: &str,
+        protected: &[String],
+        _current_epoch: u64,
+    ) -> Result<Vec<String>, String> {
+        self.validate_items(report, setting, protected, Some(self.epoch))
+    }
+
+    fn validate_items(
+        &self,
+        report: &HashMap<PathBuf, ReportItem>,
+        setting: &str,
+        protected: &[String],
+        manual_epoch: Option<u64>,
+    ) -> Result<Vec<String>, String> {
+        if self.items.is_empty() || setting != self.setting || (self.permanent && setting != "delete")
         {
             return Err("err.deleteNotConfirmed".into());
         }
+        let expected_epoch = match manual_epoch {
+            Some(epoch) => {
+                if self.purpose != crate::quick_view::ScanPurpose::Manual || self.epoch != epoch {
+                    return Err("err.deleteNotConfirmed".into());
+                }
+                epoch
+            }
+            None => {
+                if !self.purpose.formal(self.epoch) {
+                    return Err("err.deleteNotConfirmed".into());
+                }
+                self.epoch
+            }
+        };
         let mut seen = std::collections::HashSet::new();
         for reviewed in &self.items {
             let path = std::path::Path::new(&reviewed.path);
@@ -599,10 +673,15 @@ impl ReviewedBatch {
                 || safety_token(item.safety) != reviewed.safety
                 || item.size != reviewed.size
                 || item.is_dir != reviewed.is_dir
-                || item.epoch != self.epoch
+                || (item.epoch != expected_epoch
+                    && !(manual_epoch.is_some() && item.kind_token == MANUAL_MARK_KIND))
                 || item.identity.is_none()
                 || reviewed.fingerprint != item.fingerprint()
                 || (item.kind_token == "trash" && !self.permanent)
+                || (manual_epoch.is_some()
+                    && (item.kind_token != MANUAL_MARK_KIND
+                        || item.safety != Safety::Review
+                        || reviewed.safety != "review"))
             {
                 return Err("err.deleteNotConfirmed".into());
             }
@@ -615,6 +694,64 @@ impl ReviewedBatch {
         }
         Ok(self.items.iter().map(|item| item.path.clone()).collect())
     }
+}
+
+/// Admission for a manual-only batch made without a completed scan. It binds
+/// the current epoch, a mounted scope root, a quiet watcher revision and a
+/// non-running scan; the item-level `mark_path` fingerprint/identity checks
+/// happen on admission and again immediately before removal.
+#[allow(clippy::too_many_arguments)]
+fn manual_admitted(
+    purpose: crate::quick_view::ScanPurpose,
+    epoch: u64,
+    root: &std::path::Path,
+    running: bool,
+    quick_active: bool,
+    watch_revision: u64,
+    watch_stale: bool,
+    revision: u64,
+    allowed_roots: &[PathBuf],
+) -> bool {
+    purpose == crate::quick_view::ScanPurpose::Manual
+        && epoch < crate::quick_view::PREVIEW_BASE
+        && root.is_absolute()
+        && allowed_roots.iter().any(|allowed| allowed == root)
+        && !running
+        && !quick_active
+        && !watch_stale
+        && watch_revision == revision
+}
+
+/// Wait for an in-flight watcher pass to finish before manual admission.
+/// Called without `start_gate`, because the watcher needs that gate to commit
+/// the listing it is reading. A persistent stale flag rejects the batch.
+fn wait_for_watcher_quiet(
+    watch: &crate::watcher::FsWatcherState,
+    deadline: std::time::Instant,
+) -> bool {
+    while watch.stale.load(Ordering::Acquire) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
+}
+
+/// Before the first scan, a change in the parent listing can be the
+/// creation of the marked directory itself. Still require the live object
+/// checks below and never waive conflicts within the selected subtree.
+fn manual_change_conflict(
+    folders: &sift_store::FolderIndex,
+    path: &std::path::Path,
+    epoch: u64,
+) -> bool {
+    folders.rejected_conflicts(path)
+        || if epoch == 0 {
+            folders.changed_within(path)
+        } else {
+            folders.overlaps_change(path)
+        }
 }
 
 struct CleanupGuard<'a>(&'a Mutex<Option<sift_platform::trash::TrashCancel>>);
@@ -643,23 +780,68 @@ pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<Cleanup
         let watch = app.state::<crate::watcher::FsWatcherState>();
         let store = services.store();
         let cancel = sift_platform::trash::TrashCancel::new();
+        let manual = batch.purpose == crate::quick_view::ScanPurpose::Manual;
+        // Volume enumeration can touch every mounted file system; do it before
+        // taking the start gate or the report lock.
+        let mut manual_roots: Vec<PathBuf> = if manual {
+            sift_platform::volume::list_volumes()
+                .into_iter()
+                .map(|volume| volume.mount_point)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (report, paths) = {
-            let _gate = manager.start_gate.lock().unwrap();
+            // A timer-only check can finish without advancing the revision.
+            // Wait outside the gate and never adopt a newer cursor here.
+            let wait = manual && batch.epoch == 0;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+            let _gate = loop {
+                if wait && !wait_for_watcher_quiet(&watch, deadline) {
+                    return Err("home.scan.outdated".into());
+                }
+                let gate = manager.start_gate.lock().unwrap();
+                if !wait || !watch.stale.load(Ordering::Acquire) {
+                    break gate;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("home.scan.outdated".into());
+                }
+            };
             let folders = store.folders();
-            if !batch.admitted(&manager)
-                || watch.stale.load(Ordering::Acquire)
-                || watch.revision.load(Ordering::Acquire) != batch.revision
-                || !cleanup_scope_verified(&folders, &batch.root)
-            {
-                return Err("home.scan.outdated".into());
-            }
             let settings = store.settings().monitor;
-            let report = services.last_report.lock().unwrap();
-            let paths =
-                batch.validate(&report, &settings.cleanup_method, &settings.protected_paths)?;
-            if paths.iter().any(|p| folders.overlaps_change(p.as_ref())) {
-                return Err("home.scan.outdated".into());
+            if manual {
+                if let Some(root) = manager.last_root() {
+                    if !manual_roots.contains(&root) {
+                        manual_roots.push(root);
+                    }
+                }
             }
+            let report = services.last_report.lock().unwrap();
+            let paths = if manual {
+                batch.manual_paths(
+                    &manager,
+                    &watch,
+                    &manual_roots,
+                    &report,
+                    &settings,
+                    &folders,
+                )?
+            } else {
+                if !batch.admitted(&manager)
+                    || watch.stale.load(Ordering::Acquire)
+                    || watch.revision.load(Ordering::Acquire) != batch.revision
+                    || !cleanup_scope_verified(&folders, &batch.root)
+                {
+                    return Err("home.scan.outdated".into());
+                }
+                let paths =
+                    batch.validate(&report, &settings.cleanup_method, &settings.protected_paths)?;
+                if paths.iter().any(|p| folders.overlaps_change(p.as_ref())) {
+                    return Err("home.scan.outdated".into());
+                }
+                paths
+            };
             let mut active = services.cleanup_cancel.lock().unwrap();
             if active.is_some() {
                 return Err("err.deleteNotConfirmed".into());
@@ -683,6 +865,8 @@ pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<Cleanup
             false,
             (!batch.permanent).then_some(&cancel),
             Some(batch.permanent),
+            manual,
+            manager.epoch(),
         );
         Ok(CleanupReceipt {
             method: if batch.permanent { "delete" } else { "trash" }.into(),
@@ -721,7 +905,7 @@ async fn cleanup_off_thread(
     // Kept for the panic fallback: the closure takes ownership of `paths`.
     let requested = paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        perform_cleanup_with(&store, &last_report, &paths, automatic, cancel.as_deref(), None)
+        perform_cleanup_with(&store, &last_report, &paths, automatic, cancel.as_deref(), None, false, 0)
     })
     .await
     .unwrap_or_else(|_| {
@@ -752,7 +936,7 @@ pub(crate) fn perform_cleanup(
     let last_report = services.last_report.lock().unwrap();
     // Only interactive invocations install a token; automatic runs pass None
     // and run to completion (the user is not waiting on them).
-    perform_cleanup_with(&store, &last_report, paths, automatic, None, None)
+    perform_cleanup_with(&store, &last_report, paths, automatic, None, None, false, 0)
 }
 
 /// Does the filesystem object at `path` still match what was analysed?
@@ -781,12 +965,31 @@ fn perform_cleanup_with(
     automatic: bool,
     cancel: Option<&sift_platform::trash::TrashCancel>,
     reviewed_method: Option<bool>,
+    manual_review: bool,
+    manual_current_epoch: u64,
 ) -> Vec<crate::cleanup::DeleteResultItem> {
     let folders = store.folders();
     // Only an explicitly reviewed batch has epoch/revision and identity
     // checks. Automatic and remembered actions still fail on any change.
+    // Manual-only batches are governed by their mark-time fingerprints,
+    // overlapping live changes and rejected-branch conflicts; the whole-scope
+    // audit gate belongs to scan-backed recommendations.
     let blocked = if reviewed_method.is_some() && !automatic {
-        folders.review_blocked() || paths.iter().any(|p| folders.overlaps_change(p.as_ref()))
+        (!manual_review && folders.review_blocked())
+            || paths.iter().any(|p| {
+                let path = std::path::Path::new(p);
+                if manual_review {
+                    last_report.get(path).is_none_or(|_| {
+                        manual_change_conflict(
+                            &folders,
+                            path,
+                            manual_current_epoch,
+                        )
+                    })
+                } else {
+                    folders.overlaps_change(path)
+                }
+            })
     } else {
         folders.analysis_blocked()
     };
@@ -851,6 +1054,17 @@ fn perform_cleanup_with(
             continue;
         };
 
+        if manual_review
+            && (item.kind_token != MANUAL_MARK_KIND || item.safety != Safety::Review)
+        {
+            results.push(crate::cleanup::DeleteResultItem {
+                path: text.clone(),
+                ok: false,
+                error: Some("err.deleteNotConfirmed".into()),
+                cancelled: false,
+            });
+            continue;
+        }
         if item.safety == Safety::Keep {
             results.push(crate::cleanup::DeleteResultItem {
                 path: text.clone(),
@@ -1124,6 +1338,15 @@ pub fn set_auto_clean_mode(services: State<'_, AppServices>, mode: String) -> Re
 pub fn mark_path(
     manager: State<'_, ScanManager>,
     services: State<'_, AppServices>,
+    path: String,
+    bytes: Option<u64>,
+) -> Result<FindingDto, String> {
+    mark_path_in(manager.inner(), services.inner(), path, bytes)
+}
+
+fn mark_path_in(
+    manager: &ScanManager,
+    services: &AppServices,
     path: String,
     bytes: Option<u64>,
 ) -> Result<FindingDto, String> {
@@ -2680,6 +2903,51 @@ mod tests {
     }
 
     #[test]
+    fn mark_path_accepts_directories_and_reports_recursive_metadata() {
+        let manager = ScanManager::new();
+        let services = test_services();
+        let root =
+            std::env::temp_dir().join(format!("sift-mark-dir-{}-{}", std::process::id(), now_ms()));
+        let folder = root.join("folder").join("nested");
+        let bundle = root.join("Demo.app");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        let bytes = 8 * 1024 * 1024;
+        let finding = mark_path_in(
+            &manager,
+            &services,
+            folder.to_string_lossy().into_owned(),
+            Some(bytes),
+        )
+        .expect("ordinary directory is markable");
+        assert!(finding.is_dir);
+        assert_eq!(finding.path, folder.to_string_lossy());
+        assert!(
+            finding.size >= bytes,
+            "directory keeps the supplied subtree size"
+        );
+        assert_eq!(finding.safety, "review");
+        assert_eq!(finding.source, "user");
+        assert!(!finding.fingerprint.is_empty());
+        {
+            let report = services.last_report.lock().unwrap();
+            let item = report
+                .get(&folder)
+                .expect("directory is registered for review validation");
+            assert!(item.is_dir);
+            assert_eq!(item.safety, Safety::Review);
+        }
+        let refused = mark_path_in(
+            &manager,
+            &services,
+            bundle.to_string_lossy().into_owned(),
+            None,
+        );
+        assert_eq!(refused.unwrap_err(), "delete.refused.bundle");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn live_changes_block_related_targets_and_all_unattended_cleanup() {
         let store = Arc::new(Store::in_memory());
         let folders = store.folders();
@@ -2692,12 +2960,12 @@ mod tests {
         assert!(!folders.overlaps_change("/scan/cache/active-old".as_ref()));
         let paths = vec!["/scan/other".to_owned(), changed.to_owned()];
         let report = HashMap::new();
-        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(false));
+        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(false), false, 0);
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()
             .all(|r| r.error.as_deref() == Some("err.scanNotReady")));
-        let automatic = perform_cleanup_with(&store, &report, &paths[..1], true, None, None);
+        let automatic = perform_cleanup_with(&store, &report, &paths[..1], true, None, None, false, 0);
         assert_eq!(automatic[0].error.as_deref(), Some("err.scanNotReady"));
         folders.mark_audit_unknown(true);
         assert!(folders.review_blocked());
@@ -2706,6 +2974,15 @@ mod tests {
         assert!(folders.review_blocked());
         folders.mark_analysis_invalid(false);
         assert!(!folders.analysis_blocked() && !folders.overlaps_change(changed.as_ref()));
+        // A cold epoch-zero baseline diff still blocks unattended cleanup but
+        // is not a live change against a freshly marked manual target.
+        assert!(folders.note_baseline_dirs(&[changed.to_owned()]));
+        assert!(folders.analysis_blocked());
+        assert!(!folders.review_blocked());
+        assert!(!folders.overlaps_change(changed.as_ref()));
+        folders.reset_analysis_scope();
+        folders.mark_analysis_invalid(false);
+        assert!(!folders.analysis_blocked());
     }
 
     #[test]
@@ -2742,10 +3019,10 @@ mod tests {
         assert!(store
             .folders()
             .note_changed_dirs(&[root.join("other").to_string_lossy().into_owned()]));
-        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(true));
+        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), false, 0);
         assert!(results.iter().all(|r| !r.ok));
         assert!(root.join("a").exists() && root.join("b").exists());
-        let results = perform_cleanup_with(&store, &report, &paths[..1], false, None, Some(true));
+        let results = perform_cleanup_with(&store, &report, &paths[..1], false, None, Some(true), false, 0);
         assert!(results[0].ok, "{results:?}");
         assert!(!root.join("a").exists() && root.join("b").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -2947,5 +3224,521 @@ mod tests {
         ];
         let paths = select_routine_paths(&entries, "rebuildableCache");
         assert_eq!(paths, vec!["/Users/me/project/rebuildableCache"]);
+    }
+
+    fn reviewed_from_finding(finding: &FindingDto) -> ReviewedItem {
+        ReviewedItem {
+            path: finding.path.clone(),
+            fingerprint: finding.fingerprint.clone(),
+            size: finding.size,
+            is_dir: finding.is_dir,
+            safety: finding.safety.clone(),
+        }
+    }
+
+    fn manual_batch(root: &std::path::Path, items: Vec<ReviewedItem>) -> ReviewedBatch {
+        ReviewedBatch {
+            purpose: crate::quick_view::ScanPurpose::Manual,
+            revision: 0,
+            epoch: 0,
+            root: root.to_path_buf(),
+            setting: "trash".into(),
+            permanent: false,
+            items,
+        }
+    }
+
+    #[test]
+    fn manual_batch_admits_only_current_user_marked_fingerprints() {
+        let manager = ScanManager::new();
+        let services = test_services();
+        let root =
+            std::env::temp_dir().join(format!("sift-manual-{}-{}", std::process::id(), now_ms()));
+        let folder = root.join("folder");
+        let nested = folder.join("nested");
+        let file = root.join("a.txt");
+        let auto = root.join("auto-cache");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&file, b"fixture").unwrap();
+        std::fs::create_dir_all(&auto).unwrap();
+
+        let folder_finding = mark_path_in(
+            &manager,
+            &services,
+            folder.to_string_lossy().into_owned(),
+            Some(8 * 1024 * 1024),
+        )
+        .unwrap();
+        let nested_finding = mark_path_in(
+            &manager,
+            &services,
+            nested.to_string_lossy().into_owned(),
+            Some(4 * 1024 * 1024),
+        )
+        .unwrap();
+        let file_finding = mark_path_in(
+            &manager,
+            &services,
+            file.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        let report = services.last_report.lock().unwrap().clone();
+
+        let batch = manual_batch(
+            &root,
+            vec![
+                reviewed_from_finding(&folder_finding),
+                reviewed_from_finding(&file_finding),
+            ],
+        );
+        assert!(batch.validate_manual(&report, "trash", &[], 0).is_ok());
+        // The visible scan epoch can outlive the manager's internal epoch
+        // after an unverified scan. The manual item remains bound by its mark-time fingerprint.
+        let mut unverified_epoch_batch =
+            manual_batch(&root, vec![reviewed_from_finding(&folder_finding)]);
+        unverified_epoch_batch.epoch = 1;
+        assert!(unverified_epoch_batch
+            .validate_manual(&report, "trash", &[], 0)
+            .is_ok());
+        // Protected paths, ancestors of protected paths and wrong settings fail.
+        assert!(batch
+            .validate_manual(&report, "trash", &[folder.to_string_lossy().into_owned()], 0)
+            .is_err());
+        assert!(batch
+            .validate_manual(&report, "trash", &[root.to_string_lossy().into_owned()], 0)
+            .is_err());
+        assert!(batch.validate_manual(&report, "delete", &[], 0).is_err());
+
+        // A manual batch cannot include a nested child when its parent is also listed.
+        let nested_batch = manual_batch(
+            &root,
+            vec![
+                reviewed_from_finding(&folder_finding),
+                reviewed_from_finding(&nested_finding),
+            ],
+        );
+        assert!(nested_batch.validate_manual(&report, "trash", &[], 0).is_err());
+
+        // A changed fingerprint is refused.
+        let mut stale_item = reviewed_from_finding(&file_finding);
+        stale_item.fingerprint.push('x');
+        let stale_batch = manual_batch(&root, vec![stale_item]);
+        assert!(stale_batch.validate_manual(&report, "trash", &[], 0).is_err());
+
+        // An analysis-produced finding never rides a manual batch, even when its
+        // DTO safety says review.
+        let mut auto_item = ReportItem {
+            epoch: 0,
+            identity: object_identity(&auto),
+            key: sift_core::NodeKey::from_path(&auto),
+            name: "auto-cache".into(),
+            display_path: "auto-cache".into(),
+            is_dir: true,
+            size: 4096,
+            fingerprint_size: 4096,
+            mtime_ms: meta_mtime_ms(&std::fs::symlink_metadata(&auto).unwrap()),
+            kind_token: "cacheDirectory".into(),
+            safety: Safety::Review,
+        };
+        let auto_fingerprint = auto_item.fingerprint();
+        auto_item.identity = object_identity(&auto);
+        let mut auto_report = report.clone();
+        auto_report.insert(auto.clone(), auto_item);
+        let auto_batch = manual_batch(
+            &root,
+            vec![ReviewedItem {
+                path: auto.to_string_lossy().into_owned(),
+                fingerprint: auto_fingerprint,
+                size: 4096,
+                is_dir: true,
+                safety: "review".into(),
+            }],
+        );
+        assert!(auto_batch
+            .validate_manual(&auto_report, "trash", &[], 0)
+            .is_err());
+        // Formal batches cannot use manual purpose either.
+        let mut formal_batch = manual_batch(&root, vec![reviewed_from_finding(&file_finding)]);
+        formal_batch.purpose = crate::quick_view::ScanPurpose::Formal;
+        assert!(formal_batch.validate(&report, "trash", &[]).is_err());
+
+        // Paths outside the scope root and traversal are refused.
+        let outside = std::env::temp_dir().join(format!(
+            "sift-manual-outside-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::write(&outside, b"outside").unwrap();
+        let outside_finding =
+            mark_path_in(&manager, &services, outside.to_string_lossy().into_owned(), None)
+                .unwrap();
+        let outside_report = services.last_report.lock().unwrap().clone();
+        let outside_batch = manual_batch(&root, vec![reviewed_from_finding(&outside_finding)]);
+        assert!(outside_batch
+            .validate_manual(&outside_report, "trash", &[], 0)
+            .is_err());
+        let _ = std::fs::remove_file(outside);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manual_admission_binds_scope_revision_and_idle_watcher() {
+        let root = PathBuf::from("/scope");
+        let other = PathBuf::from("/other");
+        let allowed = vec![root.clone()];
+        let manual = crate::quick_view::ScanPurpose::Manual;
+        assert!(manual_admitted(
+            manual, 0, &root, false, false, 7, false, 7, &allowed
+        ));
+        assert!(!manual_admitted(
+            crate::quick_view::ScanPurpose::Formal,
+            0,
+            &root,
+            false,
+            false,
+            7,
+            false,
+            7,
+            &allowed
+        ));
+        assert!(!manual_admitted(
+            manual, 0, &root, true, false, 7, false, 7, &allowed
+        ));
+        assert!(!manual_admitted(
+            manual, 0, &root, false, true, 7, false, 7, &allowed
+        ));
+        assert!(!manual_admitted(
+            manual, 0, &root, false, false, 7, true, 7, &allowed
+        ));
+        assert!(!manual_admitted(
+            manual, 0, &root, false, false, 8, false, 7, &allowed
+        ));
+        assert!(!manual_admitted(
+            manual, 0, &other, false, false, 7, false, 7, &allowed
+        ));
+        assert!(!manual_admitted(
+            manual,
+            crate::quick_view::PREVIEW_BASE,
+            &root,
+            false,
+            false,
+            7,
+            false,
+            7,
+            &allowed
+        ));
+    }
+
+    #[test]
+    fn manual_admission_waits_for_watcher_quiescence_and_times_out() {
+        let watch = crate::watcher::FsWatcherState::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
+        assert!(wait_for_watcher_quiet(&watch, deadline));
+        watch.stale.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+        let started = std::time::Instant::now();
+        assert!(!wait_for_watcher_quiet(&watch, deadline));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(25));
+        let watch = std::sync::Arc::new(watch);
+        let clearer = watch.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            clearer.stale.store(false, Ordering::Release);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        assert!(wait_for_watcher_quiet(&watch, deadline));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn manual_target_guard_scopes_ancestor_sibling_changes_but_blocks_target_changes() {
+        let manager = ScanManager::new();
+        let services = test_services();
+        let store = services.store();
+        let root = std::env::temp_dir().join(format!(
+            "sift-manual-scope-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let ancestor = root.join("home");
+        let target = ancestor.join("target");
+        let target_child = target.join("nested");
+        std::fs::create_dir_all(&target_child).unwrap();
+        std::fs::write(target.join("dummy.bin"), vec![0u8; 64 * 1024]).unwrap();
+        let finding = mark_path_in(
+            &manager,
+            &services,
+            target.to_string_lossy().into_owned(),
+            Some(64 * 1024),
+        )
+        .unwrap();
+        let mut batch = manual_batch(&root, vec![reviewed_from_finding(&finding)]);
+        let report = services.last_report.lock().unwrap().clone();
+        let folders = store.folders();
+        let watch = crate::watcher::FsWatcherState::default();
+        let admit = |batch: &ReviewedBatch| {
+            batch.manual_paths(
+                &manager,
+                &watch,
+                std::slice::from_ref(&root),
+                &report,
+                &store.settings().monitor,
+                &folders,
+            )
+        };
+        let outdated = Err("home.scan.outdated".to_string());
+        watch.revision.store(3, Ordering::Release);
+        assert_eq!(admit(&batch), outdated);
+        batch.revision = 3;
+        watch.stale.store(true, Ordering::Release);
+        assert_eq!(admit(&batch), outdated);
+        watch.stale.store(false, Ordering::Release);
+
+        // A descendant edit invalidates the batch at both checkpoints,
+        // even though the directory's own fingerprint still matches.
+        let paths = admit(&batch).unwrap();
+        batch.epoch = 1;
+        assert_eq!(admit(&batch), Ok(paths.clone()));
+        batch.epoch = 0;
+        assert!(folders.note_changed_dirs(&[target_child.to_string_lossy().into_owned()]));
+        assert_eq!(admit(&batch), outdated);
+        let blocked = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), true, 0);
+        assert_eq!(blocked[0].error.as_deref(), Some("err.scanNotReady"));
+        assert!(target.exists());
+
+        folders.reset_analysis_scope();
+        folders.mark_analysis_invalid(false);
+        assert!(folders.note_baseline_dirs(&[target.to_string_lossy().into_owned()]));
+        std::fs::create_dir(ancestor.join("sibling")).unwrap();
+        assert!(folders.note_changed_dirs(&[ancestor.to_string_lossy().into_owned()]));
+        assert!(folders.overlaps_change(&target));
+        assert!(!folders.changed_within(&target));
+        assert!(manual_change_conflict(&folders, &target, 1));
+        let formal = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), false, 0);
+        let stale_zero_epoch = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), true, 1);
+        assert_eq!(stale_zero_epoch[0].error.as_deref(), Some("err.scanNotReady"));
+        assert_eq!(formal[0].error.as_deref(), Some("err.scanNotReady"));
+        assert!(target.exists());
+
+        watch.revision.store(4, Ordering::Release);
+        assert_eq!(admit(&batch), outdated);
+        batch.revision = 4;
+        assert_eq!(admit(&batch).unwrap(), paths);
+        // Exercise the trash path without modifying the system trash.
+        let cancel = sift_platform::trash::TrashCancel::new();
+        cancel.cancel();
+        let cancelled = perform_cleanup_with(
+            &store,
+            &report,
+            &paths,
+            false,
+            Some(&cancel),
+            Some(false),
+            true,
+            0,
+        );
+        assert!(cancelled[0].cancelled && target.exists());
+
+        // Exercise actual removal only on the isolated fixture.
+        store.update_settings(|s| s.monitor.cleanup_method = "delete".into());
+        batch.setting = "delete".into();
+        batch.permanent = true;
+        let paths = admit(&batch).unwrap();
+        let removed = perform_cleanup_with(
+            &store,
+            &report,
+            &paths,
+            false,
+            None,
+            Some(batch.permanent),
+            true,
+            0,
+        );
+        assert!(removed[0].ok, "{removed:?}");
+        assert!(!target.exists());
+        assert!(ancestor.join("sibling").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manual_cleanup_ignores_unrelated_audit_unknown_but_keeps_live_and_fingerprint_guards() {
+        let manager = ScanManager::new();
+        let services = test_services();
+        let store = services.store();
+        let root =
+            std::env::temp_dir().join(format!("sift-manual-run-{}-{}", std::process::id(), now_ms()));
+        let folder = root.join("folder");
+        let file = root.join("changed.bin");
+        let rejected = folder.join("nested");
+        std::fs::create_dir_all(&rejected).unwrap();
+        std::fs::write(&file, b"original").unwrap();
+
+        let folder_finding = mark_path_in(
+            &manager,
+            &services,
+            folder.to_string_lossy().into_owned(),
+            Some(4096),
+        )
+        .unwrap();
+        let file_finding =
+            mark_path_in(&manager, &services, file.to_string_lossy().into_owned(), None).unwrap();
+        let rejected_finding = mark_path_in(
+            &manager,
+            &services,
+            rejected.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(folder_finding.safety, "review");
+        assert_eq!(file_finding.safety, "review");
+        assert_eq!(rejected_finding.safety, "review");
+        let report = services.last_report.lock().unwrap().clone();
+
+        // An incomplete epoch-zero cold audit marks the whole index unknown;
+        // scan-backed cleanup stays blocked, manual cleanup stays scoped to
+        // the marked target and its fingerprint.
+        store.folders().mark_audit_unknown(true);
+        assert!(store
+            .folders()
+            .note_baseline_dirs(&[rejected.to_string_lossy().into_owned()]));
+        assert!(store.folders().review_blocked());
+        let formal = perform_cleanup_with(
+            &store,
+            &report,
+            &[folder.to_string_lossy().into_owned()],
+            false,
+            None,
+            Some(false),
+            false,
+            0,
+        );
+        assert!(formal
+            .iter()
+            .all(|row| !row.ok && row.error.as_deref() == Some("err.scanNotReady")));
+
+        // A live change overlapping the target still blocks manual cleanup.
+        assert!(store
+            .folders()
+            .note_changed_dirs(&[folder.join("nested").to_string_lossy().into_owned()]));
+        let changed = perform_cleanup_with(
+            &store,
+            &report,
+            &[folder.to_string_lossy().into_owned()],
+            false,
+            None,
+            Some(true),
+            true,
+            0,
+        );
+        assert!(changed
+            .iter()
+            .all(|row| !row.ok && row.error.as_deref() == Some("err.scanNotReady")));
+        assert!(folder.exists());
+
+        // A rejected branch (target or ancestor) blocks manual cleanup.
+        store.folders().reject(&rejected.to_string_lossy());
+        assert!(store
+            .folders()
+            .rejected_conflicts(std::path::Path::new(&rejected)));
+        assert!(store
+            .folders()
+            .rejected_conflicts(std::path::Path::new(&folder)));
+        assert!(store
+            .folders()
+            .rejected_conflicts(&folder.join("nested").join("deep")));
+        assert!(!store
+            .folders()
+            .rejected_conflicts(std::path::Path::new(&file)));
+
+        // A rewritten file is refused and left on disk.
+        std::fs::write(&file, b"a different body").unwrap();
+        let rewritten = perform_cleanup_with(
+            &store,
+            &report,
+            &[file.to_string_lossy().into_owned()],
+            false,
+            None,
+            Some(true),
+            true,
+            0,
+        );
+        assert_eq!(
+            rewritten[0].error.as_deref(),
+            Some("err.fingerprintChanged")
+        );
+        assert!(file.exists());
+
+        // An unchanged manual file is accepted even while the index is unknown.
+        let clean_file = root.join("keep.bin");
+        std::fs::write(&clean_file, b"unchanged").unwrap();
+        let clean_finding =
+            mark_path_in(&manager, &services, clean_file.to_string_lossy().into_owned(), None)
+                .unwrap();
+        let clean_report = services.last_report.lock().unwrap().clone();
+        let mut clean_report_guard = report.clone();
+        clean_report_guard.insert(clean_file.clone(), clean_report[&clean_file].clone());
+        let cleaned = perform_cleanup_with(
+            &store,
+            &clean_report_guard,
+            &[clean_file.to_string_lossy().into_owned()],
+            false,
+            None,
+            Some(true),
+            true,
+            0,
+        );
+        assert!(cleaned[0].ok, "{cleaned:?}");
+        assert!(!clean_file.exists());
+        assert_eq!(clean_finding.safety, "review");
+
+        // A manual batch refuses an automatic finding even if it somehow
+        // reaches the executor with the same path.
+        let mut mixed = report.clone();
+        mixed.insert(
+            root.join("auto").clone(),
+            ReportItem {
+                epoch: 0,
+                identity: Some("identity".into()),
+                key: sift_core::NodeKey::from_bytes(b"auto"),
+                name: "auto".into(),
+                display_path: "auto".into(),
+                is_dir: false,
+                size: 1,
+                fingerprint_size: 1,
+                mtime_ms: 0,
+                kind_token: "installer".into(),
+                safety: Safety::Review,
+            },
+        );
+        let auto_path = root.join("auto");
+        std::fs::write(&auto_path, b"x").unwrap();
+        mixed.get_mut(&auto_path).unwrap().identity = object_identity(&auto_path);
+        let auto_results = perform_cleanup_with(
+            &store,
+            &mixed,
+            &[auto_path.to_string_lossy().into_owned()],
+            false,
+            None,
+            Some(true),
+            true,
+            0,
+        );
+        assert!(!auto_results[0].ok);
+        assert!(auto_path.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejected_conflicts_cover_target_ancestors_and_descendants() {
+        let index = sift_store::FolderIndex::default();
+        index.reject("/scope/a/denied");
+        assert!(index.rejected_conflicts(std::path::Path::new("/scope/a")));
+        assert!(index.rejected_conflicts(std::path::Path::new("/scope/a/denied")));
+        assert!(index.rejected_conflicts(std::path::Path::new("/scope/a/denied/deep")));
+        assert!(!index.rejected_conflicts(std::path::Path::new("/scope/a/other")));
+        assert!(!index.rejected_conflicts(std::path::Path::new("/scope/ab")));
     }
 }

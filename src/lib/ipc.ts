@@ -483,7 +483,8 @@ export function onReviewRequested(cb: () => void) {
 export function cleanPaths(review: import('./review').Review, permanent: boolean):
     Promise<{ method: import('./review').Method; results: DeleteResultItem[] }> {
   const { purpose, epoch, revision, root, setting } = review;
-  if (purpose !== 'formal' || !(epoch > 0 && epoch < 2 ** 52)) return Promise.reject('err.deleteNotConfirmed');
+  if ((purpose !== 'formal' && purpose !== 'manual') || !(epoch >= 0 && epoch < 2 ** 52) ||
+      (purpose === 'formal' && !(epoch > 0))) return Promise.reject('err.deleteNotConfirmed');
   const items = review.items.map(({ path, fingerprint, size, isDir, safety }) =>
     ({ path, fingerprint, size, isDir, safety }));
   return call('clean_paths', { batch: { purpose, epoch, revision, root, setting, items, permanent } });

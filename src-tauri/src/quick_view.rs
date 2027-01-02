@@ -20,6 +20,10 @@ pub(crate) enum ScanPurpose {
     #[default]
     Formal,
     Preview,
+    /// A reviewed batch made only of paths the user explicitly marked from
+    /// Browse. It is admitted without a completed scan, so it carries its own
+    /// mark-time fingerprint and live re-verification instead of scan state.
+    Manual,
 }
 
 impl ScanPurpose {

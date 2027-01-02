@@ -240,6 +240,7 @@ class AppStore {
   private folderChangedDuringLoad = false;
   private pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingRetries = 0;
+  private pendingRetryPath = '';
   previewNotice = $state('');
   explorerSelected = $state<DirEntry | null>(null);
   /** Recursive total of the current directory; null while it is computed. */
@@ -433,12 +434,56 @@ class AppStore {
       this.uncertainEpoch !== this.scanEpoch && !this.cleaning;
   }
 
-  eligible(path: string) {
+  /**
+   * Path policy shared by queueing and cleanup eligibility. Live listing
+   * changes are a cleanup-freshness gate, not a path-policy refusal: the
+   * Browse list still lets the user queue a changed file or folder, while
+   * review/cleanup stays blocked until a rescan (see `changeAffects`).
+   */
+  queueable(path: string) {
     const root = this.scopePath;
-    if (this.quickView || !root || root === path || !pathIsWithin(path, root) || this.changeAffects(path)) return false;
+    if (this.quickView || !root || root === path || !pathIsWithin(path, root)) return false;
     return !this.volumes.some(v => v.mountPoint !== root && pathIsWithin(v.mountPoint, root)
         && pathIsWithin(path, v.mountPoint)) &&
       !this.isProtected(path) && !this.protectedPaths.some(root => pathIsWithin(root, path));
+  }
+
+  /**
+   * Queueing a path from Browse does not require a finished scan, ready
+   * analysis or a verified listing: the delete queue is not an approval, and
+   * review/cleanup still requires `canClean` plus `eligible` (change,
+   * fingerprint and revision gates). Only states that own or rebuild the
+   * findings list block manual queueing.
+   */
+  get canQueue() {
+    return !this.quickView && !this.cleaning && !this.scanning && !this.analysisBusy;
+  }
+
+  /**
+   * Manual-only batches do not need a completed scan: each item carries the
+   * fingerprint captured by `mark_path` and is re-verified immediately before
+   * removal. Concurrency and uncertainty states still block review, and
+   * non-manual recommendations remain gated by `canClean`.
+   */
+  get canManualClean() {
+    return this.canQueue && !this.changeGap && !this.stale &&
+      !this.awaitingVerification && !!this.scopePath;
+  }
+
+  eligible(path: string) {
+    return this.queueable(path) && !this.changeAffects(path);
+  }
+
+  private isManualFinding(item: Finding) {
+    return item.source === 'user' && item.kind === 'userMarked' && item.safety === 'review';
+  }
+
+  /** Whether the current queue can be opened in the review dialog. */
+  get canReview() {
+    const candidates = this.candidates;
+    if (!candidates.length || candidates.some(item => !this.eligible(item.path))) return false;
+    if (this.canClean) return true;
+    return this.canManualClean && candidates.every(item => this.isManualFinding(item));
   }
 
   get safeItems() {
@@ -447,14 +492,25 @@ class AppStore {
 
   review(): Review | null {
     const candidates = this.candidates;
-    if (!this.canClean || !candidates.length || candidates.some(item => !this.eligible(item.path))) return null;
+    if (!candidates.length || candidates.some(item => !this.eligible(item.path))) return null;
+    const manual = candidates.every(item => this.isManualFinding(item));
+    if (!this.canClean && !(this.canManualClean && manual)) return null;
     const items = uniqueTargets(candidates);
-    return { purpose: 'formal', epoch: this.scanEpoch, revision: this.revision, setting: this.cleanupMethod,
-      root: this.scopePath!, items: $state.snapshot(items), merged: candidates.length - items.length };
+    return { purpose: this.canClean ? 'formal' : 'manual', epoch: this.scanEpoch, revision: this.revision,
+      setting: this.cleanupMethod, root: this.scopePath!, items: $state.snapshot(items),
+      merged: candidates.length - items.length };
   }
 
   matches(review: Review) {
-    return JSON.stringify(this.review()) === JSON.stringify(review);
+    const current = this.review();
+    if (!current) return false;
+    // Before the first scan, audits can advance the cursor while the
+    // reviewed objects stay identical. Submit the latest observed revision
+    // only after checking every other field against the original plan.
+    if (review.purpose === 'manual' && review.epoch === 0) {
+      current.revision = review.revision;
+    }
+    return JSON.stringify(current) === JSON.stringify(review);
   }
 
   /** Set while the user asked a running cleanup to stop. */
@@ -478,6 +534,7 @@ class AppStore {
   private scanEpoch = $state(0);
   private generation = 0;
   private revision = $state(0);
+  private idleSnapshotRevision = 0;
   private storeRevision = 0;
   private seenPaths = new Map<string,number>();
   private snapshotSeq=0;
@@ -495,6 +552,9 @@ class AppStore {
     if (!dirs.size) return false;
     const key = changeKey(path);
     if (parents.has(key)) return true;
+    // At epoch zero, mirror the backend's manual subtree guard. A parent
+    // listing can change when a sibling is created.
+    if (!this.scanEpoch) return dirs.has(key);
     for (let p: string | null = key; p; p = parentPathOf(p)) {
       if (dirs.has(p)) return true;
     }
@@ -804,6 +864,13 @@ class AppStore {
   }
 
   private adoptSnapshot(s:ScanSubscription) {
+    // A snapshot can beat its live event. Recover a missed cursor for
+    // submission without consuming the event or importing cold baselines.
+    if (s.epoch === 0 && !this.scanEpoch && !this.scanning && !this.early && !s.stale &&
+        s.revision > Math.max(this.revision, this.idleSnapshotRevision)) {
+      this.idleSnapshotRevision = s.revision;
+      this.stale = false;
+    }
     if (this.early || !s.epoch || s.epoch >= 2 ** 52 || (s.epoch !== this.scanEpoch && s.epoch <= this.lastEpoch)) return;
     const switched = this.scanEpoch !== s.epoch;
     if (switched) {
@@ -1120,6 +1187,7 @@ class AppStore {
     this.hasProgress = false;
     this.analysisPhase = 'pending';
     this.revision = 0;
+    this.idleSnapshotRevision = 0;
     this.seenPaths.clear();this.observedRevision=0;
     this.storeRevision = 0;
     this.analysisStale = false;
@@ -1136,6 +1204,7 @@ class AppStore {
     this.explorerSelected = null;
     this.closeFilePreview();
     this.analysisRun = null;
+    this.analysisBusy = false;
     resetSizes();
     resetListings();
     this.nodeByPath = new Map();
@@ -1329,8 +1398,15 @@ class AppStore {
     if (event.epoch !== this.scanEpoch || event.revision <= this.revision || event.storeRevision < this.storeRevision) return;
     if (event.scope && (event.scope.epoch !== event.epoch || event.scope.root !== this.scopePath)) return;
     const verification = event.verification;
-    if (!event.epoch && (this.scanning || (verification &&
-        (verification.ticket !== this.focusTicket || verification.path !== this.explorerPath)))) return;
+    if (!event.epoch && this.scanning) return;
+    if (!event.epoch && verification &&
+        (verification.ticket !== this.focusTicket || verification.path !== this.explorerPath)) {
+      // The old focus cannot certify this view. Its watcher cursor and busy
+      // flag are global, though, and must still pair with fs://stale.
+      this.revision = event.revision;
+      this.stale = event.stale;
+      return;
+    }
     if (verification && !event.epoch) {
       this.verifiedTicket = verification.complete ? verification.ticket : -1;
       this.explorerUnverified = true;
@@ -1345,9 +1421,9 @@ class AppStore {
       this.routineSuggestions = [];
     }
     const gap = event.revision !== this.revision + 1;
-    if (event.epoch && event.changedDirs && !this.analysisStale) {
+    if (event.changedDirs && (event.epoch ? !this.analysisStale : !verification)) {
       this.noteChanges(event.changedDirs);
-      if (gap) this.changeGap = true;
+      if (event.epoch && gap) this.changeGap = true;
     }
     this.revision = event.revision;
     this.stale = event.stale;
@@ -1665,9 +1741,17 @@ class AppStore {
 
   /** Open a directory without requiring a scan (home when no path is given). */
   async openExplorer(path?: string, live = false, force=false) {
+    const startPath = path ?? this.currentNode?.path ?? '';
+    if (this.pendingRetryTimer && (startPath !== this.pendingRetryPath || live)) {
+      clearTimeout(this.pendingRetryTimer);
+      this.pendingRetryTimer = null;
+    }
+    if (!live || startPath !== this.pendingRetryPath) {
+      this.pendingRetries = 0;
+      this.pendingRetryPath = startPath;
+    }
     const seq = ++this.explorerSeq;
     this.previewSeq++;
-    const startPath = path ?? this.currentNode?.path ?? '';
     if (startPath && (!live || force)) this.focusExplorer(startPath);
     if (live && (this.explorerAi.loading || this.explorerQuality === 'rejected')) {
       this.explorerAi = { loading: false, error: '', summary: '', items: {} };
@@ -1776,19 +1860,21 @@ class AppStore {
     const scanOwnsPath = this.scanning && this.scopePath && pathIsWithin(resolved, this.scopePath);
     if (pending && !scanOwnsPath) {
       // The fetch may finish before the listener is registered (for example
-      // when the last tab is restored during startup). Poll the Store a few
-      // times instead of leaving the spinner stuck on a missed event.
+      // when the last tab is restored during startup). Keep retrying with
+      // bounded exponential backoff; pending listings stay read-only until
+      // the index reports a fresh snapshot.
+      this.pendingRetryPath = resolved;
       if (this.pendingRetryTimer) clearTimeout(this.pendingRetryTimer);
-      if (this.pendingRetries < 12) {
-        this.pendingRetryTimer = setTimeout(() => {
-          this.pendingRetryTimer = null;
-          if (this.explorerPath !== resolved || !this.explorerRightLoading) return;
-          this.pendingRetries += 1;
-          void this.openExplorer(resolved, true);
-        }, 300);
-      }
+      const delay = Math.min(300 * 2 ** Math.min(this.pendingRetries, 4), 4800);
+      this.pendingRetries += 1;
+      this.pendingRetryTimer = setTimeout(() => {
+        this.pendingRetryTimer = null;
+        if (seq !== this.explorerSeq || this.explorerPath !== resolved || !this.explorerRightLoading) return;
+        void this.openExplorer(resolved, true);
+      }, delay);
     } else {
       this.pendingRetries = 0;
+      this.pendingRetryPath = '';
       if (this.pendingRetryTimer) {
         clearTimeout(this.pendingRetryTimer);
         this.pendingRetryTimer = null;
@@ -2147,6 +2233,8 @@ class AppStore {
   /** Ask the backend to analyse the finished scan and adopt the conclusions. */
   /** One analysis at a time: many flows (scan done, schedule, cleanup) ask. */
   private analysisRun: Promise<void> | null = null;
+  /** True while `runAnalysis` may replace `findings` and `selectedIds`. */
+  private analysisBusy = $state(false);
 
   /**
    * Adopt the backend's latest analysis without starting a scan. Home totals
@@ -2158,6 +2246,7 @@ class AppStore {
     if (this.analysisRun) return this.analysisRun;
     const generation = this.generation;
     if (this.analysisPhase !== 'ready') this.analysisPhase = 'analyzing';
+    this.analysisBusy = true;
     this.analysisRun = (async () => {
       try {
         const summary = await analyzeCurrent();
@@ -2183,7 +2272,10 @@ class AppStore {
           this.toastError(t('toast.analyzeFailed', [this.scanError]));
         }
       } finally {
-        if (generation === this.generation) this.analysisRun = null;
+        if (generation === this.generation) {
+          this.analysisRun = null;
+          this.analysisBusy = false;
+        }
       }
     })();
     return this.analysisRun;
@@ -2364,7 +2456,7 @@ class AppStore {
   // ---- deletion ----
 
   async clean(review: Review, permanent: boolean) {
-    if (this.quickView || !review || review.purpose !== 'formal' || !this.matches(review) || (permanent && review.setting !== 'delete') ||
+    if (this.quickView || !review || (review.purpose !== 'formal' && review.purpose !== 'manual') || !this.matches(review) || (permanent && review.setting !== 'delete') ||
         (!permanent && review.items.some(item => !recyclable(item)))) return;
     const targets = review.items;
     const method = permanent ? 'delete' : 'trash';
@@ -2373,8 +2465,13 @@ class AppStore {
     this.scheduledPending = null;
     this.cleanupCancelled = false;
     let results: DeleteResultItem[];
+    // Keep the original plan for the receipt. The backend compares the
+    // submitted revision under the scan gate and refuses a racing change.
+    const submitted = review.purpose === 'manual' && review.epoch === 0
+      ? { ...review, revision: Math.max(this.revision, this.idleSnapshotRevision) }
+      : review;
     try {
-      const response = await cleanPaths(review, permanent);
+      const response = await cleanPaths(submitted, permanent);
       results = response.results;
       if (response.method !== method || !receiptMatches(targets, results)) throw 'err.cleanupInterrupted';
     } catch (error) {
@@ -2447,7 +2544,8 @@ class AppStore {
       }
       void dirSizeDebit(debits);
     }
-    this.selectedIds = new Set(this.canClean ? targets.filter(item => cancelledPaths.has(item.path))
+    const keepCancelled = this.canClean || review.purpose === 'manual';
+    this.selectedIds = new Set(keepCancelled ? targets.filter(item => cancelledPaths.has(item.path))
       .map(item => item.id) : []);
   }
 
@@ -2552,13 +2650,13 @@ class AppStore {
 
   /** Add a node to the deletion queue via the backend user-mark path. */
   async addManualCandidate(node: Node) {
-    if (!this.canClean || !this.eligible(node.path)) return;
+    if (!this.canQueue || !this.queueable(node.path)) return;
     if (!node.deletable) {
       this.toastError(t('toast.noDeletePermission', [nameOf(node.path)]));
       return;
     }
     const existing = this.findingsById.get(node.id);
-    if (existing) {
+    if (existing && existing.safety !== 'keep') {
       const next = new Set(this.selectedIds);
       next.add(existing.id);
       this.selectedIds = next;
@@ -2568,10 +2666,13 @@ class AppStore {
     const generation = this.generation;
     try {
       const finding = await markPath(node.path, node.size || undefined);
-      if (generation !== this.generation || !this.canClean || !this.eligible(finding.path)) return;
+      if (generation !== this.generation || !this.canQueue || !this.queueable(finding.path)) return;
+      const current = this.findings.find(f => f.path === finding.path || f.id === finding.id);
+      if (current && current.safety !== 'keep') return;
       // Append the finding first; rows derive their marked state from it, so
-      // the keyed row flips regardless of snapshot/rebuild timing.
-      this.findings = [...this.findings, finding];
+      // the keyed row flips regardless of snapshot/rebuild timing. A manual
+      // choice replaces an earlier auto `keep` verdict at the same path.
+      this.findings = [...this.findings.filter(f => f.path !== finding.path && f.id !== finding.id), finding];
       const next = new Set(this.selectedIds);
       next.add(finding.id);
       this.selectedIds = next;
@@ -2588,17 +2689,22 @@ class AppStore {
 
   /** One-click add/remove from the Explorer (works for files and folders). */
   async toggleExplorerCandidate(entry: DirEntry) {
-    if (!this.canClean || !this.eligible(entry.path) || entry.quality === 'rejected') return;
+    if (!this.canQueue || !this.queueable(entry.path) || entry.quality === 'rejected') return;
     const existing = this.findingForPath(entry.path);
-    if (existing) {
+    // A changed path can still be queued manually; cleanup stays blocked by
+    // review/clean_paths until a rescan. Only an auto `keep` verdict must not
+    // swallow the explicit manual add — mark_path replaces it with Review.
+    if (existing && existing.safety !== 'keep') {
       this.toggleSelected(existing.id);
       return;
     }
     const generation = this.generation;
     try {
       const finding = await markPath(entry.path, entry.size || undefined);
-      if (generation !== this.generation || !this.canClean || !this.eligible(finding.path) || this.findingForPath(finding.path)) return;
-      this.findings = [...this.findings, finding];
+      if (generation !== this.generation || !this.canQueue || !this.queueable(finding.path)) return;
+      const current = this.findings.find(f => f.path === finding.path || f.id === finding.id);
+      if (current && current.safety !== 'keep') return;
+      this.findings = [...this.findings.filter(f => f.path !== finding.path && f.id !== finding.id), finding];
       const next = new Set(this.selectedIds);
       next.add(finding.id);
       this.selectedIds = next;
@@ -2609,7 +2715,7 @@ class AppStore {
   }
 
   toggleSelected(id: string) {
-    if (!this.canClean) return;
+    if (!this.canQueue) return;
     const next = new Set(this.selectedIds);
     const wasSelected = next.has(id);
     if (wasSelected) next.delete(id);
