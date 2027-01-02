@@ -143,9 +143,7 @@ impl FolderIndex {
         let Some(db) = self.db() else {
             return Ok(None);
         };
-        // Wait before taking the spill gate or sending a writer barrier so
-        // ordinary reads can continue on the previous WAL snapshot.
-        if !self.is_spilled() || !db.wait_for_migration() {
+        if !self.is_spilled() {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let Some(path) = db.path.as_ref() else {
@@ -172,10 +170,10 @@ impl FolderIndex {
         // leaves. Only actual parents need to fetch their previous set.
         let parents = keys(
             "SELECT p.path FROM nodes p
-             JOIN (SELECT DISTINCT parent_id FROM nodes WHERE parent_id IS NOT NULL) x
+             JOIN (SELECT DISTINCT parent_id FROM entries WHERE parent_id IS NOT NULL) x
                ON x.parent_id = p.id
              UNION ALL
-             SELECT DISTINCT parent_path FROM nodes WHERE parent_path IS NOT NULL",
+             SELECT DISTINCT parent_path FROM entries WHERE parent_path IS NOT NULL",
         )?;
         let live = keys("SELECT path FROM live")?;
         let metrics = ScanMetrics {
@@ -221,9 +219,11 @@ impl ScanWrite<'_> {
                 let parent = Path::new(path).parent().and_then(Path::to_str);
                 self.conn
                     .prepare_cached(
-                        "INSERT OR IGNORE INTO nodes(path,parent_id,parent_path,is_dir)
+                        "INSERT INTO entries(path,parent_id,parent_path,is_dir)
                      SELECT ?1,id,CASE WHEN id IS NULL THEN ?2 END,1
-                     FROM (SELECT (SELECT id FROM nodes WHERE path=?2) AS id)",
+                     FROM (SELECT (SELECT id FROM nodes WHERE path=?2) AS id) WHERE 1
+                     ON CONFLICT(path) DO UPDATE SET parent_id=excluded.parent_id,
+                       parent_path=excluded.parent_path,is_dir=1 WHERE entries.is_dir IS NULL",
                     )?
                     .execute(params![path, parent])?;
                 self.metrics.writes += 1;
@@ -252,7 +252,9 @@ impl ScanWrite<'_> {
         let mut dirs = HashSet::new();
         if dir.dir_count != 0 {
             let mut insert = self.conn.prepare_cached(
-                "INSERT OR IGNORE INTO nodes(path,parent_id,parent_path,is_dir) VALUES(?1,?2,NULL,1)",
+                "INSERT INTO entries(path,parent_id,parent_path,is_dir) VALUES(?1,?2,NULL,1)
+                 ON CONFLICT(path) DO UPDATE SET parent_id=excluded.parent_id,is_dir=1
+                 WHERE entries.is_dir IS NULL",
             )?;
 
             for e in &dir.entries {
@@ -329,11 +331,11 @@ impl ScanWrite<'_> {
             if page.more {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files,signature)
+            self.conn.prepare_cached("INSERT INTO entries(path,size,exact,verified,at_ms,direct_files,signature)
              VALUES(?1,?2,?3,?3,?4,?5,?6) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,direct_files=excluded.direct_files,signature=excluded.signature")?
              .execute(params![path,size,exact,self.now,page.direct,exact.then_some(page.signature as i64)])?;
         } else {
-            self.conn.prepare_cached("INSERT INTO sizes(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,signature=NULL")?.execute(params![path,size,exact,self.now])?;
+            self.conn.prepare_cached("INSERT INTO entries(path,size,exact,verified,at_ms,direct_files) VALUES(?1,?2,?3,?3,?4,0) ON CONFLICT(path) DO UPDATE SET size=excluded.size,exact=excluded.exact,verified=excluded.verified,at_ms=excluded.at_ms,signature=NULL")?.execute(params![path,size,exact,self.now])?;
         }
         self.metrics.writes += 1;
         self.metrics.write_ns += start.elapsed().as_nanos() as u64;
@@ -350,8 +352,7 @@ impl ScanWrite<'_> {
         if self.pending.remove(path).is_some_and(|p| p.more) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        self.conn
-            .execute("DELETE FROM sizes WHERE path=?1", [path])?;
+        crate::folder_db::forget_size(&self.conn, path)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO live(path,revision,at_ms,rejected) VALUES(?1,?2,?3,1)",
             params![path, self.index.revision() + 1, self.now],
@@ -558,7 +559,7 @@ mod tests {
         let i = open(&path);
         let c = Connection::open(&path).unwrap();
         let p = "/test/a";
-        c.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON sizes WHEN new.path='/test/a' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        c.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON entries WHEN new.size IS NOT NULL AND new.path='/test/a' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
         for paged in [false, true] {
             let mut w = i.begin_scan().unwrap().unwrap();
             let mut d = listing(p);
@@ -661,7 +662,7 @@ mod tests {
         // corresponding measurement was never verified.
         for exact in [false, true] {
             sql.execute(
-                "UPDATE sizes SET exact=?1,verified=0,signature=123 WHERE path='/'",
+                "UPDATE entries SET exact=?1,verified=0,signature=123 WHERE path='/'",
                 [exact],
             )
             .unwrap();
@@ -707,7 +708,7 @@ mod tests {
         }
         w.finish().unwrap();
         let sql = Connection::open(&db).unwrap();
-        sql.execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON sizes WHEN NEW.path='/' BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+        sql.execute_batch("CREATE TRIGGER fail BEFORE UPDATE OF size ON entries WHEN NEW.path='/' BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
         let leaf = |size| {
             let mut w = i.begin_scan()?.unwrap();
             w.listed(&listing("/a/b"))?;
@@ -799,7 +800,9 @@ mod tests {
         {
             let c = Connection::open(&db).unwrap();
             c.execute_batch(
-                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
+                "INSERT INTO entries(path,size,exact,verified,at_ms,direct_files,signature)
+                     VALUES('/a',30,1,1,1,10,123),('/a/current',20,1,1,1,20,456);
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
                  INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/b/old',1,NULL,1,1);",
             )
             .unwrap();
@@ -837,6 +840,21 @@ mod tests {
             )
             .unwrap()
         };
+        // Both paths had size-only rows before the scan. A new listing
+        // creates the edge, and rejection clears every piece of size proof.
+        assert_eq!(index.size("/a").size, Some(0));
+        assert_eq!(index.size("/a/current").size, None);
+        assert_eq!(index.children("/a")[0].path, "/a/current");
+        let cleared: bool = c
+            .query_row(
+                "SELECT size IS NULL AND exact IS NULL AND verified IS NULL
+                        AND at_ms IS NULL AND direct_files=0 AND signature IS NULL
+                 FROM entries WHERE path='/a/current'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(cleared);
         assert_eq!(rejected("/a/old"), 0, "stale rejected row under scope goes");
         assert_eq!(
             rejected("/a/current"),

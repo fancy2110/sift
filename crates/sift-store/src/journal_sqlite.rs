@@ -92,6 +92,11 @@ impl SqliteScanJournal {
 
     fn with_conn(mut conn: rusqlite::Connection) -> rusqlite::Result<Self> {
         init_schema(&mut conn)?;
+        // No continuity cursor survives a restart. Never expose an earlier
+        // session, even if the reset fails and the caller must scan without us.
+        let tx = conn.transaction()?;
+        tx.execute_batch("DELETE FROM dirs; DELETE FROM scans;")?;
+        tx.commit()?;
         let (cmd, rx) = channel::<WriterMsg>();
         let stats = Arc::<WriterStats>::default();
         let writer_stats = Arc::clone(&stats);
@@ -103,7 +108,7 @@ impl SqliteScanJournal {
     }
 
     /// Number of background write failures since opening. A non-zero count
-    /// means some resume data is missing and the disk may be failing.
+    /// means some scan diagnostics are missing and the disk may be failing.
     pub fn failed_write_count(&self) -> u64 {
         self.stats.failed_writes.load(Ordering::SeqCst)
     }
@@ -121,19 +126,8 @@ impl SqliteScanJournal {
 /// Own the connection until every sender disconnects (or a shutdown arrives).
 /// Each pass applies all currently queued messages in one transaction.
 fn writer_loop(conn: &rusqlite::Connection, rx: &Receiver<WriterMsg>, stats: &WriterStats) {
-    // No durable continuity cursor is available after a reopen. Clear even
-    // the latest interrupted root and any orphan rows before accepting a new
-    // scan. Reclaim in a separate transaction so a queued Begin cannot be
-    // included in the VACUUM. A synchronous Load also waits for this step.
-    let clear = || -> rusqlite::Result<()> {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute_batch("DELETE FROM dirs; DELETE FROM scans;")?;
-        tx.commit()
-    };
-    match clear() {
-        Ok(()) => reclaim_after_complete(conn, OPEN_RECLAIM_THRESHOLD_BYTES),
-        Err(err) => record_write_error(stats, "clear stale journal", err),
-    }
+    // Reclaim before the first Begin so the new scan is never vacuumed.
+    reclaim_after_complete(conn, OPEN_RECLAIM_THRESHOLD_BYTES);
     while let Ok(first) = rx.recv() {
         let mut batch = Vec::with_capacity(MAX_DRAIN.min(64));
         batch.push(first);
@@ -826,6 +820,27 @@ mod tests {
         assert!(restored.dirs.is_empty());
         assert_eq!(journal.failed_write_count(), 0);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_failed_reset_cannot_expose_an_old_session() {
+        let scratch = tempfile::tempdir().unwrap();
+        let db = scratch.path().join("journal.db");
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        init_schema(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO scans(root) VALUES('/old');
+             CREATE TRIGGER fail BEFORE DELETE ON scans
+             BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        )
+        .unwrap();
+        assert!(SqliteScanJournal::open(&db).is_err());
+        conn.execute_batch("DROP TRIGGER fail").unwrap();
+        let _journal = SqliteScanJournal::open(&db).unwrap();
+        let roots: i64 = conn
+            .query_row("SELECT count(*) FROM scans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(roots, 0);
     }
 
     #[test]

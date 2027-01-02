@@ -73,34 +73,23 @@ impl StorePaths {
         self.root.join("environment.json")
     }
 
-    /// SQLite database holding resumable scan metadata.
+    /// Current scan diagnostics. Old sessions are discarded when opened.
     pub fn scan_journal(&self) -> PathBuf {
         self.root.join("scan-journal.sqlite")
     }
 
-    /// SQLite runtime index for the folder tree (nodes + sizes). Built when a
-    /// scan's index is spilled; preferred over the snapshot at startup so a
-    /// full-volume tree does not have to be re-materialized in memory.
+    /// Rebuildable folder tree, measurements and watcher observations.
     pub fn folder_index_db(&self) -> PathBuf {
         self.root.join("folder-index.sqlite")
     }
 
-    /// Compact, compressed snapshot of the Store’s file tree/listings/sizes.
-    ///
-    /// Legacy recovery source: since the index is served from SQLite
-    /// continuously, snapshots are no longer rewritten while spilled and are
-    /// only read when the SQLite index is empty/unusable. A populated index
-    /// removes a leftover snapshot at startup because it would stay stale
-    /// forever (observed at ~175 MiB) and is not the live read model.
+    /// Obsolete compressed tree. A working index removes this even when
+    /// empty so a reset cannot revive old measurements.
     pub fn tree_snapshot(&self) -> PathBuf {
         self.root.join("tree.snapshot.gz")
     }
 
-    /// A stale pre-spill dump written by a long-gone build. Nothing reads the
-    /// `.oversized` variant anymore; at ~700 MiB on a full-volume scan it is
-    /// pure disk waste, so startup removes it. The live artifact is
-    /// [`Self::tree_snapshot`] (the SQLite runtime index is the primary
-    /// store; `size-tree.json` itself is only removed after a restore).
+    /// Obsolete oversized pre-spill dump, removed on startup.
     pub fn legacy_oversized_tree(&self) -> PathBuf {
         self.root.join("size-tree.json.oversized")
     }

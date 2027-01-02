@@ -541,8 +541,8 @@ impl ScanManager {
         self.last_root.lock().unwrap().clone()
     }
 
-    /// The durable scan journal, opened on first use. A failure to open it
-    /// yields `None`, and the caller runs a plain (non-resumable) scan.
+    /// Session diagnostics are opened on first use. A failed open or reset
+    /// falls back to a plain scan.
     fn journal(&self) -> Option<Arc<SqliteScanJournal>> {
         let mut guard = self.journal.lock().unwrap();
         if let Some(journal) = guard.as_ref() {
@@ -570,7 +570,7 @@ impl ScanManager {
 ///
 /// Async and off-loaded to a blocking-task thread on purpose. The start path
 /// refreshes every disk (`free_space`, which can block on a hung network
-/// mount) and opens the SQLite journal on first use. Its writer clears
+/// mount) and opens the SQLite journal on first use. Opening clears
 /// interrupted sessions on open because no continuous event cursor is
 /// available to validate a restored tree. Tauri runs a
 /// synchronous command on the platform main thread, so starting inline froze
