@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
@@ -13,7 +16,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 12
 
       - uses: actions/setup-node@v4
         with:
@@ -33,7 +36,44 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - name: Rust check and tests
+      - name: Rust check and workspace tests
         run: |
           cargo check --workspace
-          cargo test --workspace --no-run
+          cargo test --workspace --quiet
+
+      - name: Build unsigned NSIS installer
+        run: pnpm tauri build --bundles nsis
+
+      - name: Verify NSIS installer exists and is non-empty
+        id: installer
+        shell: pwsh
+        run: |
+          $config = Get-Content .\src-tauri\tauri.conf.json -Raw | ConvertFrom-Json
+          $expectedName = "$($config.productName)_$($config.version)_x64-setup.exe"
+          $bundleDirectories = @(
+            (Join-Path $env:GITHUB_WORKSPACE "target\release\bundle\nsis"),
+            (Join-Path $env:GITHUB_WORKSPACE "src-tauri\target\release\bundle\nsis")
+          )
+          $installers = @()
+          foreach ($directory in $bundleDirectories) {
+            if (Test-Path $directory) {
+              $installers += Get-ChildItem -Path $directory -File -Filter $expectedName
+            }
+          }
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one $expectedName under the NSIS bundle directories, found $($installers.Count)."
+          }
+          $installer = $installers[0]
+          if ($installer.Length -le 0) {
+            throw "NSIS installer is empty: $($installer.FullName)"
+          }
+          Write-Host "Verified NSIS installer: $($installer.FullName) ($($installer.Length) bytes)"
+          "installer_path=$($installer.FullName)" >> $env:GITHUB_OUTPUT
+
+      - name: Retain NSIS installer as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-nsis-pr-check-${{ github.sha }}
+          path: ${{ steps.installer.outputs.installer_path }}
+          if-no-files-found: error
+          retention-days: 7

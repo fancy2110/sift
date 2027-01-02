@@ -1415,6 +1415,56 @@ struct PruneCounts {
     live: u64,
 }
 
+/// Give Windows paths one separator spelling before doing string-boundary
+/// checks in SQLite. Packed listings use `/`, while `Path::join` uses `\\`;
+/// both spellings name the same path on Windows. On Unix, a backslash is a
+/// legal filename character and must remain untouched.
+pub(crate) fn normalize_scope_path(path: &str) -> String {
+    if cfg!(windows) {
+        let normalized = path.replace('/', "\\");
+        let bytes = normalized.as_bytes();
+        let is_drive_root = bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if normalized == "\\" || is_drive_root {
+            normalized
+        } else {
+            normalized.trim_end_matches('\\').to_owned()
+        }
+    } else {
+        path.to_owned()
+    }
+}
+
+pub(crate) fn scope_path_prefix(root: &str) -> String {
+    let normalized = normalize_scope_path(root);
+    let separator = if cfg!(windows) { '\\' } else { '/' };
+    format!("{}{}", normalized.trim_end_matches(separator), separator)
+}
+
+fn path_key_expression(column: &str) -> String {
+    if cfg!(windows) {
+        let replaced = format!("replace({column},'/',char(92))");
+        format!(
+            "CASE WHEN {replaced}=char(92)\n\
+             OR (length({replaced})=3 AND substr({replaced},1,1) GLOB '[A-Za-z]'\n\
+                 AND substr({replaced},2,1)=':' AND substr({replaced},3,1)=char(92))\n\
+             THEN {replaced} ELSE rtrim({replaced},char(92)) END"
+        )
+    } else {
+        column.to_owned()
+    }
+}
+
+fn live_dangling_sql() -> String {
+    format!(
+        "DELETE FROM live WHERE rejected=0\n\
+         AND NOT EXISTS (SELECT 1 FROM live_node_keys k WHERE k.path_key = {})",
+        path_key_expression("live.path")
+    )
+}
+
 /// Remove rows that are no longer part of the active index: paths outside the
 /// recorded scan scope (plus its ancestors), unreachable/orphan subtrees,
 /// size rows with no node, and watcher listings older than [`LIVE_LISTING_TTL_MS`].
@@ -1447,11 +1497,12 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
          DELETE FROM keep_ancestors;",
     )?;
     if let Some(root) = &scope {
+        let normalized_root = normalize_scope_path(root);
         {
             let mut insert = tx.prepare("INSERT OR IGNORE INTO keep_ancestors VALUES(?1)")?;
             for ancestor in std::path::Path::new(root).ancestors() {
                 if let Some(path) = ancestor.to_str() {
-                    insert.execute([path])?;
+                    insert.execute([normalize_scope_path(path)])?;
                 }
             }
         }
@@ -1462,16 +1513,26 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
             )?;
         }
         let is_fs_root = std::path::Path::new(root).parent().is_none();
-        let prior_root = meta_value(&tx, "pruned_root");
-        let scope_changed = prior_root.as_deref() != Some(root.as_str());
+        let prior_root = meta_value(&tx, "pruned_root").map(|path| normalize_scope_path(&path));
+        let scope_changed = prior_root.as_deref() != Some(normalized_root.as_str());
         if !is_fs_root && scope_changed {
-            let trimmed = root.trim_end_matches(std::path::MAIN_SEPARATOR);
-            let prefix = format!("{trimmed}{}", std::path::MAIN_SEPARATOR);
-            let prefix_len = prefix.chars().count() as i64;
+            // Normalize both the indexed path and the scope to Windows
+            // separators, so mixed spellings at any path depth still share
+            // one component boundary. Keep the Unix comparison byte-for-byte
+            // so a literal backslash filename is never treated as a child.
+            let prefix = scope_path_prefix(root);
+            let path_expr = path_key_expression("path");
+            let keep = format!(
+                "({path_expr} IN (SELECT path FROM keep_ancestors)\n\
+                 OR substr({path_expr},1,?1) = ?2)"
+            );
+            let scope_params = vec![
+                rusqlite::types::Value::Integer(prefix.chars().count() as i64),
+                rusqlite::types::Value::Text(prefix),
+            ];
             // A surviving in-scope node whose parent is out of scope keeps
             // its parent path as a parent_path edge before the parent row is
             // deleted (v5 kept the parent text verbatim).
-            let keep = "(path IN (SELECT path FROM keep_ancestors) OR substr(path,1,?1) = ?2)";
             tx.execute(
                 &format!(
                     "UPDATE entries SET parent_path=(SELECT p.path FROM nodes p WHERE p.id=entries.parent_id),\n\
@@ -1479,29 +1540,29 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
                      WHERE parent_id IS NOT NULL AND {keep}\n\
                        AND parent_id IN (SELECT id FROM nodes WHERE NOT {keep})"
                 ),
-                rusqlite::params![prefix_len, prefix],
+                rusqlite::params_from_iter(scope_params.clone()),
             )?;
             let outside = format!("NOT {keep}");
             let (nodes, sizes) = tx.query_row(
                 &format!("SELECT count(is_dir),count(size) FROM entries WHERE {outside}"),
-                rusqlite::params![prefix_len, prefix],
+                rusqlite::params_from_iter(scope_params.clone()),
                 |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
             )?;
             counts.nodes += nodes;
             counts.sizes += sizes;
             counts.live += tx.execute(
                 &format!("DELETE FROM live WHERE {outside}"),
-                rusqlite::params![prefix_len, prefix],
+                rusqlite::params_from_iter(scope_params.clone()),
             )? as u64;
             tx.execute(
                 &format!("DELETE FROM entries WHERE {outside}"),
-                rusqlite::params![prefix_len, prefix],
+                rusqlite::params_from_iter(scope_params.clone()),
             )?;
         }
         if scope_changed {
             tx.execute(
                 "INSERT INTO meta(key,value) VALUES('pruned_root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [root],
+                [normalized_root],
             )?;
         }
         // The full structural audit (sizes without nodes, missing-parent
@@ -1512,58 +1573,95 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
         if full_cleanup {
             // Size rows with no node left (and not an ancestor kept for totals)
             // are stale leftovers; they cannot answer a node/children query.
+            let entry_path_key = path_key_expression("path");
             counts.sizes += tx.execute(
-                "DELETE FROM entries WHERE is_dir IS NULL AND path NOT IN (SELECT path FROM keep_ancestors)",
-                [],
-            )? as u64;
-            // Drop unreachable subtrees: nodes whose parent row is missing
-            // (plus all their descendants). Legacy scans/deletes could leave
-            // these orphaned outside any root chain.
-            tx.execute_batch(
-                "CREATE TEMP TABLE IF NOT EXISTS prune_paths(path TEXT PRIMARY KEY) WITHOUT ROWID;\n\
-                 DELETE FROM prune_paths;",
-            )?;
-            let orphan_cond = "(n.parent_id IS NOT NULL OR n.parent_path IS NOT NULL)\n\
-                 AND NOT (\n\
-                     (n.parent_id IS NOT NULL\n\
-                       AND EXISTS (SELECT 1 FROM nodes p WHERE p.id = n.parent_id))\n\
-                     OR (n.parent_path IS NOT NULL\n\
-                       AND EXISTS (SELECT 1 FROM nodes p WHERE p.path = n.parent_path)))";
-            let any_orphan: bool = tx.query_row(
                 &format!(
-                    "SELECT EXISTS(\n\
-                         SELECT 1 FROM nodes n WHERE {orphan_cond}\n\
-                           AND n.path NOT IN (SELECT path FROM keep_ancestors))"
+                    "DELETE FROM entries WHERE is_dir IS NULL AND {entry_path_key} NOT IN (SELECT path FROM keep_ancestors)"
                 ),
                 [],
-                |row| row.get::<_, i64>(0),
-            )? != 0;
-            if any_orphan {
+            )? as u64;
+            // Compute reachability by row ID while using normalized path keys
+            // only for parent_path and alias edges. Deleting by path key would
+            // remove every spelling of one Windows path, including reachable
+            // rows written by a later scan.
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS cleanup_node_keys(\n\
+                     id INTEGER PRIMARY KEY, path_key TEXT NOT NULL, parent_id INTEGER, parent_key TEXT\n\
+                 );\n\
+                 CREATE INDEX IF NOT EXISTS cleanup_node_keys_path ON cleanup_node_keys(path_key);\n\
+                 CREATE INDEX IF NOT EXISTS cleanup_node_keys_parent_id ON cleanup_node_keys(parent_id);\n\
+                 CREATE INDEX IF NOT EXISTS cleanup_node_keys_parent_path ON cleanup_node_keys(parent_key);\n\
+                 CREATE TEMP TABLE IF NOT EXISTS reachable_node_ids(id INTEGER PRIMARY KEY);\n\
+                 CREATE TEMP TABLE IF NOT EXISTS prune_node_ids(id INTEGER PRIMARY KEY);\n\
+                 DELETE FROM cleanup_node_keys;\n\
+                 DELETE FROM reachable_node_ids;\n\
+                 DELETE FROM prune_node_ids;",
+            )?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO cleanup_node_keys(id,path_key,parent_id,parent_key)\n\
+                     SELECT n.id,{},n.parent_id,{} FROM nodes n",
+                    path_key_expression("n.path"),
+                    path_key_expression("n.parent_path")
+                ),
+                [],
+            )?;
+            // A row is a reachability anchor if it is on the active scan root's
+            // ancestor chain or is a legacy parentless root. Alias rows then
+            // inherit reachability in both directions so a later spelling
+            // cannot make its earlier row, subtree, or rejection look orphaned.
+            tx.execute(
+                &format!(
+                    "WITH RECURSIVE reachable(id,path_key) AS (\n\
+                         SELECT k.id,k.path_key FROM cleanup_node_keys k\n\
+                         WHERE k.path_key IN (SELECT path FROM keep_ancestors)\n\
+                            OR (k.parent_id IS NULL AND k.parent_key IS NULL)\n\
+                         UNION\n\
+                         SELECT child.id,child.path_key FROM cleanup_node_keys child\n\
+                           JOIN reachable parent ON child.parent_id=parent.id\n\
+                         UNION\n\
+                         SELECT child.id,child.path_key FROM cleanup_node_keys child\n\
+                           JOIN reachable parent ON child.parent_key=parent.path_key\n\
+                         UNION\n\
+                         SELECT alias.id,alias.path_key FROM cleanup_node_keys alias\n\
+                           JOIN reachable parent ON alias.path_key=parent.path_key\n\
+                     )\n\
+                     INSERT OR IGNORE INTO reachable_node_ids SELECT id FROM reachable"
+                ),
+                [],
+            )?;
+            let orphan_rows: u64 = tx.query_row(
+                "SELECT count(*) FROM cleanup_node_keys k\n\
+                 WHERE NOT EXISTS(SELECT 1 FROM reachable_node_ids r WHERE r.id=k.id)",
+                [],
+                |row| row.get(0),
+            )?;
+            if orphan_rows > 0 {
                 tx.execute(
-                    &format!(
-                        "WITH RECURSIVE down(id, path) AS (\n\
-                             SELECT n.id, n.path FROM nodes n WHERE {orphan_cond}\n\
-                               AND n.path NOT IN (SELECT path FROM keep_ancestors)\n\
-                             UNION\n\
-                             SELECT n.id, n.path FROM nodes n JOIN down d ON n.parent_id = d.id\n\
-                             UNION\n\
-                             SELECT n.id, n.path FROM nodes n JOIN down d ON n.parent_path = d.path\n\
-                         )\n\
-                         INSERT OR IGNORE INTO prune_paths SELECT path FROM down"
-                    ),
+                    "INSERT INTO prune_node_ids\n\
+                     SELECT k.id FROM cleanup_node_keys k\n\
+                     WHERE NOT EXISTS(SELECT 1 FROM reachable_node_ids r WHERE r.id=k.id)",
                     [],
                 )?;
+                let path_key = path_key_expression("live.path");
                 let orphan_live = tx.execute(
-                    "DELETE FROM live WHERE path IN (SELECT path FROM prune_paths)",
+                    &format!(
+                        "DELETE FROM live WHERE EXISTS(\n\
+                             SELECT 1 FROM cleanup_node_keys k JOIN prune_node_ids p ON p.id=k.id\n\
+                             WHERE k.path_key={path_key})\n\
+                         AND NOT EXISTS(\n\
+                             SELECT 1 FROM cleanup_node_keys k JOIN reachable_node_ids r ON r.id=k.id\n\
+                             WHERE k.path_key={path_key})"
+                    ),
                     [],
                 )? as u64;
                 let orphan_sizes: u64 = tx.query_row(
-                    "SELECT count(size) FROM entries WHERE path IN (SELECT path FROM prune_paths)",
+                    "SELECT count(e.size) FROM entries e JOIN prune_node_ids p ON p.id=e.id",
                     [],
-                    |r| r.get(0),
+                    |row| row.get(0),
                 )?;
                 let orphan_nodes = tx.execute(
-                    "DELETE FROM entries WHERE path IN (SELECT path FROM prune_paths)",
+                    "DELETE FROM entries WHERE id IN (SELECT id FROM prune_node_ids)",
                     [],
                 )? as u64;
                 counts.live += orphan_live;
@@ -1582,11 +1680,18 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
     let live_cutoff =
         tx.execute("DELETE FROM live WHERE rejected=0 AND at_ms < ?1", [cutoff])? as u64;
     let live_dangling = if scope.is_some() {
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS live_node_keys(path_key TEXT PRIMARY KEY) WITHOUT ROWID;\n\
+             DELETE FROM live_node_keys;",
+        )?;
         tx.execute(
-            "DELETE FROM live WHERE rejected=0\n\
-             AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.path = live.path)",
+            &format!(
+                "INSERT OR IGNORE INTO live_node_keys SELECT {} FROM nodes n",
+                path_key_expression("n.path")
+            ),
             [],
-        )? as u64
+        )?;
+        tx.execute(&live_dangling_sql(), [])? as u64
     } else {
         0
     };
@@ -2367,6 +2472,29 @@ fn stage_sizes(tx: &rusqlite::Transaction<'_>, rows: &[SizeRow]) -> rusqlite::Re
 mod tests {
     use super::*;
 
+    #[test]
+    fn live_dangling_cleanup_uses_indexed_temp_path_keys() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE live(path TEXT PRIMARY KEY, rejected INTEGER NOT NULL);\n\
+             CREATE TEMP TABLE live_node_keys(path_key TEXT PRIMARY KEY) WITHOUT ROWID;",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", live_dangling_sql()))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("SEARCH k USING PRIMARY KEY")),
+            "live dangling query must perform indexed key lookups, got {plan:?}"
+        );
+    }
+
     fn node(path: &str, parent: Option<&str>) -> NodeRow {
         NodeRow {
             path: path.to_string(),
@@ -2834,7 +2962,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let db_path = scratch.path().join("index.sqlite");
         let db = FolderDb::open(&db_path).unwrap();
-        db.upsert_nodes(vec![
+        let mut nodes = vec![
             node("/", None),
             node("/a", Some("/")),
             node("/a/keep", Some("/a")),
@@ -2842,8 +2970,8 @@ mod tests {
             node("/a/orphan/child", Some("/a/orphan")),
             node("/b", Some("/")),
             node("/b/old", Some("/b")),
-        ]);
-        db.upsert_sizes(vec![
+        ];
+        let mut sizes = vec![
             size("/", 1),
             size("/a", 2),
             size("/a/keep", 3),
@@ -2852,7 +2980,24 @@ mod tests {
             size("/b", 6),
             size("/b/old", 7),
             size("/stale-no-node", 9),
-        ]);
+        ];
+        #[cfg(windows)]
+        {
+            // Path::join can emit a backslash under a slash-prefixed root.
+            nodes.push(node("/a\\native-separator", Some("/a")));
+            sizes.push(size("/a\\native-separator", 8));
+        }
+        #[cfg(not(windows))]
+        {
+            // A backslash after the root name is a literal Unix filename
+            // character, not a descendant separator.
+            nodes.push(node("/a\\sibling", Some("/")));
+            sizes.push(size("/a\\sibling", 8));
+            nodes.push(node("/a/with\\backslash", Some("/a")));
+            sizes.push(size("/a/with\\backslash", 10));
+        }
+        db.upsert_nodes(nodes);
+        db.upsert_sizes(sizes);
         assert!(db.commit_pending());
         // Simulate an upgraded index: scope root recorded, but no structural
         // prune stamp yet. Live rows cover kept/rejected/expired/out-of-scope.
@@ -2875,13 +3020,36 @@ mod tests {
         assert!(report.prune_applied);
         assert!(report.vacuumed);
         assert_eq!(report.freelist_count, 0);
-        assert_eq!(report.pruned_nodes, 4, "/b, /b/old, orphan + child");
         assert_eq!(
-            report.pruned_sizes, 5,
-            "/b, /b/old, orphan + child, size with no node"
+            report.pruned_nodes,
+            if cfg!(windows) { 4 } else { 5 },
+            "out-of-scope nodes and orphan + child"
+        );
+        assert_eq!(
+            report.pruned_sizes,
+            if cfg!(windows) { 5 } else { 6 },
+            "pruned out-of-scope, orphan, and stale sizes"
         );
         assert_eq!(report.pruned_live, 2, "/a/expired and /b/old");
         assert!(db.get_node("/a/keep").is_some());
+        #[cfg(windows)]
+        {
+            assert!(db.get_node("/a\\native-separator").is_some());
+            assert_eq!(
+                db.get_size("/a\\native-separator").map(|row| row.size),
+                Some(8)
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(db.get_node("/a\\sibling").is_none());
+            assert!(db.get_size("/a\\sibling").is_none());
+            assert!(db.get_node("/a/with\\backslash").is_some());
+            assert_eq!(
+                db.get_size("/a/with\\backslash").map(|row| row.size),
+                Some(10)
+            );
+        }
         assert!(db.get_node("/").is_some(), "ancestors stay for totals");
         assert!(db.get_node("/a").is_some());
         assert!(db.get_node("/a/orphan").is_none());
@@ -2920,7 +3088,71 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(db.counts(), before);
-        assert_eq!(before, (3, 3)); // "/", "/a", "/a/keep" nodes and sizes
+        assert_eq!(before, (4, 4)); // "/", "/a", and the two kept descendants
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn maintenance_keeps_mixed_separator_descendants_and_drive_ancestors() {
+        let scratch = tempfile::tempdir().unwrap();
+        let db_path = scratch.path().join("index.sqlite");
+        let db = FolderDb::open(&db_path).unwrap();
+        let root = r"C:\dir\sub";
+        db.upsert_nodes(vec![
+            node(r"C:/", None),
+            node("C:/dir", Some("C:/")),
+            node(root, Some("C:/dir")),
+            node("C:/dir/sub/locked", Some(root)),
+            node("C:/dir/submarine", Some("C:/dir")),
+        ]);
+        db.upsert_sizes(vec![
+            size(r"C:/", 1),
+            size("C:/dir", 2),
+            size(root, 3),
+            size("C:/dir/sub/locked", 4),
+            size("C:/dir/submarine", 5),
+        ]);
+        assert!(db.commit_pending());
+        insert_raw(
+            &db_path,
+            &format!(
+                "INSERT INTO meta(key,value) VALUES('root','{root}');\n\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('C:/dir/sub/locked',1,NULL,1,1);\n\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('C:/dir/submarine/old',1,NULL,1,1);"
+            ),
+        );
+
+        let report = db.maintain(true);
+        assert!(report.prune_applied);
+        assert!(db.get_node("C:/").is_some(), "drive root ancestor stays");
+        assert!(
+            db.get_node("C:/dir").is_some(),
+            "mixed-spelling ancestor stays"
+        );
+        assert!(db.get_node(root).is_some());
+        assert!(db.get_node("C:/dir/sub/locked").is_some());
+        assert!(db.get_size("C:/dir/sub/locked").is_some());
+        assert!(db.get_node("C:/dir/submarine").is_none());
+        assert!(db.get_size("C:/dir/submarine").is_none());
+        assert_eq!(
+            live_count(
+                &db_path,
+                "SELECT COUNT(*) FROM live WHERE path='C:/dir/sub/locked' AND rejected=1"
+            ),
+            1,
+            "in-scope rejected evidence stays across separator spellings"
+        );
+        assert_eq!(
+            live_count(
+                &db_path,
+                "SELECT COUNT(*) FROM live WHERE path='C:/dir/submarine/old' AND rejected=1"
+            ),
+            0,
+            "same-prefix sibling is outside the scope"
+        );
+        assert_eq!(normalize_scope_path(r"C:\dir\sub\"), r"C:\dir\sub");
+        assert_eq!(normalize_scope_path("C:/"), r"C:\");
+        assert_eq!(scope_path_prefix(r"C:/"), r"C:\");
     }
 
     #[test]

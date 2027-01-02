@@ -401,12 +401,22 @@ impl ScanWrite<'_> {
                 "INSERT INTO meta(key,value) VALUES('scan_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [self.now.to_string()],
             )?;
-            let trimmed = root.trim_end_matches(std::path::MAIN_SEPARATOR);
-            let prefix = format!("{trimmed}{}", std::path::MAIN_SEPARATOR);
+            let normalized_root = crate::folder_db::normalize_scope_path(root);
+            let scope_prefix = crate::folder_db::scope_path_prefix(root);
+            let scope_params = vec![
+                rusqlite::types::Value::Integer(self.now),
+                rusqlite::types::Value::Text(normalized_root),
+                rusqlite::types::Value::Integer(scope_prefix.chars().count() as i64),
+                rusqlite::types::Value::Text(scope_prefix),
+            ];
+            let scope = if cfg!(windows) {
+                "replace(path,'/','\\')=?2 OR substr(replace(path,'/','\\'),1,?3)=?4"
+            } else {
+                "path=?2 OR substr(path,1,?3)=?4"
+            };
             self.conn.execute(
-                "DELETE FROM live WHERE rejected=1 AND at_ms < ?1\n\
-                 AND (path=?2 OR substr(path,1,?3)=?4)",
-                params![self.now, root, prefix.chars().count() as i64, prefix],
+                &format!("DELETE FROM live WHERE rejected=1 AND at_ms < ?1 AND ({scope})"),
+                rusqlite::params_from_iter(scope_params),
             )?;
         }
         let idx = self.index;
@@ -472,6 +482,355 @@ mod tests {
             vec![],
         )
     }
+
+    #[cfg(windows)]
+    fn assert_first_maintenance_keeps_scan_scope(root: &str) {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        assert!(index.commit_revision());
+
+        let child = Path::new(root).join("kept").to_string_lossy().into_owned();
+        let expired_child = Path::new(root)
+            .join("expired")
+            .to_string_lossy()
+            .into_owned();
+        let denied = Path::new(root).join("denied").to_string_lossy().into_owned();
+        let stale = Path::new(root).join("stale").to_string_lossy().into_owned();
+        let mixed_child = Path::new(root)
+            .join("locked")
+            .to_string_lossy()
+            .into_owned();
+        let mixed_parent = if root.contains('\\') {
+            root.replace('\\', "/")
+        } else {
+            root.replace('/', "\\")
+        };
+        let orphan = Path::new(root).join("orphan").to_string_lossy().into_owned();
+        let orphan_parent_alias = if orphan.contains('\\') {
+            orphan.replace('\\', "/")
+        } else {
+            orphan.replace('/', "\\")
+        };
+        let missing_parent = Path::new(root)
+            .join("missing-parent")
+            .to_string_lossy()
+            .into_owned();
+        let orphan_child = Path::new(&orphan)
+            .join("child")
+            .to_string_lossy()
+            .into_owned();
+        // Same textual prefix, but no separator boundary after the root.
+        let outside = format!("{root}marine");
+        let parent = Path::new(root)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap()
+            .to_owned();
+
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute(
+                "INSERT INTO entries(path,parent_path,is_dir,size,exact,verified,at_ms,direct_files)
+                 VALUES (?1,?2,1,5,1,1,1,0), (?3,?4,1,7,1,1,1,0),
+                        (?5,?6,1,3,1,1,1,0), (?7,NULL,1,11,1,1,1,0)",
+                rusqlite::params![
+                    expired_child,
+                    root,
+                    orphan,
+                    missing_parent,
+                    orphan_child,
+                    orphan_parent_alias,
+                    outside,
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES
+                 (?1,1,NULL,1,0), (?2,1,NULL,1,0), (?3,1,NULL,1,1), (?4,1,NULL,9223372036854775807,1)",
+                rusqlite::params![expired_child, stale, outside, orphan],
+            )
+            .unwrap();
+        }
+
+        let mut root_listing = listing(root);
+        root_listing.dir_count = 2;
+        root_listing.entries.push(sift_core::DirectoryEntry::new(
+            root_listing.key,
+            "kept",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        root_listing.entries.push(sift_core::DirectoryEntry::new(
+            root_listing.key,
+            "expired",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        let mut writer = index.begin_scan().unwrap().unwrap();
+        writer.listed(&root_listing).unwrap();
+        writer.sized(root, 100, true).unwrap();
+        writer.listed(&listing(&child)).unwrap();
+        writer.sized(&child, 40, true).unwrap();
+        writer.reject(&denied).unwrap();
+        writer.finish_for_root(root).unwrap();
+
+        // Keep a valid legacy parent_path edge whose spelling differs from
+        // the root written by this scan. Both strings are the same Windows
+        // path, just as when a previous scan mixed Path::join and packed keys.
+        let mixed_live = crate::folder_db::normalize_scope_path(&mixed_child);
+        let c = Connection::open(&db).unwrap();
+        c.execute(
+            "INSERT INTO entries(path,parent_path,is_dir,size,exact,verified,at_ms,direct_files)
+             VALUES (?1,?2,1,23,1,1,1,0)",
+            rusqlite::params![mixed_child, mixed_parent],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES (?1,1,NULL,?2,0)",
+            rusqlite::params![mixed_live, now_ms()],
+        )
+        .unwrap();
+        drop(c);
+
+        let before = Connection::open(&db).unwrap();
+        let edge: (Option<i64>, Option<String>) = before
+            .query_row(
+                "SELECT parent_id,parent_path FROM entries WHERE path=?1",
+                [root],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(edge, (None, Some(parent)), "scan root has no indexed parent");
+        let prune_version: i64 = before
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key='prune_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(prune_version, 0, "fixture must exercise first maintenance");
+        drop(before);
+
+        let first = index.maintain(false).expect("spilled index");
+        assert!(first.prune_applied);
+        assert!(
+            index.node(root).is_some(),
+            "scan root was pruned: {root:?}"
+        );
+        assert_eq!(index.size(root).size, Some(100), "root size was pruned");
+        assert!(
+            index.node(&child).is_some(),
+            "scan child was pruned: {child:?}"
+        );
+        assert_eq!(index.size(&child).size, Some(40), "child size was pruned");
+        assert!(
+            index.node(&mixed_child).is_some(),
+            "equivalent mixed-separator parent edge was treated as orphan"
+        );
+        assert_eq!(index.size(&mixed_child).size, Some(23));
+
+        let c = Connection::open(&db).unwrap();
+        let rejected = |path: &str| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [path],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let live = |path: &str| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM live WHERE path=?1", [path], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(rejected(&denied), 1, "current rejected path was pruned");
+        assert_eq!(
+            live(&mixed_live),
+            1,
+            "equivalent live listing was treated as dangling"
+        );
+        assert_eq!(live(&stale), 0, "expired in-scope listing must clear");
+        assert_eq!(rejected(&outside), 0, "same-prefix out-of-scope row must clear");
+        assert_eq!(rejected(&orphan), 0, "orphan rejection must clear");
+        assert_eq!(live(&expired_child), 0, "expired listing must clear");
+        assert!(
+            index.node(&expired_child).is_some(),
+            "live expiry keeps node data"
+        );
+        assert!(index.node(&orphan).is_none(), "genuine orphan must clear");
+        assert!(
+            index.node(&orphan_child).is_none(),
+            "orphan descendants must clear"
+        );
+        assert_eq!(index.size(&orphan).size, None, "orphan size must clear");
+        assert_eq!(
+            index.size(&orphan_child).size,
+            None,
+            "orphan descendant size must clear"
+        );
+        assert!(index.node(&outside).is_none(), "same-prefix sibling must clear");
+        assert_eq!(index.size(&outside).size, None, "outside size must clear");
+
+        let second = index.maintain(false).expect("second maintenance");
+        assert!(second.prune_applied);
+        assert_eq!(
+            (second.pruned_nodes, second.pruned_sizes, second.pruned_live),
+            (0, 0, 0),
+            "first-maintenance cleanup must be idempotent"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_non_native_root_with_unindexed_parent() {
+        assert_first_maintenance_keeps_scan_scope("/a");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_native_root_with_unindexed_parent() {
+        assert_first_maintenance_keeps_scan_scope(r"C:\dir\sub");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_forward_slash_root_with_unindexed_parent() {
+        assert_first_maintenance_keeps_scan_scope("C:/dir/sub");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_mixed_slash_root_with_unindexed_parent() {
+        assert_first_maintenance_keeps_scan_scope(r"C:\dir/sub");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_reachable_aliases_after_trailing_root_switch() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        assert!(index.commit_revision());
+
+        let old_root = "C:/dir/sub/current";
+        let root = r"C:\dir\sub\";
+        let current = Path::new(root)
+            .join("current")
+            .to_string_lossy()
+            .into_owned();
+
+        let mut first_scan = index.begin_scan().unwrap().unwrap();
+        first_scan.listed(&listing(old_root)).unwrap();
+        first_scan.sized(old_root, 71, true).unwrap();
+        first_scan.finish_for_root(old_root).unwrap();
+
+        let mut root_listing = listing(root);
+        root_listing.dir_count = 1;
+        root_listing.entries.push(sift_core::DirectoryEntry::new(
+            root_listing.key,
+            "current",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        let mut second_scan = index.begin_scan().unwrap().unwrap();
+        second_scan.listed(&root_listing).unwrap();
+        second_scan.sized(root, 93, true).unwrap();
+        second_scan.reject(&current).unwrap();
+        second_scan.finish_for_root(root).unwrap();
+
+        let before = Connection::open(&db).unwrap();
+        let aliases: i64 = before
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE path IN (?1,?2)",
+                rusqlite::params![old_root, current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(aliases, 2, "both scan spellings exist before maintenance");
+        let rejected_before: i64 = before
+            .query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [&current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rejected_before, 1, "second scan recorded current rejection");
+        let prune_version: i64 = before
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key='prune_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(prune_version, 0, "fixture must exercise first maintenance");
+        drop(before);
+
+        let first_maintenance = index.maintain(false).expect("first maintenance");
+        assert!(first_maintenance.prune_applied);
+        assert_eq!(
+            (
+                first_maintenance.pruned_nodes,
+                first_maintenance.pruned_sizes,
+                first_maintenance.pruned_live,
+            ),
+            (0, 0, 0),
+            "reachable aliases and their current rejection are not cleanup rows"
+        );
+        assert!(index.node(root).is_some(), "trailing-separator root was pruned");
+        assert!(index.node(old_root).is_some(), "reachable old alias was pruned");
+        assert!(index.node(&current).is_some(), "new current node was pruned");
+        assert_eq!(index.size(old_root).size, Some(71), "old alias size was pruned");
+
+        let after = Connection::open(&db).unwrap();
+        let rejected_after: i64 = after
+            .query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [&current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rejected_after, 1, "current rejection was pruned");
+        drop(after);
+
+        drop(index);
+        let reopened = open(&db);
+        assert!(reopened.node(root).is_some(), "root did not survive reopen");
+        assert!(reopened.node(old_root).is_some(), "old alias did not survive reopen");
+        assert!(reopened.node(&current).is_some(), "current did not survive reopen");
+        assert_eq!(reopened.size(old_root).size, Some(71));
+        let second_maintenance = reopened.maintain(false).expect("maintenance after reopen");
+        assert!(second_maintenance.prune_applied);
+        assert_eq!(
+            (
+                second_maintenance.pruned_nodes,
+                second_maintenance.pruned_sizes,
+                second_maintenance.pruned_live,
+            ),
+            (0, 0, 0),
+            "maintenance after reopen must be idempotent"
+        );
+        let reopened_db = Connection::open(&db).unwrap();
+        let rejected_after_reopen: i64 = reopened_db
+            .query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [&current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rejected_after_reopen, 1, "current rejection survived reopen");
+    }
+
     #[test]
     fn bounded_priority_and_no_prefix_on_overflow() {
         let mut warm = Warm::default();
@@ -797,17 +1156,45 @@ mod tests {
         let db = t.path().join("db");
         let index = open(&db);
         assert!(index.commit_revision());
+        let root = if cfg!(windows) {
+            r"C:\dir\a"
+        } else {
+            "/a"
+        };
+        let current = Path::new(root)
+            .join("current")
+            .to_string_lossy()
+            .into_owned();
+        let stale = if cfg!(windows) {
+            "C:/dir/a/old"
+        } else {
+            "/a/old"
+        };
+        let native_separator_stale = if cfg!(windows) {
+            "C:/dir/a\\sibling"
+        } else {
+            "/a\\sibling"
+        };
+        let outside = if cfg!(windows) {
+            "C:/dir/other/old"
+        } else {
+            "/b/old"
+        };
         {
             let c = Connection::open(&db).unwrap();
-            c.execute_batch(
+            c.execute(
                 "INSERT INTO entries(path,size,exact,verified,at_ms,direct_files,signature)
-                     VALUES('/a',30,1,1,1,10,123),('/a/current',20,1,1,1,20,456);
-                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
-                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/b/old',1,NULL,1,1);",
+                 VALUES(?1,30,1,1,1,10,123),(?2,20,1,1,1,20,456)",
+                rusqlite::params![root, current],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES
+                 (?1,1,NULL,1,1), (?2,1,NULL,1,1), (?3,1,NULL,1,1)",
+                rusqlite::params![stale, native_separator_stale, outside],
             )
             .unwrap();
         }
-        let root = "/a";
         let mut page = listing(root);
         page.dir_count = 1;
         page.entries.push(sift_core::DirectoryEntry::new(
@@ -822,7 +1209,7 @@ mod tests {
         let mut w = index.begin_scan().unwrap().unwrap();
         w.listed(&page).unwrap();
         w.sized(root, 0, true).unwrap();
-        w.reject("/a/current").unwrap();
+        w.reject(&current).unwrap();
         w.finish_for_root(root).unwrap();
 
         let c = Connection::open(&db).unwrap();
@@ -830,7 +1217,7 @@ mod tests {
             c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
                 .ok()
         };
-        assert_eq!(meta("root").as_deref(), Some("/a"));
+        assert_eq!(meta("root").as_deref(), Some(root));
         assert!(meta("scan_at").is_some());
         let rejected = |path: &str| -> i64 {
             c.query_row(
@@ -842,31 +1229,84 @@ mod tests {
         };
         // Both paths had size-only rows before the scan. A new listing
         // creates the edge, and rejection clears every piece of size proof.
-        assert_eq!(index.size("/a").size, Some(0));
-        assert_eq!(index.size("/a/current").size, None);
-        assert_eq!(index.children("/a")[0].path, "/a/current");
+        assert_eq!(index.size(root).size, Some(0));
+        assert_eq!(index.size(&current).size, None);
+        assert_eq!(index.children(root)[0].path, current);
         let cleared: bool = c
             .query_row(
                 "SELECT size IS NULL AND exact IS NULL AND verified IS NULL
                         AND at_ms IS NULL AND direct_files=0 AND signature IS NULL
-                 FROM entries WHERE path='/a/current'",
-                [],
+                 FROM entries WHERE path=?1",
+                [current.as_str()],
                 |row| row.get(0),
             )
             .unwrap();
         assert!(cleared);
-        assert_eq!(rejected("/a/old"), 0, "stale rejected row under scope goes");
+        assert_eq!(rejected(stale), 0, "stale rejected row under scope goes");
         assert_eq!(
-            rejected("/a/current"),
+            rejected(native_separator_stale),
+            if cfg!(windows) { 0 } else { 1 },
+            "backslash is a scope separator only on Windows"
+        );
+        assert_eq!(
+            rejected(&current),
             1,
             "a rejection reported by this scan stays"
         );
-        assert_eq!(rejected("/b/old"), 1, "outside scope waits for prune");
+        assert_eq!(rejected(outside), 1, "outside scope waits for prune");
 
         let report = index.maintain(true).expect("spilled index");
         assert!(report.prune_applied);
-        assert_eq!(rejected("/b/old"), 0, "out-of-scope rejected row pruned");
-        assert_eq!(rejected("/a/current"), 1);
-        assert!(index.get_node("/a/current").is_some());
+        assert_eq!(rejected(outside), 0, "out-of-scope rejected row pruned");
+        assert_eq!(rejected(native_separator_stale), 0);
+        assert_eq!(
+            rejected(&current),
+            1,
+            "current scan path: {current:?}; scope root: {root:?}"
+        );
+        assert!(index.get_node(&current).is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn finish_scope_cleans_mixed_separator_rejections_at_component_boundaries() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        assert!(index.commit_revision());
+        let root = r"C:\dir\sub";
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute(
+                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES
+                 ('C:/dir/sub/old',1,NULL,1,1),
+                 ('C:/dir/submarine/keep',1,NULL,1,1),
+                 ('C:/dir/submarine',1,NULL,1,1)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut w = index.begin_scan().unwrap().unwrap();
+        w.listed(&listing(root)).unwrap();
+        w.sized(root, 0, true).unwrap();
+        w.finish_for_root(root).unwrap();
+
+        let c = Connection::open(&db).unwrap();
+        let rejected = |path: &str| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [path],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rejected("C:/dir/sub/old"), 0);
+        assert_eq!(
+            rejected("C:/dir/submarine/keep"),
+            1,
+            "a same-prefix sibling is outside the scope"
+        );
+        assert_eq!(rejected("C:/dir/submarine"), 1);
+        assert_eq!(crate::folder_db::scope_path_prefix(r"C:/"), r"C:\");
     }
 }

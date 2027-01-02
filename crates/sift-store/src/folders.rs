@@ -4011,13 +4011,22 @@ mod tests {
 
     /// Wait for the background spill drain to swap the index to spilled mode.
     fn spill_wait(index: &FolderIndex) {
-        for _ in 0..500 {
-            if index.is_spilled() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut gate = index.spill.gate.lock().unwrap();
+        while !index.is_spilled() {
+            assert!(
+                index.spill.draining.load(Ordering::Acquire),
+                "spill stopped before completing"
+            );
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "spill did not complete within 30 seconds");
+            gate = index
+                .spill
+                .drained
+                .wait_timeout(gate, remaining)
+                .unwrap()
+                .0;
         }
-        panic!("spill did not complete");
     }
 
     fn spilled_index() -> (FolderIndex, tempfile::TempDir) {

@@ -2674,20 +2674,41 @@ mod tests {
     fn header_profile_roundtrip_keeps_secrets_out_of_settings_and_ipc() {
         use crate::credentials::{headers_account, token_result, TEST_DIRECTORY};
         use serde_json::json;
-        let root =
-            std::env::temp_dir().join(format!("sift-ai-profile-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "sift-ai-profile-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir(&root).unwrap();
         TEST_DIRECTORY.set(Some(root.clone()));
         let data = root.join("store");
         let (store, _) = Store::open(sift_store::StorePaths::at(&data));
         store.update_settings(|settings| settings.ai.api_key_env.clear());
-        let assert_no_credentials = || {
-            for entry in std::fs::read_dir(&data).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_file() {
-                    let bytes = std::fs::read(path).unwrap();
-                    assert!(!bytes.windows(6).any(|s| s == b"dummy-"));
-                }
+        let document_paths = [
+            "verdicts.json",
+            "cleanable.json",
+            "decisions.json",
+            "settings.json",
+            "history.json",
+            "routines.json",
+            "environment.json",
+        ]
+        .map(|name| data.join(name));
+        let assert_documents_have_no_credentials = || {
+            for path in &document_paths {
+                let bytes = std::fs::read(path).unwrap_or_else(|error| {
+                    panic!("read Store document {}: {error}", path.display())
+                });
+                assert!(
+                    !bytes
+                        .windows(b"dummy-".len())
+                        .any(|window| window == b"dummy-"),
+                    "credential marker found in Store document {}",
+                    path.display()
+                );
             }
         };
         let mut draft = json!({
@@ -2699,6 +2720,7 @@ mod tests {
             save_profile(&store, serde_json::from_value(value.clone()).unwrap())
         };
         let dto = save(&draft).unwrap();
+        assert_documents_have_no_credentials();
         assert!(dto.has_token && !dto.enabled);
         assert_eq!(
             dto.profiles[0].endpoint,
@@ -2714,7 +2736,6 @@ mod tests {
         assert!(!serde_json::to_string(&store.settings())
             .unwrap()
             .contains("dummy"));
-        assert_no_credentials();
         assert!(ai_prompt_blocking(&store, "ping".into()).is_err());
         let mut ai = store.settings().ai;
         ai.enabled = true;
@@ -2728,6 +2749,7 @@ mod tests {
         draft["id"] = json!(dto.active_profile);
         draft["headers"] = json!([{"name":"x-user-api-key","value":null}]);
         let saved = save(&draft).unwrap();
+        assert_documents_have_no_credentials();
         assert_eq!(saved.profiles[0].header_names, ["x-user-api-key"]);
         let private = token_result(&account).unwrap().unwrap();
         assert!(private.contains("dummy-secret") && !private.contains("dummy-token"));
@@ -2741,24 +2763,88 @@ mod tests {
         draft["requiresOpenaiAuth"] = json!(true);
         draft["token"] = json!("dummy-replacement");
         let saved = save(&draft).unwrap();
+        assert_documents_have_no_credentials();
         assert!(saved.has_token && saved.profiles[0].header_names.is_empty());
         assert!(token_result(&account).unwrap().is_none());
         assert!(!serde_json::to_string(&saved).unwrap().contains("dummy"));
-        assert_no_credentials();
+        store.save().unwrap();
+        let folders = store.folders();
+        assert!(folders.commit_revision(), "folder index writes must commit");
+        let report = folders.maintain(false).expect("file-backed folder index");
+        assert!(
+            report.wal_truncated,
+            "checkpoint must fold persisted WAL pages into the database"
+        );
+        drop(folders);
         drop(store);
         TEST_DIRECTORY.set(None);
-        // The folder-index SQLite worker closes its connection on a background
-        // thread after the store's last handle drops; on Windows remove_dir_all
-        // can race that close and fail with a sharing violation.
-        let mut removed = std::fs::remove_dir_all(&root);
-        for _ in 0..50 {
-            if removed.is_ok() {
-                break;
+        // Once the Store has saved all documents and its SQLite writer has
+        // checkpointed, wait for the worker to close before reading the whole
+        // directory. Windows denies raw reads while that writer still owns the
+        // file (sharing violation 33); retries are bounded and every final
+        // file must be readable, so no Store file is skipped on error.
+        let read_store_files = || -> std::io::Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
+            let mut pending = vec![data.clone()];
+            let mut files = Vec::new();
+            while let Some(directory) = pending.pop() {
+                for entry in std::fs::read_dir(directory)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let kind = entry.file_type()?;
+                    if kind.is_dir() {
+                        pending.push(path);
+                    } else if kind.is_file() {
+                        files.push((path.clone(), std::fs::read(&path)?));
+                    } else {
+                        return Err(std::io::Error::other(format!(
+                            "unexpected non-file in isolated Store fixture: {}",
+                            path.display()
+                        )));
+                    }
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            removed = std::fs::remove_dir_all(&root);
+            Ok(files)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let store_files = loop {
+            match read_store_files() {
+                Ok(files) => break files,
+                Err(error)
+                    if std::time::Instant::now() < deadline
+                        && (matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) || error.raw_os_error() == Some(33)) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("read every closed Store file: {error}"),
+            }
+        };
+        let file_paths: std::collections::HashSet<_> =
+            store_files.iter().map(|(path, _)| path.clone()).collect();
+        for name in document_paths {
+            assert!(
+                file_paths.contains(&name),
+                "missing Store document {}",
+                name.display()
+            );
         }
-        removed.unwrap();
+        let db_path = data.join("folder-index.sqlite");
+        assert!(
+            file_paths.contains(&db_path),
+            "missing folder index database"
+        );
+        for (path, bytes) in &store_files {
+            assert!(
+                !bytes
+                    .windows(b"dummy-".len())
+                    .any(|window| window == b"dummy-"),
+                "credential marker found in Store file {}",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
