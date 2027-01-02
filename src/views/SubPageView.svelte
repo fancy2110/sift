@@ -555,7 +555,7 @@
     </div>
   </div>
 
-  <footer class="sp-status">
+  <footer class="sp-status" data-bottom-action-region>
     <span class="sp-status-l">
       {#if emptyStatus && store.scopePath}
         <span class="status-scope" title={store.scopePath}>{t('home.scan.scope', [store.scopePath])}</span>
