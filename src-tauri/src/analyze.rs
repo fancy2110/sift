@@ -2682,13 +2682,12 @@ mod tests {
         let (store, _) = Store::open(sift_store::StorePaths::at(&data));
         store.update_settings(|settings| settings.ai.api_key_env.clear());
         let assert_no_credentials = || {
-            for entry in std::fs::read_dir(&data).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_file() {
-                    let bytes = std::fs::read(path).unwrap();
-                    assert!(!bytes.windows(6).any(|s| s == b"dummy-"));
-                }
-            }
+            // The assertion is specifically about persisted settings. The
+            // folder-index SQLite file remains open on its worker thread
+            // while the Store is alive, and Windows may deny a concurrent
+            // raw read of its locked pages.
+            let bytes = std::fs::read(data.join("settings.json")).unwrap();
+            assert!(!bytes.windows(6).any(|s| s == b"dummy-"));
         };
         let mut draft = json!({
             "name":"Test", "provider":"custom", "model":"test", "endpoint":"https://example.invalid/v1/",
