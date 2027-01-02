@@ -1415,6 +1415,32 @@ struct PruneCounts {
     live: u64,
 }
 
+/// Give Windows paths one separator spelling before doing string-boundary
+/// checks in SQLite. Packed listings use `/`, while `Path::join` uses `\\`;
+/// both spellings name the same path on Windows. On Unix, a backslash is a
+/// legal filename character and must remain untouched.
+pub(crate) fn normalize_scope_path(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.to_owned()
+    }
+}
+
+pub(crate) fn scope_path_prefix(root: &str) -> String {
+    let normalized = normalize_scope_path(root);
+    let separator = if cfg!(windows) { '\\' } else { '/' };
+    format!("{}{}", normalized.trim_end_matches(separator), separator)
+}
+
+fn scope_path_expression() -> &'static str {
+    if cfg!(windows) {
+        "replace(path,'/','\\')"
+    } else {
+        "path"
+    }
+}
+
 /// Remove rows that are no longer part of the active index: paths outside the
 /// recorded scan scope (plus its ancestors), unreachable/orphan subtrees,
 /// size rows with no node, and watcher listings older than [`LIVE_LISTING_TTL_MS`].
@@ -1447,11 +1473,12 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
          DELETE FROM keep_ancestors;",
     )?;
     if let Some(root) = &scope {
+        let normalized_root = normalize_scope_path(root);
         {
             let mut insert = tx.prepare("INSERT OR IGNORE INTO keep_ancestors VALUES(?1)")?;
             for ancestor in std::path::Path::new(root).ancestors() {
                 if let Some(path) = ancestor.to_str() {
-                    insert.execute([path])?;
+                    insert.execute([normalize_scope_path(path)])?;
                 }
             }
         }
@@ -1462,36 +1489,23 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
             )?;
         }
         let is_fs_root = std::path::Path::new(root).parent().is_none();
-        let prior_root = meta_value(&tx, "pruned_root");
-        let scope_changed = prior_root.as_deref() != Some(root.as_str());
+        let prior_root = meta_value(&tx, "pruned_root").map(|path| normalize_scope_path(&path));
+        let scope_changed = prior_root.as_deref() != Some(normalized_root.as_str());
         if !is_fs_root && scope_changed {
-            // Packed listings use '/', while Path::join uses the platform
-            // separator. Windows accepts both spellings as separators; on
-            // Unix, backslash is a legal filename character and must not
-            // create a scope boundary.
-            let trimmed = if cfg!(windows) {
-                root.trim_end_matches(|ch| ch == '/' || ch == '\\')
-            } else {
-                root.trim_end_matches('/')
-            };
-            let slash_prefix = format!("{trimmed}/");
-            let slash_prefix_len = slash_prefix.chars().count() as i64;
-            let mut scope_params = vec![
-                rusqlite::types::Value::Integer(slash_prefix_len),
-                rusqlite::types::Value::Text(slash_prefix),
+            // Normalize both the indexed path and the scope to Windows
+            // separators, so mixed spellings at any path depth still share
+            // one component boundary. Keep the Unix comparison byte-for-byte
+            // so a literal backslash filename is never treated as a child.
+            let prefix = scope_path_prefix(root);
+            let path_expr = scope_path_expression();
+            let keep = format!(
+                "({path_expr} IN (SELECT path FROM keep_ancestors)\n\
+                 OR substr({path_expr},1,?1) = ?2)"
+            );
+            let scope_params = vec![
+                rusqlite::types::Value::Integer(prefix.chars().count() as i64),
+                rusqlite::types::Value::Text(prefix),
             ];
-            let keep = if cfg!(windows) {
-                let backslash_prefix = format!("{trimmed}\\");
-                scope_params.push(rusqlite::types::Value::Integer(
-                    backslash_prefix.chars().count() as i64,
-                ));
-                scope_params.push(rusqlite::types::Value::Text(backslash_prefix));
-                "(path IN (SELECT path FROM keep_ancestors)\n\
-                 OR substr(path,1,?1) = ?2\n\
-                 OR substr(path,1,?3) = ?4)"
-            } else {
-                "(path IN (SELECT path FROM keep_ancestors) OR substr(path,1,?1) = ?2)"
-            };
             // A surviving in-scope node whose parent is out of scope keeps
             // its parent path as a parent_path edge before the parent row is
             // deleted (v5 kept the parent text verbatim).
@@ -1524,7 +1538,7 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
         if scope_changed {
             tx.execute(
                 "INSERT INTO meta(key,value) VALUES('pruned_root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [root],
+                [normalized_root],
             )?;
         }
         // The full structural audit (sizes without nodes, missing-parent
@@ -2984,6 +2998,68 @@ mod tests {
         );
         assert_eq!(db.counts(), before);
         assert_eq!(before, (4, 4)); // "/", "/a", and the two kept descendants
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn maintenance_keeps_mixed_separator_descendants_and_drive_ancestors() {
+        let scratch = tempfile::tempdir().unwrap();
+        let db_path = scratch.path().join("index.sqlite");
+        let db = FolderDb::open(&db_path).unwrap();
+        let root = r"C:\dir\sub";
+        db.upsert_nodes(vec![
+            node(r"C:/", None),
+            node("C:/dir", Some("C:/")),
+            node(root, Some("C:/dir")),
+            node("C:/dir/sub/locked", Some(root)),
+            node("C:/dir/submarine", Some("C:/dir")),
+        ]);
+        db.upsert_sizes(vec![
+            size(r"C:/", 1),
+            size("C:/dir", 2),
+            size(root, 3),
+            size("C:/dir/sub/locked", 4),
+            size("C:/dir/submarine", 5),
+        ]);
+        assert!(db.commit_pending());
+        insert_raw(
+            &db_path,
+            &format!(
+                "INSERT INTO meta(key,value) VALUES('root','{root}');\n\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('C:/dir/sub/locked',1,NULL,1,1);\n\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('C:/dir/submarine/old',1,NULL,1,1);"
+            ),
+        );
+
+        let report = db.maintain(true);
+        assert!(report.prune_applied);
+        assert!(db.get_node(r"C:\").is_some(), "drive root ancestor stays");
+        assert!(
+            db.get_node("C:/dir").is_some(),
+            "mixed-spelling ancestor stays"
+        );
+        assert!(db.get_node(root).is_some());
+        assert!(db.get_node("C:/dir/sub/locked").is_some());
+        assert!(db.get_size("C:/dir/sub/locked").is_some());
+        assert!(db.get_node("C:/dir/submarine").is_none());
+        assert!(db.get_size("C:/dir/submarine").is_none());
+        assert_eq!(
+            live_count(
+                &db_path,
+                "SELECT COUNT(*) FROM live WHERE path='C:/dir/sub/locked' AND rejected=1"
+            ),
+            1,
+            "in-scope rejected evidence stays across separator spellings"
+        );
+        assert_eq!(
+            live_count(
+                &db_path,
+                "SELECT COUNT(*) FROM live WHERE path='C:/dir/submarine/old' AND rejected=1"
+            ),
+            0,
+            "same-prefix sibling is outside the scope"
+        );
+        assert_eq!(scope_path_prefix(r"C:/"), r"C:\");
     }
 
     #[test]

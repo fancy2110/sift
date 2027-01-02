@@ -401,25 +401,16 @@ impl ScanWrite<'_> {
                 "INSERT INTO meta(key,value) VALUES('scan_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [self.now.to_string()],
             )?;
-            let trimmed = if cfg!(windows) {
-                root.trim_end_matches(|ch| ch == '/' || ch == '\\')
-            } else {
-                root.trim_end_matches('/')
-            };
-            let slash_prefix = format!("{trimmed}/");
-            let mut scope_params = vec![
+            let normalized_root = crate::folder_db::normalize_scope_path(root);
+            let scope_prefix = crate::folder_db::scope_path_prefix(root);
+            let scope_params = vec![
                 rusqlite::types::Value::Integer(self.now),
-                rusqlite::types::Value::Text(root.clone()),
-                rusqlite::types::Value::Integer(slash_prefix.chars().count() as i64),
-                rusqlite::types::Value::Text(slash_prefix),
+                rusqlite::types::Value::Text(normalized_root),
+                rusqlite::types::Value::Integer(scope_prefix.chars().count() as i64),
+                rusqlite::types::Value::Text(scope_prefix),
             ];
             let scope = if cfg!(windows) {
-                let backslash_prefix = format!("{trimmed}\\");
-                scope_params.push(rusqlite::types::Value::Integer(
-                    backslash_prefix.chars().count() as i64,
-                ));
-                scope_params.push(rusqlite::types::Value::Text(backslash_prefix));
-                "path=?2 OR substr(path,1,?3)=?4 OR substr(path,1,?5)=?6"
+                "replace(path,'/','\\')=?2 OR substr(replace(path,'/','\\'),1,?3)=?4"
             } else {
                 "path=?2 OR substr(path,1,?3)=?4"
             };
@@ -902,5 +893,48 @@ mod tests {
         assert_eq!(rejected("/a\\sibling"), 0);
         assert_eq!(rejected(&current), 1);
         assert!(index.get_node(&current).is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn finish_scope_cleans_mixed_separator_rejections_at_component_boundaries() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        assert!(index.commit_revision());
+        let root = r"C:\dir\sub";
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute(
+                "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES
+                 ('C:/dir/sub/old',1,NULL,1,1),
+                 ('C:/dir/submarine/keep',1,NULL,1,1),
+                 ('C:/dir/submarine',1,NULL,1,1)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut w = index.begin_scan().unwrap().unwrap();
+        w.listed(&listing(root)).unwrap();
+        w.sized(root, 0, true).unwrap();
+        w.finish_for_root(root).unwrap();
+
+        let c = Connection::open(&db).unwrap();
+        let rejected = |path: &str| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [path],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rejected("C:/dir/sub/old"), 0);
+        assert_eq!(
+            rejected("C:/dir/submarine/keep"),
+            1,
+            "a same-prefix sibling is outside the scope"
+        );
+        assert_eq!(rejected("C:/dir/submarine"), 1);
+        assert_eq!(crate::folder_db::scope_path_prefix(r"C:/"), r"C:\");
     }
 }
