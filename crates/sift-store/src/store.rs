@@ -897,6 +897,135 @@ mod tests {
     }
 
     #[test]
+    fn prototype_v6_resets_once_and_compact_v6_reopens_without_rewriting_documents() {
+        let scratch = tempfile::tempdir().unwrap();
+        let paths = StorePaths::at(scratch.path().to_owned());
+        let (store, _) = Store::open(paths.clone());
+        store.record_analysis(&report(vec![item("node_modules", Safety::Safe, 500)]), 1);
+        assert!(store.set_auto_approval(store.cleanable().entries()[0].key(), true));
+        store.note_kept(&item("build", Safety::Review, 700), 2);
+        store.save().unwrap();
+        drop(store);
+
+        let documents = || {
+            [
+                paths.decisions(),
+                paths.cleanable(),
+                paths.verdicts(),
+                paths.settings(),
+                paths.history(),
+                paths.routines(),
+                paths.environment(),
+            ]
+            .map(|p| {
+                let modified = std::fs::metadata(&p).unwrap().modified().unwrap();
+                (std::fs::read(p).unwrap(), modified)
+            })
+        };
+        let before = documents();
+        // The prototype had the same user_version, but physical nodes and
+        // sizes tables. Include a stale rejection and a completed generation.
+        let db = paths.folder_index_db();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "BEGIN;
+             DROP VIEW nodes; DROP VIEW sizes; DROP TABLE entries;
+             DROP TABLE meta; DROP TABLE live;
+             CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE live(path TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                 listing BLOB, at_ms INTEGER NOT NULL, rejected INTEGER NOT NULL);
+             CREATE TABLE nodes(id INTEGER PRIMARY KEY, path TEXT NOT NULL, parent_id INTEGER,
+                 parent_path TEXT, is_dir INTEGER NOT NULL, purpose TEXT);
+             CREATE UNIQUE INDEX nodes_path ON nodes(path);
+             CREATE INDEX nodes_parent ON nodes(parent_id);
+             CREATE INDEX nodes_parent_path ON nodes(parent_path) WHERE parent_path IS NOT NULL;
+             CREATE TABLE sizes(path TEXT PRIMARY KEY, size INTEGER NOT NULL, exact INTEGER NOT NULL,
+                 verified INTEGER NOT NULL, at_ms INTEGER NOT NULL,
+                 direct_files INTEGER NOT NULL DEFAULT 0, signature INTEGER) WITHOUT ROWID;
+             INSERT INTO nodes VALUES(1,'/old',NULL,NULL,1,NULL);
+             INSERT INTO sizes VALUES('/old',10,1,1,1,10,123);
+             INSERT INTO live VALUES('/old/blocked',42,NULL,1,1);
+             INSERT INTO meta VALUES('revision','42'),('completed','1');
+             PRAGMA user_version=6; COMMIT;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let open = || {
+            let (store, warnings) = Store::open(paths.clone());
+            assert!(warnings.is_empty());
+            assert!(store.folders().is_spilled());
+            assert!(store.cleanable().entries()[0].approved_for_auto);
+            assert_eq!(store.decisions().entries[0].outcome, DecisionOutcome::Kept);
+            assert_eq!(documents(), before);
+            store
+        };
+        let schema = || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                6
+            );
+            assert_eq!(
+                conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+            conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let store = open();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let empty: bool = conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM entries)
+                    AND NOT EXISTS(SELECT 1 FROM live) AND NOT EXISTS(SELECT 1 FROM meta)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(empty);
+        drop(conn);
+        assert_eq!(store.folders().live_revision(), 0);
+        assert!(store.folders().node("/old").is_none());
+        assert_eq!(store.folders().size("/old").size, None);
+        assert!(!store.folders().rejected_conflicts(Path::new("/old")));
+        let generation = schema();
+        drop(store);
+
+        // A restart before the first scan must also leave compact v6 alone.
+        let store = open();
+        assert_eq!(schema(), generation);
+        let index = store.folders();
+        let mut scan = index.begin_scan().unwrap().unwrap();
+        scan.listed(&sift_core::DirectorySummary::new(
+            NodeKey::from_path(Path::new("/new")),
+            "/new",
+            ByteSize::ZERO,
+            0,
+            0,
+            vec![],
+        ))
+        .unwrap();
+        scan.sized("/new", 42, true).unwrap();
+        scan.reject("/new/blocked").unwrap();
+        scan.finish_for_root("/new").unwrap();
+        let revision = index.live_revision();
+        assert!(revision > 0);
+        drop(index);
+        drop(store);
+
+        let store = open();
+        assert_eq!(schema(), generation);
+        assert_eq!(store.folders().live_revision(), revision);
+        assert_eq!(store.folders().size("/new").size, Some(42));
+        assert!(store.folders().rejected_conflicts(Path::new("/new")));
+        drop(store);
+        assert_eq!(documents(), before);
+    }
+
+    #[test]
     fn an_unsupported_folder_schema_is_not_replaced_on_open() {
         let paths = temp_paths("future-schema");
         std::fs::create_dir_all(paths.root()).unwrap();
