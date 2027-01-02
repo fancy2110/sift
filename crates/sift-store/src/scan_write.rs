@@ -713,6 +713,107 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn first_maintenance_preserves_reachable_aliases_after_trailing_root_switch() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("db");
+        let index = open(&db);
+        assert!(index.commit_revision());
+
+        let old_root = "C:/dir/sub/current";
+        let root = r"C:\dir\sub\";
+        let current = Path::new(root)
+            .join("current")
+            .to_string_lossy()
+            .into_owned();
+
+        let mut first_scan = index.begin_scan().unwrap().unwrap();
+        first_scan.listed(&listing(old_root)).unwrap();
+        first_scan.sized(old_root, 71, true).unwrap();
+        first_scan.finish_for_root(old_root).unwrap();
+
+        let mut root_listing = listing(root);
+        root_listing.dir_count = 1;
+        root_listing.entries.push(sift_core::DirectoryEntry::new(
+            root_listing.key,
+            "current",
+            true,
+            ByteSize::ZERO,
+            0,
+            true,
+            false,
+        ));
+        let mut second_scan = index.begin_scan().unwrap().unwrap();
+        second_scan.listed(&root_listing).unwrap();
+        second_scan.sized(root, 93, true).unwrap();
+        second_scan.reject(&current).unwrap();
+        second_scan.finish_for_root(root).unwrap();
+
+        let before = Connection::open(&db).unwrap();
+        let aliases: i64 = before
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE path IN (?1,?2)",
+                rusqlite::params![old_root, current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(aliases, 2, "both scan spellings exist before maintenance");
+        let rejected_before: i64 = before
+            .query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [&current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rejected_before, 1, "second scan recorded current rejection");
+        let prune_version: i64 = before
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key='prune_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(prune_version, 0, "fixture must exercise first maintenance");
+        drop(before);
+
+        let first_maintenance = index.maintain(false).expect("first maintenance");
+        assert!(first_maintenance.prune_applied);
+        assert!(index.node(root).is_some(), "trailing-separator root was pruned");
+        assert!(index.node(old_root).is_some(), "reachable old alias was pruned");
+        assert!(index.node(&current).is_some(), "new current node was pruned");
+        assert_eq!(index.size(old_root).size, Some(71), "old alias size was pruned");
+
+        let after = Connection::open(&db).unwrap();
+        let rejected_after: i64 = after
+            .query_row(
+                "SELECT COUNT(*) FROM live WHERE path=?1 AND rejected=1",
+                [&current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rejected_after, 1, "current rejection was pruned");
+        drop(after);
+
+        drop(index);
+        let reopened = open(&db);
+        assert!(reopened.node(root).is_some(), "root did not survive reopen");
+        assert!(reopened.node(old_root).is_some(), "old alias did not survive reopen");
+        assert!(reopened.node(&current).is_some(), "current did not survive reopen");
+        assert_eq!(reopened.size(old_root).size, Some(71));
+        let second_maintenance = reopened.maintain(false).expect("maintenance after reopen");
+        assert!(second_maintenance.prune_applied);
+        assert_eq!(
+            (
+                second_maintenance.pruned_nodes,
+                second_maintenance.pruned_sizes,
+                second_maintenance.pruned_live,
+            ),
+            (0, 0, 0),
+            "maintenance after reopen must be idempotent"
+        );
+    }
+
+    #[test]
     fn bounded_priority_and_no_prefix_on_overflow() {
         let mut warm = Warm::default();
         for i in 0..600 {
