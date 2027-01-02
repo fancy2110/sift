@@ -401,12 +401,31 @@ impl ScanWrite<'_> {
                 "INSERT INTO meta(key,value) VALUES('scan_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [self.now.to_string()],
             )?;
-            let trimmed = root.trim_end_matches(std::path::MAIN_SEPARATOR);
-            let prefix = format!("{trimmed}{}", std::path::MAIN_SEPARATOR);
+            let trimmed = if cfg!(windows) {
+                root.trim_end_matches(|ch| ch == '/' || ch == '\\')
+            } else {
+                root.trim_end_matches('/')
+            };
+            let slash_prefix = format!("{trimmed}/");
+            let mut scope_params = vec![
+                rusqlite::types::Value::Integer(self.now),
+                rusqlite::types::Value::Text(root.clone()),
+                rusqlite::types::Value::Integer(slash_prefix.chars().count() as i64),
+                rusqlite::types::Value::Text(slash_prefix),
+            ];
+            let scope = if cfg!(windows) {
+                let backslash_prefix = format!("{trimmed}\\");
+                scope_params.push(rusqlite::types::Value::Integer(
+                    backslash_prefix.chars().count() as i64,
+                ));
+                scope_params.push(rusqlite::types::Value::Text(backslash_prefix));
+                "path=?2 OR substr(path,1,?3)=?4 OR substr(path,1,?5)=?6"
+            } else {
+                "path=?2 OR substr(path,1,?3)=?4"
+            };
             self.conn.execute(
-                "DELETE FROM live WHERE rejected=1 AND at_ms < ?1\n\
-                 AND (path=?2 OR substr(path,1,?3)=?4)",
-                params![self.now, root, prefix.chars().count() as i64, prefix],
+                &format!("DELETE FROM live WHERE rejected=1 AND at_ms < ?1 AND ({scope})"),
+                rusqlite::params_from_iter(scope_params),
             )?;
         }
         let idx = self.index;
@@ -812,6 +831,7 @@ mod tests {
             .unwrap();
             c.execute_batch(
                 "INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a/old',1,NULL,1,1);\n\
+                 INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/a\\sibling',1,NULL,1,1);\n\
                  INSERT INTO live(path,revision,listing,at_ms,rejected) VALUES('/b/old',1,NULL,1,1);",
             )
             .unwrap();
@@ -865,6 +885,11 @@ mod tests {
         assert!(cleared);
         assert_eq!(rejected("/a/old"), 0, "stale rejected row under scope goes");
         assert_eq!(
+            rejected("/a\\sibling"),
+            if cfg!(windows) { 0 } else { 1 },
+            "backslash is a scope separator only on Windows"
+        );
+        assert_eq!(
             rejected(&current),
             1,
             "a rejection reported by this scan stays"
@@ -874,6 +899,7 @@ mod tests {
         let report = index.maintain(true).expect("spilled index");
         assert!(report.prune_applied);
         assert_eq!(rejected("/b/old"), 0, "out-of-scope rejected row pruned");
+        assert_eq!(rejected("/a\\sibling"), 0);
         assert_eq!(rejected(&current), 1);
         assert!(index.get_node(&current).is_some());
     }
