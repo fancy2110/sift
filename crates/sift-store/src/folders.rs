@@ -286,6 +286,7 @@ pub struct FolderIndex {
     // Direct listings changed since the scan. Never use an old verdict for
     // a changed subtree or for an ancestor which would remove it recursively.
     changed_dirs: Mutex<BTreeSet<PathBuf>>,
+    live_changes_lost: AtomicBool,
     /// Diffs found by an epoch-zero cold verification against the persisted
     /// snapshot. They block unattended cleanup (`has_changed_dirs`) but are
     /// not live changes relative to a path the user just marked from the
@@ -345,6 +346,7 @@ impl Default for FolderIndex {
         Self {
             analysis_invalid: AtomicBool::new(false),
             changed_dirs: Default::default(),
+            live_changes_lost: AtomicBool::new(false),
             baseline_dirs: Default::default(),
             audit_unknown: AtomicBool::new(false),
             ack_errors: AtomicU64::new(0),
@@ -403,6 +405,7 @@ impl FolderIndex {
     pub fn reset_analysis_scope(&self) {
         self.mark_analysis_invalid(true);
         self.changed_dirs.lock().unwrap().clear();
+        self.live_changes_lost.store(false, Ordering::Release);
         self.baseline_dirs.lock().unwrap().clear();
     }
     pub fn changed_dirs(&self) -> Vec<PathBuf> {
@@ -420,6 +423,7 @@ impl FolderIndex {
                 continue;
             }
             if changed.len() >= 4096 {
+                self.live_changes_lost.store(true, Ordering::Release);
                 self.mark_analysis_invalid(true);
                 return false;
             }
@@ -447,6 +451,17 @@ impl FolderIndex {
     pub fn overlaps_change(&self, path: &Path) -> bool {
         let changed = self.changed_dirs.lock().unwrap();
         path.ancestors().any(|p| changed.contains(p))
+            || changed
+                .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+                .next()
+                .is_some_and(|p| p.starts_with(path))
+    }
+    /// Epoch-zero manual cleanup checks the target subtree, excluding
+    /// ancestor listings and cold baselines. Lost live history is unsafe
+    /// even for an otherwise unchanged manual target.
+    pub fn changed_within(&self, path: &Path) -> bool {
+        let changed = self.changed_dirs.lock().unwrap();
+        self.live_changes_lost.load(Ordering::Acquire)
             || changed
                 .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
                 .next()
@@ -3855,7 +3870,9 @@ mod tests {
         assert!(!index.note_changed_dirs(&["/scan/overflow".into()]));
         assert!(index.review_blocked());
         assert_eq!(index.changed_dirs().len(), dirs.len());
+        assert!(index.changed_within(Path::new("/scan/overflow")));
         index.reset_analysis_scope();
+        assert!(!index.changed_within(Path::new("/scan/overflow")));
         assert!(index.changed_dirs().is_empty());
         assert!(index.review_blocked());
     }

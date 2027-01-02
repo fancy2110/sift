@@ -39,7 +39,9 @@
     if (plan && !result && store.receipt?.review !== plan && !store.cleaning && !valid) {
       authorized = false;
       permanent = false;
-      invalid = true;
+      // A transient cold audit disables execution and clears consent.
+      // All other invalidations still require a fresh review.
+      if (!(plan.purpose === 'manual' && plan.epoch === 0 && store.stale)) invalid = true;
     }
   });
 

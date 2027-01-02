@@ -501,7 +501,15 @@ class AppStore {
   }
 
   matches(review: Review) {
-    return JSON.stringify(this.review()) === JSON.stringify(review);
+    const current = this.review();
+    if (!current) return false;
+    // Before the first scan, audits can advance the cursor while the
+    // reviewed objects stay identical. Submit the latest observed revision
+    // only after checking every other field against the original plan.
+    if (review.purpose === 'manual' && review.epoch === 0) {
+      current.revision = review.revision;
+    }
+    return JSON.stringify(current) === JSON.stringify(review);
   }
 
   /** Set while the user asked a running cleanup to stop. */
@@ -542,6 +550,9 @@ class AppStore {
     if (!dirs.size) return false;
     const key = changeKey(path);
     if (parents.has(key)) return true;
+    // At epoch zero, mirror the backend's manual subtree guard. A parent
+    // listing can change when a sibling is created.
+    if (!this.scanEpoch) return dirs.has(key);
     for (let p: string | null = key; p; p = parentPathOf(p)) {
       if (dirs.has(p)) return true;
     }
@@ -851,6 +862,13 @@ class AppStore {
   }
 
   private adoptSnapshot(s:ScanSubscription) {
+    // Recover the watcher cursor even if a cold verification event was
+    // filtered by focus ticket. Epoch-zero snapshots include baseline diffs,
+    // so do not adopt them as live changes or as a completed scan.
+    if (!s.epoch && !this.scanEpoch && !this.scanning && !this.early && s.revision > this.revision) {
+      this.revision = s.revision;
+      this.stale = s.stale;
+    }
     if (this.early || !s.epoch || s.epoch >= 2 ** 52 || (s.epoch !== this.scanEpoch && s.epoch <= this.lastEpoch)) return;
     const switched = this.scanEpoch !== s.epoch;
     if (switched) {
@@ -1377,8 +1395,15 @@ class AppStore {
     if (event.epoch !== this.scanEpoch || event.revision <= this.revision || event.storeRevision < this.storeRevision) return;
     if (event.scope && (event.scope.epoch !== event.epoch || event.scope.root !== this.scopePath)) return;
     const verification = event.verification;
-    if (!event.epoch && (this.scanning || (verification &&
-        (verification.ticket !== this.focusTicket || verification.path !== this.explorerPath)))) return;
+    if (!event.epoch && this.scanning) return;
+    if (!event.epoch && verification &&
+        (verification.ticket !== this.focusTicket || verification.path !== this.explorerPath)) {
+      // The old focus cannot certify this view. Its watcher cursor and busy
+      // flag are global, though, and must still pair with fs://stale.
+      this.revision = event.revision;
+      this.stale = event.stale;
+      return;
+    }
     if (verification && !event.epoch) {
       this.verifiedTicket = verification.complete ? verification.ticket : -1;
       this.explorerUnverified = true;
@@ -1393,9 +1418,9 @@ class AppStore {
       this.routineSuggestions = [];
     }
     const gap = event.revision !== this.revision + 1;
-    if (event.epoch && event.changedDirs && !this.analysisStale) {
+    if (event.changedDirs && (event.epoch ? !this.analysisStale : !verification)) {
       this.noteChanges(event.changedDirs);
-      if (gap) this.changeGap = true;
+      if (event.epoch && gap) this.changeGap = true;
     }
     this.revision = event.revision;
     this.stale = event.stale;
@@ -2427,8 +2452,13 @@ class AppStore {
     this.scheduledPending = null;
     this.cleanupCancelled = false;
     let results: DeleteResultItem[];
+    // Keep the original plan for the receipt. The backend compares the
+    // submitted revision under the scan gate and refuses a racing change.
+    const submitted = review.purpose === 'manual' && review.epoch === 0
+      ? { ...review, revision: this.revision }
+      : review;
     try {
-      const response = await cleanPaths(review, permanent);
+      const response = await cleanPaths(submitted, permanent);
       results = response.results;
       if (response.method !== method || !receiptMatches(targets, results)) throw 'err.cleanupInterrupted';
     } catch (error) {

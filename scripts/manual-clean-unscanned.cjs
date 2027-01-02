@@ -102,7 +102,7 @@ async function openPage(browser, errors) {
   });
   await page.addInitScript('(' + installBridge + ')();(' + manualFixture + ')();');
   await page.goto('https://sift.invalid/');
-  const act = fn => page.evaluate(fn);
+  const act = (fn, arg) => page.evaluate(fn, arg);
   const click = selector => page.locator(selector).first().click();
   const row = name => page.locator(`.fx-file[title="/Synthetic/Small/${name}"]`);
   const addBtn = name => row(name).locator('.fx-act');
@@ -160,12 +160,35 @@ async function openPage(browser, errors) {
       assert.doesNotMatch(reviewText, /Project\/src/);
       assert.equal(await dialog.locator('.execute').isDisabled(), false);
 
+      // Epoch-zero watcher revisions may advance for unrelated sibling
+      // activity. They must not invalidate a manual review or block execution;
+      // a transient stale pass may disable it only until the pass settles.
+      for (const revision of [1, 2]) {
+        await act(rev => test.emit('fs://revision', {
+          epoch: 0, revision: rev, storeRevision: rev, sizes: [], listingChanged: [],
+          rejected: [], stale: false, analysisStale: false,
+          changedDirs: ['/Synthetic/Small'], verification: null
+        }), revision);
+      }
+      assert.equal(await dialog.locator('.execute').isDisabled(), false);
+      assert.doesNotMatch(await dialog.innerText(), /清单已变化/);
+      await act(() => test.emit('fs://stale', 0));
+      await dialog.locator('.execute:disabled').waitFor();
+      await act(() => test.emit('fs://revision', {
+        epoch: 0, revision: 3, storeRevision: 3, sizes: [], listingChanged: [],
+        rejected: [], stale: false, analysisStale: false,
+        changedDirs: ['/Synthetic/Small'], verification: null
+      }));
+      await page.waitForFunction(() =>
+        !document.querySelector('dialog[open] .execute')?.disabled);
+      assert.doesNotMatch(await dialog.innerText(), /清单已变化/);
+
       await click('dialog[open] .execute');
       await page.waitForFunction(() => test.cleanCalls.length === 1);
       const batch = await act(() => test.cleanCalls[0]);
       assert.equal(batch.purpose, 'manual');
       assert.equal(batch.epoch, 0);
-      assert.equal(batch.revision, 0);
+      assert.equal(batch.revision, 3);
       assert.equal(batch.root, '/Synthetic/Small');
       assert.equal(batch.setting, 'trash');
       assert.equal(batch.permanent, false);
@@ -187,6 +210,29 @@ async function openPage(browser, errors) {
       assert.equal(await page.locator('.receipt-link').count(), 1);
       await page.close();
       console.log('idle manual folder review and execute OK');
+    }
+
+    // A changed descendant blocks the entire review, even if the next
+    // revision only lists an unrelated change in the parent.
+    {
+      const { page, act, row, addBtn, confirm, dialog } = await openPage(browser, errors);
+      for (const name of ['Big', 'Project']) {
+        await addBtn(name).click();
+        await row(name).locator('.fx-act-on').waitFor();
+      }
+      await confirm.click();
+      await dialog.waitFor();
+      for (const revision of [1, 2]) {
+        await act(rev => test.emit('fs://revision', {
+          epoch: 0, revision: rev, storeRevision: rev, sizes: [], listingChanged: [],
+          rejected: [], stale: false, analysisStale: false, verification: null,
+          changedDirs: [rev === 1 ? '/Synthetic/Small/Project/src' : '/Synthetic/Small']
+        }), revision);
+        await dialog.locator('.execute:disabled').waitFor();
+      }
+      assert.deepEqual(await act(() => test.cleanCalls), []);
+      await page.close();
+      console.log('manual review blocks live descendant changes OK');
     }
 
     // 2. Failure receipt and cancellation keep item state/counts coherent.
