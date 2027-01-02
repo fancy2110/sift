@@ -3385,12 +3385,28 @@ mod tests {
 
     #[test]
     fn manual_admission_binds_scope_revision_and_idle_watcher() {
-        let root = PathBuf::from("/scope");
-        let other = PathBuf::from("/other");
+        // Use a host-absolute path: `/scope` is absolute on Unix but only
+        // root-relative on Windows, where `Path::is_absolute` also requires a
+        // drive or UNC prefix.
+        let root = std::env::temp_dir().join("sift-manual-admission-scope");
+        assert!(root.is_absolute());
+        let other = root.with_file_name("sift-manual-admission-other");
         let allowed = vec![root.clone()];
         let manual = crate::quick_view::ScanPurpose::Manual;
         assert!(manual_admitted(
             manual, 0, &root, false, false, 7, false, 7, &allowed
+        ));
+        let relative = PathBuf::from("scope");
+        assert!(!manual_admitted(
+            manual,
+            0,
+            &relative,
+            false,
+            false,
+            7,
+            false,
+            7,
+            std::slice::from_ref(&relative)
         ));
         assert!(!manual_admitted(
             crate::quick_view::ScanPurpose::Formal,
