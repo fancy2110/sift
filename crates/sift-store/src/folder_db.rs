@@ -1465,21 +1465,36 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
         let prior_root = meta_value(&tx, "pruned_root");
         let scope_changed = prior_root.as_deref() != Some(root.as_str());
         if !is_fs_root && scope_changed {
-            // Stored paths may come from either separator spelling: paths
-            // returned by Path::join use the platform separator, while
-            // packed listing paths use '/'. Match both when pruning so a
-            // Windows scan rooted at a slash-prefixed path keeps its children.
-            let trimmed = root.trim_end_matches(|ch| ch == '/' || ch == '\\');
+            // Packed listings use '/', while Path::join uses the platform
+            // separator. Windows accepts both spellings as separators; on
+            // Unix, backslash is a legal filename character and must not
+            // create a scope boundary.
+            let trimmed = if cfg!(windows) {
+                root.trim_end_matches(|ch| ch == '/' || ch == '\\')
+            } else {
+                root.trim_end_matches('/')
+            };
             let slash_prefix = format!("{trimmed}/");
-            let backslash_prefix = format!("{trimmed}\\");
             let slash_prefix_len = slash_prefix.chars().count() as i64;
-            let backslash_prefix_len = backslash_prefix.chars().count() as i64;
+            let mut scope_params = vec![
+                rusqlite::types::Value::Integer(slash_prefix_len),
+                rusqlite::types::Value::Text(slash_prefix),
+            ];
+            let keep = if cfg!(windows) {
+                let backslash_prefix = format!("{trimmed}\\");
+                scope_params.push(rusqlite::types::Value::Integer(
+                    backslash_prefix.chars().count() as i64,
+                ));
+                scope_params.push(rusqlite::types::Value::Text(backslash_prefix));
+                "(path IN (SELECT path FROM keep_ancestors)\n\
+                 OR substr(path,1,?1) = ?2\n\
+                 OR substr(path,1,?3) = ?4)"
+            } else {
+                "(path IN (SELECT path FROM keep_ancestors) OR substr(path,1,?1) = ?2)"
+            };
             // A surviving in-scope node whose parent is out of scope keeps
             // its parent path as a parent_path edge before the parent row is
             // deleted (v5 kept the parent text verbatim).
-            let keep = "(path IN (SELECT path FROM keep_ancestors)\n\
-                         OR substr(path,1,?1) = ?2\n\
-                         OR substr(path,1,?3) = ?4)";
             tx.execute(
                 &format!(
                     "UPDATE entries SET parent_path=(SELECT p.path FROM nodes p WHERE p.id=entries.parent_id),\n\
@@ -1487,43 +1502,23 @@ fn prune_stale(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<Pru
                      WHERE parent_id IS NOT NULL AND {keep}\n\
                        AND parent_id IN (SELECT id FROM nodes WHERE NOT {keep})"
                 ),
-                rusqlite::params![
-                    slash_prefix_len,
-                    slash_prefix,
-                    backslash_prefix_len,
-                    backslash_prefix
-                ],
+                rusqlite::params_from_iter(scope_params.clone()),
             )?;
             let outside = format!("NOT {keep}");
             let (nodes, sizes) = tx.query_row(
                 &format!("SELECT count(is_dir),count(size) FROM entries WHERE {outside}"),
-                rusqlite::params![
-                    slash_prefix_len,
-                    slash_prefix,
-                    backslash_prefix_len,
-                    backslash_prefix
-                ],
+                rusqlite::params_from_iter(scope_params.clone()),
                 |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
             )?;
             counts.nodes += nodes;
             counts.sizes += sizes;
             counts.live += tx.execute(
                 &format!("DELETE FROM live WHERE {outside}"),
-                rusqlite::params![
-                    slash_prefix_len,
-                    slash_prefix,
-                    backslash_prefix_len,
-                    backslash_prefix
-                ],
+                rusqlite::params_from_iter(scope_params.clone()),
             )? as u64;
             tx.execute(
                 &format!("DELETE FROM entries WHERE {outside}"),
-                rusqlite::params![
-                    slash_prefix_len,
-                    slash_prefix,
-                    backslash_prefix_len,
-                    backslash_prefix
-                ],
+                rusqlite::params_from_iter(scope_params.clone()),
             )?;
         }
         if scope_changed {
@@ -2862,28 +2857,42 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let db_path = scratch.path().join("index.sqlite");
         let db = FolderDb::open(&db_path).unwrap();
-        db.upsert_nodes(vec![
+        let mut nodes = vec![
             node("/", None),
             node("/a", Some("/")),
             node("/a/keep", Some("/a")),
-            // Also exercise the separator emitted by Path::join on Windows.
-            node("/a\\native-separator", Some("/a")),
             node("/a/orphan", Some("/a/missing")),
             node("/a/orphan/child", Some("/a/orphan")),
             node("/b", Some("/")),
             node("/b/old", Some("/b")),
-        ]);
-        db.upsert_sizes(vec![
+        ];
+        let mut sizes = vec![
             size("/", 1),
             size("/a", 2),
             size("/a/keep", 3),
-            size("/a\\native-separator", 8),
             size("/a/orphan", 4),
             size("/a/orphan/child", 5),
             size("/b", 6),
             size("/b/old", 7),
             size("/stale-no-node", 9),
-        ]);
+        ];
+        #[cfg(windows)]
+        {
+            // Path::join can emit a backslash under a slash-prefixed root.
+            nodes.push(node("/a\\native-separator", Some("/a")));
+            sizes.push(size("/a\\native-separator", 8));
+        }
+        #[cfg(not(windows))]
+        {
+            // A backslash after the root name is a literal Unix filename
+            // character, not a descendant separator.
+            nodes.push(node("/a\\sibling", Some("/")));
+            sizes.push(size("/a\\sibling", 8));
+            nodes.push(node("/a/with\\backslash", Some("/a")));
+            sizes.push(size("/a/with\\backslash", 10));
+        }
+        db.upsert_nodes(nodes);
+        db.upsert_sizes(sizes);
         assert!(db.commit_pending());
         // Simulate an upgraded index: scope root recorded, but no structural
         // prune stamp yet. Live rows cover kept/rejected/expired/out-of-scope.
@@ -2906,18 +2915,36 @@ mod tests {
         assert!(report.prune_applied);
         assert!(report.vacuumed);
         assert_eq!(report.freelist_count, 0);
-        assert_eq!(report.pruned_nodes, 4, "/b, /b/old, orphan + child");
         assert_eq!(
-            report.pruned_sizes, 5,
-            "/b, /b/old, orphan + child, size with no node"
+            report.pruned_nodes,
+            if cfg!(windows) { 4 } else { 5 },
+            "out-of-scope nodes and orphan + child"
+        );
+        assert_eq!(
+            report.pruned_sizes,
+            if cfg!(windows) { 5 } else { 6 },
+            "pruned out-of-scope, orphan, and stale sizes"
         );
         assert_eq!(report.pruned_live, 2, "/a/expired and /b/old");
         assert!(db.get_node("/a/keep").is_some());
-        assert!(db.get_node("/a\\native-separator").is_some());
-        assert_eq!(
-            db.get_size("/a\\native-separator").map(|row| row.size),
-            Some(8)
-        );
+        #[cfg(windows)]
+        {
+            assert!(db.get_node("/a\\native-separator").is_some());
+            assert_eq!(
+                db.get_size("/a\\native-separator").map(|row| row.size),
+                Some(8)
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(db.get_node("/a\\sibling").is_none());
+            assert!(db.get_size("/a\\sibling").is_none());
+            assert!(db.get_node("/a/with\\backslash").is_some());
+            assert_eq!(
+                db.get_size("/a/with\\backslash").map(|row| row.size),
+                Some(10)
+            );
+        }
         assert!(db.get_node("/").is_some(), "ancestors stay for totals");
         assert!(db.get_node("/a").is_some());
         assert!(db.get_node("/a/orphan").is_none());
