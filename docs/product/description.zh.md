@@ -67,4 +67,4 @@ Sift 是一款跨平台（macOS / Windows / Linux）磁盘空间管理与安全�
 
 ## 版本与许可证
 
-当前版本 **v1.0.2**。发布说明见 [docs/release/v1.0.2/](../release/v1.0.2/github-release.zh.md)，变更记录见 [CHANGELOG.md](../../CHANGELOG.md)。本项目采用 [MIT License](../../LICENSE)，版权归 `Copyright (c) 2026 Fancy2110` 所有。
+当前版本 **v1.1.0**。发布说明见 [docs/release/v1.1.0/](../release/v1.1.0/github-release.zh.md)，变更记录见 [CHANGELOG.md](../../CHANGELOG.md)。本项目采用 [MIT License](../../LICENSE)，版权归 `Copyright (c) 2026 Fancy2110` 所有。
