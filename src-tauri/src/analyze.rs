@@ -610,7 +610,7 @@ impl ReviewedBatch {
         )?;
         if paths
             .iter()
-            .any(|p| manual_change_conflict(folders, p.as_ref(), self.epoch))
+            .any(|p| manual_change_conflict(folders, p.as_ref(), manager.epoch()))
         {
             return Err("home.scan.outdated".into());
         }
@@ -618,8 +618,8 @@ impl ReviewedBatch {
     }
 
     /// Validate a manual batch against the mark-time fingerprints. Every item
-    /// must have been registered by `mark_path` for the current scan epoch;
-    /// automatic findings can never ride a manual batch.
+    /// must have been registered by `mark_path`; its live fingerprint and
+    /// identity remain authoritative across scan epochs.
     fn validate_manual(
         &self,
         report: &HashMap<PathBuf, ReportItem>,
@@ -866,6 +866,7 @@ pub async fn clean_paths(app: AppHandle, batch: ReviewedBatch) -> Result<Cleanup
             (!batch.permanent).then_some(&cancel),
             Some(batch.permanent),
             manual,
+            manager.epoch(),
         );
         Ok(CleanupReceipt {
             method: if batch.permanent { "delete" } else { "trash" }.into(),
@@ -904,7 +905,7 @@ async fn cleanup_off_thread(
     // Kept for the panic fallback: the closure takes ownership of `paths`.
     let requested = paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        perform_cleanup_with(&store, &last_report, &paths, automatic, cancel.as_deref(), None, false)
+        perform_cleanup_with(&store, &last_report, &paths, automatic, cancel.as_deref(), None, false, 0)
     })
     .await
     .unwrap_or_else(|_| {
@@ -935,7 +936,7 @@ pub(crate) fn perform_cleanup(
     let last_report = services.last_report.lock().unwrap();
     // Only interactive invocations install a token; automatic runs pass None
     // and run to completion (the user is not waiting on them).
-    perform_cleanup_with(&store, &last_report, paths, automatic, None, None, false)
+    perform_cleanup_with(&store, &last_report, paths, automatic, None, None, false, 0)
 }
 
 /// Does the filesystem object at `path` still match what was analysed?
@@ -965,6 +966,7 @@ fn perform_cleanup_with(
     cancel: Option<&sift_platform::trash::TrashCancel>,
     reviewed_method: Option<bool>,
     manual_review: bool,
+    manual_current_epoch: u64,
 ) -> Vec<crate::cleanup::DeleteResultItem> {
     let folders = store.folders();
     // Only an explicitly reviewed batch has epoch/revision and identity
@@ -977,9 +979,13 @@ fn perform_cleanup_with(
             || paths.iter().any(|p| {
                 let path = std::path::Path::new(p);
                 if manual_review {
-                    last_report
-                        .get(path)
-                        .is_none_or(|item| manual_change_conflict(&folders, path, item.epoch))
+                    last_report.get(path).is_none_or(|_| {
+                        manual_change_conflict(
+                            &folders,
+                            path,
+                            manual_current_epoch,
+                        )
+                    })
                 } else {
                     folders.overlaps_change(path)
                 }
@@ -2954,12 +2960,12 @@ mod tests {
         assert!(!folders.overlaps_change("/scan/cache/active-old".as_ref()));
         let paths = vec!["/scan/other".to_owned(), changed.to_owned()];
         let report = HashMap::new();
-        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(false), false);
+        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(false), false, 0);
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()
             .all(|r| r.error.as_deref() == Some("err.scanNotReady")));
-        let automatic = perform_cleanup_with(&store, &report, &paths[..1], true, None, None, false);
+        let automatic = perform_cleanup_with(&store, &report, &paths[..1], true, None, None, false, 0);
         assert_eq!(automatic[0].error.as_deref(), Some("err.scanNotReady"));
         folders.mark_audit_unknown(true);
         assert!(folders.review_blocked());
@@ -3013,10 +3019,10 @@ mod tests {
         assert!(store
             .folders()
             .note_changed_dirs(&[root.join("other").to_string_lossy().into_owned()]));
-        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), false);
+        let results = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), false, 0);
         assert!(results.iter().all(|r| !r.ok));
         assert!(root.join("a").exists() && root.join("b").exists());
-        let results = perform_cleanup_with(&store, &report, &paths[..1], false, None, Some(true), false);
+        let results = perform_cleanup_with(&store, &report, &paths[..1], false, None, Some(true), false, 0);
         assert!(results[0].ok, "{results:?}");
         assert!(!root.join("a").exists() && root.join("b").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -3498,7 +3504,7 @@ mod tests {
         batch.epoch = 0;
         assert!(folders.note_changed_dirs(&[target_child.to_string_lossy().into_owned()]));
         assert_eq!(admit(&batch), outdated);
-        let blocked = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), true);
+        let blocked = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), true, 0);
         assert_eq!(blocked[0].error.as_deref(), Some("err.scanNotReady"));
         assert!(target.exists());
 
@@ -3510,7 +3516,9 @@ mod tests {
         assert!(folders.overlaps_change(&target));
         assert!(!folders.changed_within(&target));
         assert!(manual_change_conflict(&folders, &target, 1));
-        let formal = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), false);
+        let formal = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), false, 0);
+        let stale_zero_epoch = perform_cleanup_with(&store, &report, &paths, false, None, Some(true), true, 1);
+        assert_eq!(stale_zero_epoch[0].error.as_deref(), Some("err.scanNotReady"));
         assert_eq!(formal[0].error.as_deref(), Some("err.scanNotReady"));
         assert!(target.exists());
 
@@ -3529,6 +3537,7 @@ mod tests {
             Some(&cancel),
             Some(false),
             true,
+            0,
         );
         assert!(cancelled[0].cancelled && target.exists());
 
@@ -3545,6 +3554,7 @@ mod tests {
             None,
             Some(batch.permanent),
             true,
+            0,
         );
         assert!(removed[0].ok, "{removed:?}");
         assert!(!target.exists());
@@ -3602,6 +3612,7 @@ mod tests {
             None,
             Some(false),
             false,
+            0,
         );
         assert!(formal
             .iter()
@@ -3619,6 +3630,7 @@ mod tests {
             None,
             Some(true),
             true,
+            0,
         );
         assert!(changed
             .iter()
@@ -3650,6 +3662,7 @@ mod tests {
             None,
             Some(true),
             true,
+            0,
         );
         assert_eq!(
             rewritten[0].error.as_deref(),
@@ -3674,6 +3687,7 @@ mod tests {
             None,
             Some(true),
             true,
+            0,
         );
         assert!(cleaned[0].ok, "{cleaned:?}");
         assert!(!clean_file.exists());
@@ -3709,6 +3723,7 @@ mod tests {
             None,
             Some(true),
             true,
+            0,
         );
         assert!(!auto_results[0].ok);
         assert!(auto_path.exists());
