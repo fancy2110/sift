@@ -177,10 +177,12 @@ async function openPage(browser, errors) {
       await act(() => test.emit('fs://revision', {
         epoch: 0, revision: 3, storeRevision: 3, sizes: [], listingChanged: [],
         rejected: [], stale: false, analysisStale: false,
-        changedDirs: ['/Synthetic/Small'], verification: null
+        // A cold baseline for the previous focus still ends the busy
+        // period, without certifying this view or reporting a live edit.
+        changedDirs: ['/Synthetic/Small/Project'],
+        verification: { path: '/Synthetic/Small/Project', ticket: 999, complete: true }
       }));
-      await page.waitForFunction(() =>
-        !document.querySelector('dialog[open] .execute')?.disabled);
+      await dialog.locator('.execute:enabled').waitFor();
       assert.doesNotMatch(await dialog.innerText(), /清单已变化/);
 
       await click('dialog[open] .execute');
@@ -222,6 +224,13 @@ async function openPage(browser, errors) {
       }
       await confirm.click();
       await dialog.waitFor();
+      // A subscription can deliver the new cursor first. Its changedDirs
+      // also contains cold baselines. The following live event at the same
+      // revision must still be applied to the selection.
+      await act(() => test.emit('fs://stale', 0));
+      await dialog.locator('.execute:disabled').waitFor();
+      await act(() => test.change('/Synthetic/Small/Project/src', false));
+      await dialog.locator('.execute:enabled').waitFor();
       for (const revision of [1, 2]) {
         await act(rev => test.emit('fs://revision', {
           epoch: 0, revision: rev, storeRevision: rev, sizes: [], listingChanged: [],

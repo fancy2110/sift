@@ -533,6 +533,7 @@ class AppStore {
   private scanEpoch = $state(0);
   private generation = 0;
   private revision = $state(0);
+  private idleSnapshotRevision = 0;
   private storeRevision = 0;
   private seenPaths = new Map<string,number>();
   private snapshotSeq=0;
@@ -862,12 +863,12 @@ class AppStore {
   }
 
   private adoptSnapshot(s:ScanSubscription) {
-    // Recover the watcher cursor even if a cold verification event was
-    // filtered by focus ticket. Epoch-zero snapshots include baseline diffs,
-    // so do not adopt them as live changes or as a completed scan.
-    if (!s.epoch && !this.scanEpoch && !this.scanning && !this.early && s.revision > this.revision) {
-      this.revision = s.revision;
-      this.stale = s.stale;
+    // A snapshot can beat its live event. Recover a missed cursor for
+    // submission without consuming the event or importing cold baselines.
+    if (s.epoch === 0 && !this.scanEpoch && !this.scanning && !this.early && !s.stale &&
+        s.revision > Math.max(this.revision, this.idleSnapshotRevision)) {
+      this.idleSnapshotRevision = s.revision;
+      this.stale = false;
     }
     if (this.early || !s.epoch || s.epoch >= 2 ** 52 || (s.epoch !== this.scanEpoch && s.epoch <= this.lastEpoch)) return;
     const switched = this.scanEpoch !== s.epoch;
@@ -1185,6 +1186,7 @@ class AppStore {
     this.hasProgress = false;
     this.analysisPhase = 'pending';
     this.revision = 0;
+    this.idleSnapshotRevision = 0;
     this.seenPaths.clear();this.observedRevision=0;
     this.storeRevision = 0;
     this.analysisStale = false;
@@ -2455,7 +2457,7 @@ class AppStore {
     // Keep the original plan for the receipt. The backend compares the
     // submitted revision under the scan gate and refuses a racing change.
     const submitted = review.purpose === 'manual' && review.epoch === 0
-      ? { ...review, revision: this.revision }
+      ? { ...review, revision: Math.max(this.revision, this.idleSnapshotRevision) }
       : review;
     try {
       const response = await cleanPaths(submitted, permanent);

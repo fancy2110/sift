@@ -1,10 +1,25 @@
-# Sift #424 · epoch-zero manual cleanup under live watcher activity
+# Sift #424 · 未扫描时手动复核与文件监听并发
 
-2027-01-02, branch `fancy2110/cleanup-manual-live`, based on `main dd4e27e`. In the pre-fix flow, the open review compared its snapshot's global watcher revision, so an unrelated epoch-zero watcher update made the first dialog stale. On the reopened review, a revision/stale race returned `home.scan.outdated` from `manual_admitted`; if the home listing event had already settled, the manual guard also returned `home.scan.outdated` because `folders.overlaps_change` treated a changed ancestor such as `/Users/xiaocy` as a conflict. Creating the test folder changes that parent listing. Read-only `ps` confirmed the reported dev PIDs were still running, but the app's stderr is a pipe and no historical internal trace was available, so the supplied result cannot distinguish which of those guards fired for that exact click. No dev window or user-data cleanup was operated.
+2027-01-02，分支 `fancy2110/cleanup-manual-live`，基线 `dd4e27e`。本次使用临时目录、内存 Store 和模拟 IPC，未操作运行中的 dev 窗口，未对用户文件执行清理。
 
-The fix keeps a submitted revision requirement in `manual_admitted` and the real stale/revision guard for post-scan manual reviews. While an epoch-zero manual dialog is open, revision-only changes no longer invalidate it; immediately before submission the frontend sends the latest observed revision, and the backend still rejects any later race. Epoch-zero manual overlap checks now scope live changed directories to the selected target subtree, while scan-backed and automatic cleanup retain the broader ancestor-overlap check. Rejected conflicts and `mark_path` fingerprints, item/report identity, current permissions, protected-root checks, nesting rejection, and pre-removal object checks remain enforced. Unchanged epoch-zero audits now finish silently without rewriting an unverified but unchanged listing; real changes still reconcile and publish revisions.
+## 复现与错误定位
 
-Regression coverage includes epoch-zero watcher revision/stale churn with a manual review, changed target-subtree rejection, ancestor-only sibling change admission, and existing restrictions for protected/rejected/bundle paths. Validation: `CARGO_TARGET_DIR=/tmp/sift-task424-target cargo test --workspace --locked` passed; `pnpm check` and `pnpm build` passed (the build has its existing large-chunk advisory); `git diff --check` passed. All 14 Playwright browser scripts passed, including `scan-perf.cjs` and `scan-trace.cjs`.
+- 在基线构建上运行扩展后的 `scripts/manual-clean-unscanned.cjs`。未扫描时打开三项复核，仅让父目录的监听版本从 0 推进到 2，执行按钮即被禁用。旧版 `store.matches` 比较完整快照，`CleanupReview` 会锁定失效状态。
+- 重新打开后，旧版 `clean_paths` 的两处拒绝都返回 `home.scan.outdated`。第一处是 `manual_admitted` 检查到版本不匹配或监听仍在更新。第二处是 `overlaps_change` 把父目录的直接列表变化也算作冲突。临时夹具确认创建同级目录后，目标仍未变，旧的祖先判定为真。冷验证的基线差异单独存放，不会直接命中该判定。
+- 现场“结果待核实”来自前端统一异常处理，缺少原请求的内部日志，无法唯一确定当次错误码或分支。隔离测试直接调用当前准入函数 `ReviewedBatch::manual_paths`，验证了版本不匹配、监听未稳定和目标子树变化均返回 `home.scan.outdated`。复核字段不符返回 `err.deleteNotConfirmed`，执行阶段的已知冲突返回 `err.scanNotReady`，指纹变化返回 `err.fingerprintChanged`。
+
+## 修复与安全边界
+
+- `store.svelte.ts` 和 `CleanupReview.svelte` 仅在扫描代次为 0 且全部项目为手动标记时允许版本更新。监听繁忙期间禁用执行并清除永久删除授权。提交前再次比对清单、设置和范围，并提交最新已观测版本。冷验证的过期导航票据不能认证当前目录。
+- 订阅快照和实时事件分别记录版本。在 `fb47a6f` 上，快照先到会吞掉随后同版本的目标子目录变更，新增测试在等待按钮禁用处超时。补丁保留实时事件的处理机会，已验证整批被拦截且没有调用清理接口。
+- `watcher.rs` 的空闲定时检查仍设置后端忙碌标记。缺少签名时仅对完整列表进行比较，未变化时不重写索引、不推进版本。真正的变更照常发布。`analyze.rs` 在锁外最多轮询等待 1.2 秒，随后在扫描锁内严格核对版本、代次和范围。提交后发生版本竞态仍拒绝。
+- `folders.rs` 在未扫描手动模式下检查目标自身和子树，历史溢出时拒绝。受保护路径、拒绝分支、嵌套目标、应用包、对象身份、权限和指纹仍受检查。已有扫描的清理保留祖先冲突检查，自动建议仍受原有准入限制。
+- 未扫描时的目录指纹仅描述目录对象，深层内容变化仍依赖监听覆盖。未做深层内容全量校验。回收站成功回执由模拟 IPC 验证，实际移除只发生在隔离的临时夹具中。
+
+## 验证
+
+- 在本工作树独立的 `target` 下运行 `cargo test --workspace --locked`，552 通过、15 忽略、0 失败。`pnpm check`、`pnpm build`、`git diff --check` 通过，构建仍有已有的大分块提示。
+- Chrome 运行 15 个 Playwright 脚本，涵盖手动清理、已扫描复核、浏览、扫描恢复与切换、权限、设置、布局、性能和回放。录制回放时在临时副本中将旧的 `app.emit` 插桩位置对齐到现有的 `crate::events::emit`，并为录制进程提供隔离的 HOME 和三个模拟下载项。保留原回放脚本全部断言，未提交录制文件和工具副本。
 
 # Sift #425 · 长期运行后 SQLite 数据库与表体积膨胀根因与修复
 
